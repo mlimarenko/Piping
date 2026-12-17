@@ -1,5 +1,14 @@
 import type { DataTableSortState } from "./DataTable";
 import { TABLE_PAGE_SIZE_OPTIONS } from "@/shared/settings/registry";
+import { z } from "zod";
+
+export const tableSnapshotSchema = z.object({
+  search: z.string(),
+  columnFilters: z.record(z.string(), z.array(z.string())),
+  page: z.number().int().nonnegative(),
+  sort: z.object({ key: z.string(), dir: z.enum(["asc", "desc"]) }).nullable(),
+});
+export type TableSnapshot = z.infer<typeof tableSnapshotSchema>;
 
 export type DataTableFilterParamValue = string | string[];
 export type DataTableSortKeyMap = Record<string, string>;

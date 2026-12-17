@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::contexts::playbooks::domain::{
     CATALOG_DEFAULT_ROOT, CATALOG_MANIFEST_FILE, CATALOG_PROJECT_DESCRIPTION,
-    CATALOG_PROJECT_DISPLAY_NAME, CatalogManifest, LoadedSystemCatalog, LoadedSystemTemplate,
+    CATALOG_PROJECT_DISPLAY_NAME, CatalogManifest, LoadedCatalogEntry, LoadedSystemCatalog,
     ProjectEntry, ProjectEntryContent, VarsSchemaSource, project_id, revision_id,
     validate_manifest,
 };
@@ -258,6 +258,7 @@ pub async fn load_system_catalog(
     execution_environment_id: Option<Uuid>,
     repository: &dyn PlaybookRepository,
     inventory_owner_user_id: Option<Uuid>,
+    seed_exporter_inventory: bool,
 ) -> Result<LoadedSystemCatalog, AppError> {
     let document = read_catalog(root)?;
     let environment = match execution_environment_id {
@@ -272,10 +273,8 @@ pub async fn load_system_catalog(
             .map(|environment| environment.id),
         None => None,
     };
-    let system_entries: Vec<_> = document.manifest.system_entries().cloned().collect();
-    let mut templates = Vec::with_capacity(system_entries.len());
     let mut seed_templates = Vec::new();
-    for entry in &system_entries {
+    for entry in document.manifest.system_entries() {
         // A new row needs the configured environment (the canonical job model
         // requires one); an existing row keeps its own instance-owned
         // environment and its definition is still refreshed without it.
@@ -283,26 +282,20 @@ pub async fn load_system_catalog(
             .get_job_template(entry.template_id())
             .await?
             .is_some();
-        let seeded = if seedable_environment.is_some() || existing_row {
+        if seedable_environment.is_some() || existing_row {
             seed_templates.push(SeedSystemTemplateRecord {
                 id: entry.template_id(),
                 definition: entry.template_definition()?,
                 execution_environment_id: seedable_environment,
             });
-            Some(entry.template_id())
-        } else {
-            None
-        };
-        templates.push(LoadedSystemTemplate {
-            slug: entry.slug.clone(),
-            template_id: seeded,
-        });
+        }
     }
     let revision_id = revision_id(&document.tree_sha256);
     let project_id = project_id();
     repository
         .seed_system_catalog(SeedSystemCatalogRecord {
             inventory_owner_user_id,
+            seed_exporter_inventory,
             source_key: crate::contexts::playbooks::domain::CATALOG_API_VERSION.to_string(),
             project_id,
             project_name: CATALOG_PROJECT_DISPLAY_NAME.to_string(),
@@ -313,17 +306,27 @@ pub async fn load_system_catalog(
             templates: seed_templates,
         })
         .await?;
-    for template in &mut templates {
-        if let Some(id) = template.template_id {
-            if repository.get_job_template(id).await?.is_none() {
-                template.template_id = None;
-            }
-        }
+    let mut entries = Vec::with_capacity(document.manifest.playbooks.len());
+    for entry in document.manifest.playbooks {
+        let id = entry.template_id();
+        let template_id = if entry.system {
+            repository.get_job_template(id).await?.map(|job| job.id)
+        } else {
+            None
+        };
+        entries.push(LoadedCatalogEntry {
+            id,
+            slug: entry.slug,
+            name: entry.name,
+            description: entry.description,
+            system: entry.system,
+            template_id,
+        });
     }
     Ok(LoadedSystemCatalog {
         project_id,
         revision_id,
         tree_sha256: document.tree_sha256,
-        templates,
+        entries,
     })
 }

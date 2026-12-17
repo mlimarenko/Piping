@@ -1,3 +1,4 @@
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -6,7 +7,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -36,7 +36,7 @@ export function DeleteAssignmentDialog({
             })}
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <AlertDialogFooter>
+        <DialogFooter>
           <AlertDialogCancel disabled={pending}>
             {t("cancel")}
           </AlertDialogCancel>
@@ -50,7 +50,7 @@ export function DeleteAssignmentDialog({
           >
             {t("delete")}
           </AlertDialogAction>
-        </AlertDialogFooter>
+        </DialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   );

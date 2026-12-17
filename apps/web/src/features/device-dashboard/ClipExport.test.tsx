@@ -67,7 +67,11 @@ describe("ClipExport", () => {
     render(<ClipExport targetId="target/id" channelCount={3} defaultEnd="2026-07-22T08:00:00Z" />);
     fireEvent.click(screen.getByRole("button", { name: "Export video…" }));
 
-    fireEvent.change(screen.getByLabelText("Camera"), { target: { value: "2" } });
+    const camera = screen.getByLabelText("Camera");
+    fireEvent.focus(camera);
+    fireEvent.keyDown(camera, { key: "ArrowDown" });
+    const ch2 = await screen.findByRole("option", { name: "Ch 2" });
+    fireEvent.keyDown(ch2, { key: "Enter" });
     setRange("2026-07-22T07:59", "2026-07-22T08:00");
     fireEvent.click(screen.getByRole("button", { name: "Download clip" }));
 

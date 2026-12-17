@@ -56,6 +56,7 @@ vi.mock("@/shared/auth/permissionsContext", () => ({
   usePermissions: () => ({
     roles: [],
     isAdmin: false,
+    scopeKey: "operator",
     can: (action: string, resourceType: string) => canMock(action, resourceType),
     canAny: () => false,
     hasRole: () => false,
@@ -166,10 +167,11 @@ describe("QuickAccessButtons CONNECT gating", () => {
             name: "Collect inventory",
             quick_action_enabled: true,
             enabled: true,
+            visible: true,
             executable: true,
             job_template_id: "job-1",
           },
-          job_template: { id: "job-1", name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } },
+          job_template: { id: "job-1", enabled: true, name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } },
         },
       ],
     });
@@ -457,10 +459,10 @@ describe("QuickAccessButtons CONNECT gating", () => {
     const intentStartedAt = Date.now();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const oldJob = {
-      assignment: { id: "old-job", name: "Old job", quick_action_enabled: true, enabled: true, executable: true, job_template_id: "old-template" },
-      job_template: { id: "old-template", name: "Old template", inventory: { kind: "managed", target_set_id: "old-set" } },
+      assignment: { id: "old-job", name: "Old job", quick_action_enabled: true, enabled: true, visible: true, executable: true, job_template_id: "old-template" },
+      job_template: { id: "old-template", enabled: true, name: "Old template", inventory: { kind: "managed", target_set_id: "old-set" } },
     };
-    client.setQueryData(["playbooks", "target-assignments", host.id], { target: {}, items: [oldJob] }, { updatedAt: intentStartedAt - 60_000 });
+    client.setQueryData(["playbooks", "target-assignments", host.id, "operator"], { target: {}, items: [oldJob] }, { updatedAt: intentStartedAt - 60_000 });
     let resolvePlaybook!: (value: unknown) => void;
     playbookApiMock.getTargetPlaybookAssignments.mockImplementation(() => new Promise((resolve) => { resolvePlaybook = resolve; }));
     useConnectionLaunchOptionsMock.mockReturnValue({
@@ -484,8 +486,8 @@ describe("QuickAccessButtons CONNECT gating", () => {
       resolvePlaybook({
         target: {},
         items: [{
-          assignment: { id: "fresh-job", name: "Fresh job", quick_action_enabled: true, enabled: true, executable: true, job_template_id: "fresh-template" },
-          job_template: { id: "fresh-template", name: "Fresh template", inventory: { kind: "managed", target_set_id: "fresh-set" } },
+          assignment: { id: "fresh-job", name: "Fresh job", quick_action_enabled: true, enabled: true, visible: true, executable: true, job_template_id: "fresh-template" },
+          job_template: { id: "fresh-template", enabled: true, name: "Fresh template", inventory: { kind: "managed", target_set_id: "fresh-set" } },
         }],
       });
       await Promise.resolve();

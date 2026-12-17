@@ -1,5 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from "react";
-import { useNavigate, useParams, useSearchParams } from "react-router";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import PageState from "@/shared/ui-shared/PageState";
@@ -42,7 +42,7 @@ import { inventoryErrorMessage } from "@/features/inventory/inventoryErrors";
 import { inventoryResourceDisplayName, inventoryResourceOptions, inventoryResourceOptionsQuery } from "@/features/inventory/resourceOptions";
 import {
   isInventoryEntityKey,
-  INVENTORY_RESOURCES_PATH,
+  inventoryResourceReturnPath,
 } from "@/features/inventory/resourceLinks";
 import EntityCustomFieldsSection, {
   type EntityCustomFieldsHandle,
@@ -96,17 +96,6 @@ function disabledDraftKeys(
 /** Any nested create frame below the root differs from its pristine draft. */
 function hasDirtyNestedFrame(stack: EntityCreateFrame[]): boolean {
   return stack.length > 1 && stack.slice(1).some(frameIsDirty);
-}
-
-/** The edit form is dirty when the root draft changed, an auxiliary input was
- *  touched, or a nested create frame holds unsaved input. */
-function editDraftIsDirty(
-  draft: EntityFormValues,
-  initialDraft: EntityFormValues,
-  auxTouched: boolean,
-  nestedDirty: boolean,
-): boolean {
-  return JSON.stringify(draft) !== JSON.stringify(initialDraft) || auxTouched || nestedDirty;
 }
 
 /** A create frame is dirty when its draft differs from that entity's pristine
@@ -311,14 +300,29 @@ const EntityEditEditor = ({
   const [draft, setDraft] = useState<EntityFormValues>(initialDraft);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
-  // Custom fields / local context / nested editor own their inputs; a captured
-  // change marks the whole editor dirty so the leave guard covers them too.
-  const [auxTouched, setAuxTouched] = useState(false);
+  // Every auxiliary editor reports its own unsaved state; a change event on the
+  // form (including nested inputs) is not itself a dirty signal.
+  const [customFieldsDirty, setCustomFieldsDirty] = useState(false);
+  const [localContextDirty, setLocalContextDirty] = useState(false);
   const customFieldsHandle = useRef<EntityCustomFieldsHandle | null>(null);
   const localContextHandle = useRef<EntityLocalContextHandle | null>(null);
   const nestedRef = useRef<NestedEditorPanelHandle | null>(null);
+  const editorBody = useRef<HTMLDivElement>(null);
+  const { hash } = useLocation();
+  useLayoutEffect(() => {
+    if (hash !== "#interfaces" && hash !== "#local-context") return;
+    const section = editorBody.current?.querySelector<HTMLElement>(hash);
+    section?.focus({ preventScroll: true });
+    section?.scrollIntoView({ block: "start" });
+  }, [hash]);
   const [primaryIp4Id, setPrimaryIp4Id] = useState(editing.primaryIp4Id ?? "");
   const [primaryIp6Id, setPrimaryIp6Id] = useState(editing.primaryIp6Id ?? "");
+  const [relationsDirty, setRelationsDirty] = useState(false);
+  const [relationsInvalid, setRelationsInvalid] = useState(false);
+  const onRelationsChange = useCallback((dirty: boolean, invalid: boolean) => {
+    setRelationsDirty(dirty);
+    setRelationsInvalid(invalid);
+  }, []);
   const { stack, top, depth, push, pop, setField, setErrors: setChildErrors, resolve, setCustomFields } =
     useEntityCreateStack(entity);
   const creationFieldsHandle = useRef<EntityCustomFieldsHandle | null>(null);
@@ -352,8 +356,12 @@ const EntityEditEditor = ({
   // blank inline-create frame is active, and an untouched nested frame is not
   // dirty. The edit form's root draft is the seeded `draft` state, not the
   // create stack's root frame.
-  const nestedDirty = hasDirtyNestedFrame(stack);
-  const dirty = editDraftIsDirty(draft, initialDraft, auxTouched, nestedDirty);
+  const ownFieldsDirty = JSON.stringify(draft) !== JSON.stringify(initialDraft);
+  const primaryIp4Dirty = primaryIp4Id !== (editing.primaryIp4Id ?? "");
+  const primaryIp6Dirty = primaryIp6Id !== (editing.primaryIp6Id ?? "");
+  const hostDirty = ownFieldsDirty || customFieldsDirty || localContextDirty || primaryIp4Dirty || primaryIp6Dirty;
+  const nestedRowsDirty = hasDirtyNestedFrame(stack) || relationsDirty;
+  const dirty = hostDirty || nestedRowsDirty;
 
   const requestBack = () => {
     if (creatingInline) pop();
@@ -385,51 +393,76 @@ const EntityEditEditor = ({
 
   const submitEdit = useCallback(async () => {
     if (!canUpdate) return;
-    const errs = validateEntityDraft(entity, draft, t);
-    setErrors(errs);
-    if (Object.keys(errs).length > 0) return;
-    const resource = draftToResourceUpdate(entity, draft, singular, editing, initialDraft);
-    if (nestedSpecs.length > 0) {
-      resource.primaryIp4Id = primaryIp4Id || undefined;
-      resource.primaryIp6Id = primaryIp6Id || undefined;
+    if (nestedRef.current?.hasPrimaryFamilyChange(primaryIp4Id, primaryIp6Id)) {
+      notify("error", t("nestedEditor.primaryIpFamilyBusy"));
+      return;
     }
-    try {
-      if (cfEntityKind) resource.customFields = buildCreateCustomFields(customFieldsHandle.current);
-      if (ccEntityKind) resource.localContextData = localContextHandle.current?.buildPayload();
-    } catch (err) {
-      if (err instanceof CustomFieldValidationError) {
-        notify("error", customFieldValidationMessage(t, err));
-        return;
+    // A pure nested edit does not touch the host draft: validate and build the
+    // parent payload only when a host-owned value actually changed.
+    let resource: ReturnType<typeof draftToResourceUpdate> | undefined;
+    if (hostDirty) {
+      const errs = validateEntityDraft(entity, draft, t);
+      setErrors(errs);
+      if (Object.keys(errs).length > 0) return;
+      resource = draftToResourceUpdate(entity, draft, singular, editing, initialDraft);
+      let customFields: Record<string, unknown> | undefined;
+      let localContext: unknown;
+      try {
+        if (cfEntityKind) customFields = buildCreateCustomFields(customFieldsHandle.current);
+        if (ccEntityKind) localContext = localContextHandle.current?.buildPayload();
+      } catch (err) {
+        if (err instanceof CustomFieldValidationError) {
+          notify("error", customFieldValidationMessage(t, err));
+          return;
+        }
+        if (err instanceof LocalContextValidationError) {
+          notify("error", t("configContexts.local.invalidJson"));
+          return;
+        }
+        throw err;
       }
-      if (err instanceof LocalContextValidationError) {
-        notify("error", t("configContexts.local.invalidJson"));
-        return;
+      if (cfEntityKind) {
+        if (customFields !== undefined) resource.customFields = customFields;
+        else delete resource.customFields;
       }
-      throw err;
+      if (ccEntityKind) {
+        if (localContext !== undefined) resource.localContextData = localContext;
+        else delete resource.localContextData;
+      }
+      if (nestedSpecs.length > 0) {
+        // Send only the changed family; an empty selection is an explicit null
+        // clear, never an implicit omission.
+        if (primaryIp4Dirty) resource.primaryIp4Id = primaryIp4Id || null;
+        if (primaryIp6Dirty) resource.primaryIp6Id = primaryIp6Id || null;
+      }
     }
     setSubmitting(true);
     try {
-      const { id: resourceId, ...payload } = resource;
-      const updated = await updateResource(entity, resourceId, payload);
+      let savedName = editing.name;
+      if (resource) {
+        const { id: resourceId, ...payload } = resource;
+        const updated = await updateResource(entity, resourceId, payload);
+        savedName = updated.name;
+      }
       // Child failures retain the mounted tree and its retryable drafts. Do not
       // remove the active detail query or announce the whole form as saved.
       const nestedResult = await nestedRef.current?.save();
       if (nestedResult && !nestedResult.ok) return;
       await qc.invalidateQueries({ queryKey: ["inventory", "resources", entity] });
       await qc.invalidateQueries({ queryKey: ["inspector"] });
-      qc.removeQueries({ queryKey: ["inventory", "resources", entity, "edit-detail", resourceId] });
+      qc.removeQueries({ queryKey: ["inventory", "resources", entity, "edit-detail", editing.id] });
       if (ccEntityKind) {
-        await qc.invalidateQueries({ queryKey: ["inventory", "config-context", ccEntityKind, resourceId] });
+        await qc.invalidateQueries({ queryKey: ["inventory", "config-context", ccEntityKind, editing.id] });
       }
       await qc.invalidateQueries({ queryKey: CONNECTION_TARGETS_QUERY_KEY });
-      notify("success", t("inventory.resources.updated", { name: updated.name }));
+      notify("success", t("inventory.resources.updated", { name: savedName }));
       onBack();
     } catch (err) {
       notify("error", inventoryErrorMessage(t, err, entity));
     } finally {
       setSubmitting(false);
     }
-  }, [canUpdate, ccEntityKind, cfEntityKind, draft, editing, entity, initialDraft, nestedSpecs, onBack, primaryIp4Id, primaryIp6Id, qc, setErrors, setSubmitting, singular, t]);
+  }, [canUpdate, ccEntityKind, cfEntityKind, draft, editing, entity, hostDirty, initialDraft, nestedSpecs.length, onBack, primaryIp4Dirty, primaryIp4Id, primaryIp6Dirty, primaryIp6Id, qc, setErrors, setSubmitting, singular, t]);
 
   // The save handler picks the inline-create or root-edit submit path; both
   // submit functions are memoised so this selection stays stable.
@@ -460,6 +493,7 @@ const EntityEditEditor = ({
         dirty={dirty}
         saveLabel={creatingInline ? t("create") : t("saveChanges")}
         onSave={onSaveHandler}
+        saveDisabled={!creatingInline && relationsInvalid}
         saving={submitting}
         breadcrumbLabel={t("inventory.resources.title")}
         dirtyMessage={t("entityEditor.unsavedChanges")}
@@ -481,7 +515,7 @@ const EntityEditEditor = ({
             onRequestCreate={push}
           />
         ) : (
-          <div className="flex flex-col gap-4" onChangeCapture={() => setAuxTouched(true)}>
+          <div ref={editorBody} className="flex flex-col gap-4">
             <EntityFormBody
               entity={entity}
               editingId={editing.id}
@@ -505,12 +539,12 @@ const EntityEditEditor = ({
                           entity={entity}
                           rootRealId={editing.id}
                           readOnly={!canUpdate}
-                          hideSave
+                          onDraftChange={onRelationsChange}
                           primarySelection={{
                             current4: primaryIp4Id,
                             current6: primaryIp6Id,
                             onSelect: (ipRealId, isV6) =>
-                              isV6 ? setPrimaryIp6Id(ipRealId) : setPrimaryIp4Id(ipRealId),
+                              isV6 ? setPrimaryIp6Id(ipRealId ?? "") : setPrimaryIp4Id(ipRealId ?? ""),
                           }}
                         />
                       </div>
@@ -526,6 +560,7 @@ const EntityEditEditor = ({
                   entityId={editing.id}
                   subject={customFieldSubject(entity, draft)}
                   customFields={customFieldsMap}
+                  onDirtyChange={setCustomFieldsDirty}
                   onRegister={(handle) => { customFieldsHandle.current = handle; }}
                 />
               </FormSection>
@@ -533,15 +568,12 @@ const EntityEditEditor = ({
 
             {ccEntityKind && (
               <>
-                <FormSection>
-                  <EntityLocalContextSection
-                    localContextData={editing.localContextData}
-                    onRegister={(handle) => { localContextHandle.current = handle; }}
-                  />
-                </FormSection>
-                <FormSection>
-                  <RenderedConfigContextPanel kind={ccEntityKind} entityId={editing.id} />
-                </FormSection>
+                <EntityLocalContextSection
+                  localContextData={editing.localContextData}
+                  onDirtyChange={setLocalContextDirty}
+                  onRegister={(handle) => { localContextHandle.current = handle; }}
+                />
+                <RenderedConfigContextPanel kind={ccEntityKind} entityId={editing.id} />
               </>
             )}
           </div>
@@ -565,7 +597,7 @@ const EntityResourceEditorPage = () => {
   const { can } = usePermissions();
 
   const entity = isInventoryEntityKey(entityParam) ? entityParam : null;
-  const returnTo = searchParams.get("return") || `${INVENTORY_RESOURCES_PATH}?entity=${entityParam ?? ""}`;
+  const returnTo = inventoryResourceReturnPath(searchParams.get("return"), entity);
   const onBack = () => { void navigate(returnTo, { replace: true }); };
 
   const detailQuery = useQuery({
@@ -575,7 +607,7 @@ const EntityResourceEditorPage = () => {
     staleTime: 5_000,
   });
 
-  const backLabel = t(returnTo === "/connections" ? "connections.catalogue.back" : "inventory.resources.form.backToList");
+  const backLabel = t(/^\/connections(?:[?#]|$)/.test(returnTo) ? "connections.catalogue.back" : "inventory.resources.form.backToList");
   const stateTitle = entity ? singularOf(entity) : t("inventory.resources.title");
 
   if (!entity) {

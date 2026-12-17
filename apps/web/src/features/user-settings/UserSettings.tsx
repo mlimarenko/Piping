@@ -11,12 +11,12 @@ import SurfaceCard, { SurfaceCardHeader, SurfaceCardContent } from "@/shared/ui-
 import RowActions from "@/shared/ui-shared/RowActions";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import SettingsCatalog from "@/features/settings/SettingsCatalog";
 import TelemetryConsentSetting from "./TelemetryConsentSetting";
-import { Button } from "@/shared/ui-primitives/button";
-import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import { mergeTokenScopeOptions, tokenScopeCatalogEntry } from "@/features/user-settings/tokenScopes";
@@ -43,7 +43,6 @@ import {
   KeyRound,
   Star,
   Shield,
-  Lock,
   Palette,
   Monitor as MonitorIcon,
   Database,
@@ -364,7 +363,7 @@ const UserSettings = () => {
               </Link>
             </DropdownMenuItem>
             {!r.isDefault && <DropdownMenuItem onSelect={() => credSetDefault.mutate(r.id)}><Star className="size-4" />{t("userSettings.setDefault")}</DropdownMenuItem>}
-            <DropdownMenuItem variant="destructive" onSelect={() => { returnFocus.current = rowTriggers.current.get(r.id) ?? null; setCredDeleteTarget(r); }}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>
+            <DropdownMenuItem data-variant="destructive" onSelect={() => { returnFocus.current = rowTriggers.current.get(r.id) ?? null; setCredDeleteTarget(r); }}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>
           </RowActions>
         ),
       },
@@ -456,7 +455,7 @@ const UserSettings = () => {
         excludeFromSettings: true,
         render: (r: ApiToken) => (
           <RowActions label={`${t("actions")}: ${r.name}`} ref={(node) => { if (node) rowTriggers.current.set(`token:${r.id}`, node); else rowTriggers.current.delete(`token:${r.id}`); }}>
-            <DropdownMenuItem variant="destructive" onSelect={() => { returnFocus.current = rowTriggers.current.get(`token:${r.id}`) ?? null; setTokenDeleteTarget(r); }}>
+            <DropdownMenuItem data-variant="destructive" onSelect={() => { returnFocus.current = rowTriggers.current.get(`token:${r.id}`) ?? null; setTokenDeleteTarget(r); }}>
               <Trash2 className="size-4" />{t("revoke")}
             </DropdownMenuItem>
           </RowActions>
@@ -545,103 +544,75 @@ const UserSettings = () => {
 
         <div className="flex min-w-0 flex-col gap-4">
           {activeSection === "profile" ? (
-            <>
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-                <SurfaceCard className="overflow-hidden">
-                  <SurfaceCardHeader title={<span className="flex items-center gap-2"><Shield className="size-4 text-primary" aria-hidden="true" />{t("userSettings.currentUser")}</span>} />
-                  <SurfaceCardContent className="flex flex-col gap-3">
-                    {meQuery.isPending ? (
-                      <PageState kind="loading" title={t("userSettings.loadingUser")} />
-                    ) : currentUser ? (
-                      <>
-                        <div className="flex items-center gap-3">
-                          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-accent">
-                            <span className="text-lg font-bold text-primary">
-                              {currentUser.username.charAt(0).toUpperCase()}
-                            </span>
-                          </div>
-                          <div className="min-w-0">
-                            <p className="truncate text-sm font-medium text-foreground">
-                              {currentUser.username}
-                            </p>
-                            <p className="truncate text-sm text-muted-foreground">
-                              {currentUser.email}
-                            </p>
-                          </div>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
+            meQuery.isPending ? (
+              <PageState kind="loading" title={t("userSettings.loadingUser")} />
+            ) : !currentUser ? (
+              <PageState kind="error" title={t("userSettings.userLoadFailed")}
+                action={<Button variant="outline" disabled={meQuery.isFetching} onClick={() => { void meQuery.refetch(); }}>{t("retry")}</Button>} />
+            ) : (
+              <div className="@container/account">
+                <div className="grid items-start gap-4 @[640px]/account:grid-cols-2">
+                  <SurfaceCard>
+                    <SurfaceCardHeader title={t("userSettings.currentUser")} />
+                    <SurfaceCardContent className="flex flex-col gap-4 pt-0">
+                      <div className="flex min-w-0 flex-col gap-1 text-sm [overflow-wrap:anywhere]">
+                        <p className="font-medium text-foreground">{currentUser.username}</p>
+                        {currentUser.email && <p className="text-muted-foreground">{currentUser.email}</p>}
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
                           <span className="bg-muted rounded px-2 py-0.5 text-xs">
                             {currentUser.authSource ?? t("userSettings.local")}
                           </span>
-                          <StatusChip
+                          {currentUser.status && <StatusChip
                             status={currentUser.status === "active" ? "positive" : "neutral"}
-                            label={
-                              currentUser.status
-                                ? t(`statuses.${currentUser.status}`, currentUser.status)
-                                : ""
-                            }
-                          />
+                            label={t(`statuses.${currentUser.status}`, currentUser.status)}
+                          />}
                         </div>
-                      </>
-                    ) : null}
-                  </SurfaceCardContent>
-                </SurfaceCard>
-
-                <SurfaceCard className="overflow-hidden lg:col-span-2">
-                  <SurfaceCardHeader title={<span className="flex items-center gap-2"><KeyRound className="size-4 text-primary" aria-hidden="true" />{t("userSettings.loginPassword")}</span>} />
-                  <SurfaceCardContent className="flex flex-col gap-3">
-                    {meQuery.isPending ? (
-                      <PageState kind="loading" title={t("userSettings.loadingUser")} />
-                    ) : currentUser?.authSource === "local" ? (
-                      <form noValidate onSubmit={handlePasswordChange} className="flex flex-col gap-3" aria-busy={passwordChange.isPending}>
-                        {PASSWORD_FIELDS.map(field => {
-                          const id = `account-${field.replace(/Password$/, "-password")}`;
-                          const error = passwordErrors[field];
-                          return (
-                            <FormField key={field} htmlFor={id} label={t(`userSettings.${field}`)} required
-                              error={error ? t(`userSettings.${error}`) : undefined}>
-                              <FormFieldControl>
-                              <Input id={id} type="password"
-                                ref={input => { passwordInputs.current[field] = input; }}
-                                autoComplete={field === "currentPassword" ? "current-password" : "new-password"}
-                                value={passwordForm[field]} disabled={passwordChange.isPending}
-                                onChange={event => updatePasswordField(field, event.target.value)} />
-                              </FormFieldControl>
-                            </FormField>
-                          );
-                        })}
-                        {passwordSubmitError ? <p role="alert" className="text-sm text-destructive">{t("userSettings.passwordChangeFailed")}</p> : null}
-                        {passwordChange.isPending ? <p role="status" className="sr-only">{t("userSettings.passwordSaving")}</p> : null}
-                        <Button type="submit" className="self-start" disabled={passwordChange.isPending}>
-                          {t(passwordChange.isPending ? "userSettings.passwordSaving" : "userSettings.changePassword")}
-                        </Button>
-                      </form>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">
-                        {t("userSettings.externalPasswordHint")}
-                      </p>
-                    )}
-                  </SurfaceCardContent>
-                </SurfaceCard>
-
-                <SurfaceCard className="overflow-hidden lg:col-span-3">
-                  <SurfaceCardHeader title={<span className="flex items-center gap-2"><Lock className="size-4 text-primary" aria-hidden="true" />{t("userSettings.session")}</span>} />
-                  <SurfaceCardContent className="flex flex-col gap-2">
-                    {currentUser?.expiresAt ? (
-                      <p className="text-sm text-muted-foreground">
-                        {t("userSettings.sessionExpires", {
-                          date: formatSessionExpiry(currentUser.expiresAt, i18n.language),
-                        })}
-                      </p>
-                    ) : (
-                      <p className="text-sm text-muted-foreground">
-                        {t("userSettings.sessionActive")}
-                      </p>
-                    )}
-                  </SurfaceCardContent>
-                </SurfaceCard>
+                      </div>
+                      <dl className="border-t border-border pt-3 text-sm">
+                        <dt className="font-medium">{t("userSettings.session")}</dt>
+                        <dd className="mt-1 text-muted-foreground">
+                          {currentUser.expiresAt ? t("userSettings.sessionExpires", {
+                            date: formatSessionExpiry(currentUser.expiresAt, i18n.language),
+                          }) : t("userSettings.sessionActive")}
+                        </dd>
+                      </dl>
+                    </SurfaceCardContent>
+                  </SurfaceCard>
+                  <SurfaceCard>
+                    <SurfaceCardHeader title={t("userSettings.loginPassword")} />
+                    <SurfaceCardContent className="pt-0">
+                      {currentUser.authSource === "local" ? (
+                        <form noValidate onSubmit={handlePasswordChange} className="flex flex-col gap-3" aria-busy={passwordChange.isPending}>
+                          {PASSWORD_FIELDS.map(field => {
+                            const id = `account-${field.replace(/Password$/, "-password")}`;
+                            const error = passwordErrors[field];
+                            return (
+                              <FormField key={field} htmlFor={id} label={t(`userSettings.${field}`)} required
+                                error={error ? t(`userSettings.${error}`) : undefined}>
+                                <FormFieldControl>
+                                  <Input id={id} type="password"
+                                    ref={input => { passwordInputs.current[field] = input; }}
+                                    autoComplete={field === "currentPassword" ? "current-password" : "new-password"}
+                                    value={passwordForm[field]} disabled={passwordChange.isPending}
+                                    onChange={event => updatePasswordField(field, event.target.value)} />
+                                </FormFieldControl>
+                              </FormField>
+                            );
+                          })}
+                          {passwordSubmitError && <p role="alert" className="text-sm text-destructive">{t("userSettings.passwordChangeFailed")}</p>}
+                          {passwordChange.isPending && <p role="status" className="sr-only">{t("userSettings.passwordSaving")}</p>}
+                          <Button type="submit" className="h-auto min-h-9 max-w-full self-start whitespace-normal py-2" loading={passwordChange.isPending}>
+                            {t(passwordChange.isPending ? "userSettings.passwordSaving" : "userSettings.changePassword")}
+                          </Button>
+                        </form>
+                      ) : (
+                        <p className="text-sm text-muted-foreground">{t("userSettings.externalPasswordHint")}</p>
+                      )}
+                    </SurfaceCardContent>
+                  </SurfaceCard>
+                </div>
               </div>
-            </>
+            )
           ) : null}
 
           {activeSection === "interface" ? (

@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import "@/shared/i18n";
 
 import DataTable from "./DataTable";
 import type { UseTableColumnVisibilityResult } from "./useTableColumnVisibility";
 
 const columnVisibilityState: UseTableColumnVisibilityResult = {
+  hasOverride: true,
   hiddenColumns: new Set<string>(),
   setHidden: vi.fn(),
   reset: vi.fn(),
@@ -41,6 +42,14 @@ describe("DataTable", () => {
     expect(sort.closest("th")).toHaveAttribute("aria-sort", "ascending");
   });
 
+  it("renders the sort control through the shared button contract", () => {
+    render(<DataTable columns={columns} data={rows} getRowKey={(row) => row.id} />);
+    const sort = screen.getByRole("button", { name: "Name" });
+    expect(sort).toHaveAttribute("data-slot", "button");
+    expect(sort).toHaveAttribute("data-variant", "ghost");
+    expect(sort).toHaveAttribute("data-column-sort-trigger", "true");
+  });
+
   it("keeps existing rows visible while a background load is in progress", () => {
     render(
       <DataTable
@@ -66,7 +75,7 @@ describe("DataTable", () => {
         columns={columns}
         data={manyRows}
         getRowKey={(row) => row.id}
-        selectable
+        getSelectionLabel={row => row.name}
         selectedKeys={new Set()}
         onSelectionChange={onSelectionChange}
         virtualizeRows={{ threshold: 10 }}
@@ -237,7 +246,7 @@ describe("DataTable", () => {
     expect(onSortChange).toHaveBeenCalledWith(null);
   });
 
-  it("opens faceted column filters and reports selected values", () => {
+  it("opens short faceted filters on the first choice without a search field", async () => {
     const onColumnFilterChange = vi.fn();
     const facetedColumns = [
       {
@@ -264,16 +273,11 @@ describe("DataTable", () => {
     const dialog = screen.getByRole("dialog");
     const trigger = screen.getByRole("button", { name: /filter.*name/i });
     expect(trigger).toHaveAttribute("data-column-filter-selected-count", "0");
-    expect(within(dialog).getByText("Persistent row")).toBeInTheDocument();
+    const firstChoice = within(dialog).getByRole("checkbox", { name: /persistent row/i });
+    expect(within(dialog).queryByRole("textbox")).not.toBeInTheDocument();
+    await waitFor(() => expect(firstChoice).toHaveFocus());
 
-    const filterSearch = within(dialog).getByPlaceholderText(/search values/i);
-    expect(filterSearch).toHaveAttribute("data-column-filter-search", "true");
-    fireEvent.change(filterSearch, {
-      target: { value: "other" },
-    });
-    expect(within(dialog).queryByText("Persistent row")).not.toBeInTheDocument();
-
-    fireEvent.click(within(dialog).getByRole("button", { name: /other row/i }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /other row/i }));
 
     expect(onColumnFilterChange).toHaveBeenCalledWith("name", ["Other row"]);
   });
@@ -302,7 +306,7 @@ describe("DataTable", () => {
 
     fireEvent.click(trigger);
     const dialog = screen.getByRole("dialog");
-    const selectedOption = within(dialog).getByRole("button", { name: /active/i });
+    const selectedOption = within(dialog).getByRole("checkbox", { name: /active/i });
     expect(selectedOption).toHaveAttribute("data-column-filter-option-selected", "true");
 
     fireEvent.click(within(dialog).getByRole("button", { name: /clear.*status.*filter/i }));
@@ -354,8 +358,8 @@ describe("DataTable", () => {
 
     expect(within(dialog).getByText("Name")).toBeInTheDocument();
     expect(within(dialog).getByText("Fixed")).toBeInTheDocument();
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /name/i })).toBeDisabled();
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /status/i })).toHaveAttribute(
+    expect(within(dialog).getByRole("checkbox", { name: /name/i })).toBeDisabled();
+    expect(within(dialog).getByRole("checkbox", { name: /status/i })).toHaveAttribute(
       "aria-checked",
       "false",
     );
@@ -409,7 +413,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    const statusToggle = within(dialog).getByRole("menuitemcheckbox", { name: /status/i });
+    const statusToggle = within(dialog).getByRole("checkbox", { name: /status/i });
 
     expect(screen.getByRole("columnheader", { name: /status/i })).toBeInTheDocument();
     expect(statusToggle).toBeDisabled();
@@ -438,7 +442,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    const statusToggle = within(dialog).getByRole("menuitemcheckbox", { name: /status/i });
+    const statusToggle = within(dialog).getByRole("checkbox", { name: /status/i });
 
     expect(statusToggle).toBeDisabled();
     expect(statusToggle).toHaveAttribute("aria-checked", "true");
@@ -490,10 +494,10 @@ describe("DataTable", () => {
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
     // "name" is the first column and non-hideable by default; "status"/"owner" listed.
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /status/i })).toBeInTheDocument();
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /owner/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /status/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /owner/i })).toBeInTheDocument();
 
-    fireEvent.click(within(dialog).getByRole("menuitemcheckbox", { name: /status/i }));
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /status/i }));
 
     expect(columnVisibilityState.setHidden).toHaveBeenCalledTimes(1);
     expect(columnVisibilityState.setHidden).toHaveBeenCalledWith(new Set(["status"]));
@@ -511,7 +515,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /name/i })).toBeDisabled();
+    expect(within(dialog).getByRole("checkbox", { name: /name/i })).toBeDisabled();
     expect(within(dialog).getByText("Fixed")).toBeInTheDocument();
   });
 
@@ -534,13 +538,12 @@ describe("DataTable", () => {
       .map((header) => header.textContent?.trim())
       .filter((value): value is string => Boolean(value));
     const checkedEntryNames = within(dialog)
-      .getAllByRole("menuitemcheckbox")
-      .filter((entry) => entry.getAttribute("aria-checked") === "true")
-      .map((entry) => entry.textContent?.replace("Fixed", "").trim())
+      .getAllByRole("checkbox", { checked: true })
+      .map((entry) => entry.querySelector('[data-slot="column-label"]')?.textContent?.trim())
       .filter((value): value is string => Boolean(value));
 
     expect(visibleHeaderNames.sort()).toEqual(checkedEntryNames.sort());
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /status/i })).toHaveAttribute(
+    expect(within(dialog).getByRole("checkbox", { name: /status/i })).toHaveAttribute(
       "aria-checked",
       "false",
     );
@@ -582,7 +585,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).queryByRole("menuitemcheckbox", { name: /details/i })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: /details/i })).not.toBeInTheDocument();
     expect(within(dialog).getByText("3 shown")).toBeInTheDocument();
   });
 
@@ -610,7 +613,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    expect(within(dialog).queryByRole("menuitemcheckbox", { name: /details/i })).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("checkbox", { name: /details/i })).not.toBeInTheDocument();
     expect(within(dialog).getByText("3 shown")).toBeInTheDocument();
   });
 
@@ -695,7 +698,7 @@ describe("DataTable", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    const ownerToggle = within(dialog).getByRole("menuitemcheckbox", { name: /owner/i });
+    const ownerToggle = within(dialog).getByRole("checkbox", { name: /owner/i });
     expect(ownerToggle).toBeDisabled();
 
     fireEvent.click(ownerToggle);
@@ -739,6 +742,10 @@ describe("DataTable column filter menu contract", () => {
             filterOptions: [
               { value: "mcp.tool.invoked", label: "MCP tool call", secondary: "mcp.tool.invoked" },
               { value: "other", label: "Other row" },
+              { value: "create", label: "Create row" },
+              { value: "delete", label: "Delete row" },
+              { value: "export", label: "Export rows" },
+              { value: "import", label: "Import rows" },
             ],
           },
         ]}
@@ -753,7 +760,7 @@ describe("DataTable column filter menu contract", () => {
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByText("mcp.tool.invoked")).toBeInTheDocument();
 
-    fireEvent.change(within(dialog).getByPlaceholderText(/search values/i), {
+    fireEvent.change(within(dialog).getByRole("textbox", { name: /search choices/i }), {
       target: { value: "mcp.tool" },
     });
     expect(within(dialog).getByText("MCP tool call")).toBeInTheDocument();

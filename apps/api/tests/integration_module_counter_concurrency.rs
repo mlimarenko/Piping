@@ -15,7 +15,7 @@ async fn counter_fixture_pool() -> Result<PgPool, TestError> {
         .acquire_timeout(std::time::Duration::from_secs(10))
         .connect(&url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&db).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db).await?;
     Ok(db)
 }
 

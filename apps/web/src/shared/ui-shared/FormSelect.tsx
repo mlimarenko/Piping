@@ -19,6 +19,8 @@ export interface FormSelectProps<TValue extends string = string> {
   id?: string;
   value: TValue;
   onValueChange: (value: TValue) => void;
+  onOpenChange?: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   options: FormSelectOption<TValue>[];
   label?: ReactNode;
   placeholder?: string;
@@ -42,6 +44,8 @@ const FormSelect = <TValue extends string = string>({
   id,
   value,
   onValueChange,
+  onOpenChange,
+  onCloseAutoFocus,
   options,
   label,
   placeholder,
@@ -59,6 +63,8 @@ const FormSelect = <TValue extends string = string>({
 }: FormSelectProps<TValue>) => {
   const generatedId = useId();
   const fieldId = id ?? generatedId;
+  // Radix reserves "" for the placeholder. Only encode it when it is a real choice.
+  const emptyOption = options.some(option => option.value === "") ? generatedId : "";
 
   return (
     <FormField
@@ -72,26 +78,28 @@ const FormSelect = <TValue extends string = string>({
       labelAccessory={labelAccessory}
     >
       <Select
-        value={value}
-        onValueChange={(next) => onValueChange(next as TValue)}
+        value={value || emptyOption}
+        onOpenChange={onOpenChange}
+        onValueChange={next => onValueChange((next === emptyOption ? "" : next) as TValue)}
         disabled={disabled}
       >
         <FormFieldControl>
           <SelectTrigger
+            wrap
             id={fieldId}
             aria-label={rest["aria-label"]}
             aria-invalid={rest["aria-invalid"]}
             aria-describedby={rest["aria-describedby"]}
-            className={cn("h-9 text-sm", triggerClassName)}
+            className={triggerClassName}
           >
             <SelectValue placeholder={placeholder} />
           </SelectTrigger>
         </FormFieldControl>
-        <SelectContent className={contentClassName}>
+        <SelectContent className={contentClassName} onCloseAutoFocus={onCloseAutoFocus}>
           {options.map((option) => (
             <SelectItem
               key={option.value}
-              value={option.value}
+              value={option.value || emptyOption}
               disabled={option.disabled}
               className={cn("text-sm", itemClassName)}
             >

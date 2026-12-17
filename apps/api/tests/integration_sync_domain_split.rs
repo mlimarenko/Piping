@@ -10,22 +10,22 @@ use chrono::Utc;
 use serde_json::json;
 use uuid::Uuid;
 
-use piping_backend::contexts::sync::application::lock::DomainLease;
-use piping_backend::contexts::sync::application::{CommitPrincipal, PrincipalCommitAuthorisation};
-use piping_backend::contexts::sync::domain::{
-    InventoryBinding, InventoryEntity, InventoryIdentity, LocalInventoryCatalogView, MappingRef,
-    OutboundBindingChange, OutboundEvent, OutboundEventStatus, Provider, ProviderType,
-};
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
-use piping_backend::contexts::sync::infrastructure::{
-    OutboundEventRepository, ProviderRepository, SqlxOutboundEventRepository,
-    SqlxProviderRepository,
-};
 use piping_inventory_domain::access_control::domain::service_principal_preset::inventory_source_default_policy;
 use piping_inventory_domain::access_control::infrastructure::{
     PolicyRepository, SqlxPolicyRepository,
 };
 use piping_inventory_domain::errors::AppError;
+use piping_sync::application::lock::DomainLease;
+use piping_sync::application::{CommitPrincipal, PrincipalCommitAuthorisation};
+use piping_sync::domain::{
+    InventoryBinding, InventoryEntity, InventoryIdentity, LocalInventoryCatalogView, MappingRef,
+    OutboundBindingChange, OutboundEvent, OutboundEventStatus, Provider, ProviderType,
+};
+use piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
+use piping_sync::infrastructure::{
+    OutboundEventRepository, ProviderRepository, SqlxOutboundEventRepository,
+    SqlxProviderRepository,
+};
 
 use common::{build_test_app_state, build_test_db_pool};
 
@@ -286,7 +286,7 @@ async fn second_transport_resolves_and_acks_the_bound_domain() -> TestResult {
     // B resolves the binding of its domain, not its own identity.
     let catalog = LocalInventoryCatalog::new(pool.clone());
     let binding = catalog
-        .binding_for_local(InventoryEntity::Site, local_id)
+        .binding_for_local_in_domain(InventoryEntity::Site, local_id, domain)
         .await?
         .ok_or("the bound site must resolve through its domain")?;
     assert_eq!(binding.identity.domain_id, domain);

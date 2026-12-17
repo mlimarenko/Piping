@@ -6,8 +6,10 @@ import { AlertCircle, ArrowUpDown, Loader2, ZoomIn, ZoomOut } from "lucide-react
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type { Resource } from "@/shared/api/types";
 import FormSection from "@/shared/ui-shared/FormSection";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import { Badge } from "@/shared/ui-primitives/badge";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Button } from "@/shared/ui-primitives/button";
 import { cn } from "@/shared/lib/utils";
 import {
@@ -635,31 +637,28 @@ export default function RackElevationSection({ resource, raw }: RackElevationSec
                   />
                 </label>
 
-                <label className="flex flex-col gap-1">
-                  <span className="font-medium text-muted-foreground">
-                    {t("inventory.rackElevation.placementFaceLabel")}
-                  </span>
-                  <select
-                    disabled={draftUnpositioned || placementMutation.isPending}
-                    value={draftFace}
-                    onChange={(e) => {
-                      setDraftFace(e.target.value === "rear" ? "rear" : "front");
-                      setSaveError(null);
-                    }}
-                    className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-                  >
-                    <option value="front">{t("inventory.rackElevation.faceFront")}</option>
-                    <option value="rear">{t("inventory.rackElevation.faceRear")}</option>
-                  </select>
-                </label>
+                <FormSelect<RackFace>
+                  label={t("inventory.rackElevation.placementFaceLabel")}
+                  labelClassName="font-medium text-muted-foreground"
+                  triggerClassName="min-w-[min(6rem,100%)] px-2 text-xs"
+                  disabled={draftUnpositioned || placementMutation.isPending}
+                  value={draftFace}
+                  options={[
+                    { value: "front", label: t("inventory.rackElevation.faceFront") },
+                    { value: "rear", label: t("inventory.rackElevation.faceRear") },
+                  ]}
+                  onValueChange={(face) => {
+                    setDraftFace(face);
+                    setSaveError(null);
+                  }}
+                />
 
                 <label className="inline-flex h-8 items-center gap-1.5 text-muted-foreground">
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={draftUnpositioned}
                     disabled={placementMutation.isPending}
-                    onChange={(e) => {
-                      setDraftUnpositioned(e.target.checked);
+                    onCheckedChange={(checked) => {
+                      setDraftUnpositioned(checked === true);
                       setSaveError(null);
                     }}
                   />

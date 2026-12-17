@@ -63,6 +63,9 @@ mod routing;
 mod session_credentials;
 mod sessions;
 mod validation;
+pub(crate) use connconf_resolve::{
+    DELEGATED_SSH_HOST_PIN_REQUIRED, LockedRecordSsh, PreparedRecordSsh,
+};
 pub use connconf_resolve::{
     LaunchRouteEvidence, SshRecordDelegationAuthorizer, SshRecordPurpose,
     ensure_ssh_launch_route_unchanged,

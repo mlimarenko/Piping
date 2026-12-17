@@ -1276,3 +1276,560 @@ async fn device_conditional_create_allows_without_coarse_grant() -> TestResult {
     isolated_app::shutdown(harness).await?;
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn host_primary_ip_omission_preserves_hidden_links_and_per_family_clear_is_selective()
+-> TestResult {
+    let harness = isolated_app::harness("pip820_primary_ip", 15).await?;
+    let pool = harness.state.db_pool.clone();
+    let suffix = unique_suffix();
+    let (device, device_name) = common::seed_device(&pool, "pip820-primary-ip").await?;
+    let (site, role, device_type) = device_refs(&harness, device).await?;
+    let device_v4 = test_address("10.240");
+    let device_v6 = format!("fd00::{:x}", Uuid::now_v7().as_u128() & 0xffff);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_payload(&device_name, site, role, device_type, Some(&device_v4)),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_payload(&device_name, site, role, device_type, Some(&device_v6)),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let vm_name = format!("pip820-primary-ip-vm-{suffix}");
+    let vm_v4 = test_address("10.241");
+    let vm_v6 = format!("fd00::{:x}", Uuid::now_v7().as_u128() & 0xffff);
+    let (status, body) = json_request(
+        &harness,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        json!({"name": vm_name, "primary_ip": vm_v4}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let vm = Uuid::parse_str(body["id"].as_str().ok_or("vm id")?)?;
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        json!({"name": vm_name, "primary_ip": vm_v6}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let device_primary: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert!(device_primary.0.is_some() && device_primary.1.is_some());
+    let vm_primary: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert!(vm_primary.0.is_some() && vm_primary.1.is_some());
+    for (path, id) in [
+        (format!("/api/v1/inventory/devices/{device}"), device),
+        (format!("/api/v1/inventory/virtual_machines/{vm}"), vm),
+    ] {
+        let (status, body) =
+            json_request(&harness, "GET", &path, Value::Null, Some(&harness.cookie)).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["id"], json!(id));
+        assert!(body["primary_ip4_id"].is_string());
+        assert!(body["primary_ip6_id"].is_string());
+    }
+
+    let session = seed_restricted_session(&harness).await?;
+    for host in [device, vm] {
+        add_policy(
+            &harness,
+            session.role,
+            "allow",
+            json!(["READ", "UPDATE"]),
+            json!([format!("inventory:{host}")]),
+        )
+        .await?;
+        let (status, body) = json_request(
+            &harness,
+            "POST",
+            "/api/v1/admin/access-control/policies",
+            json!({
+                "name": format!("pip820-host-read-{}", unique_suffix()),
+                "description": null,
+                "effect": "allow",
+                "actions": ["READ"],
+                "resource_types": ["CONNECTION_TARGET"],
+                "resources": [format!("connection_target:{host}")],
+                "constraints": null,
+                "subjects": [format!("role:{}", session.role)],
+                "enabled": true,
+            }),
+            Some(&harness.cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let (status, body) = json_request(
+        &harness,
+        "GET",
+        &format!("/api/v1/inventory/devices/{device}"),
+        Value::Null,
+        Some(&session.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["primary_ip"],
+        Value::Null,
+        "hidden IP label is withheld"
+    );
+    assert_eq!(body["primary_ip4_id"], Value::Null);
+    assert_eq!(body["primary_ip6_id"], Value::Null);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_payload(
+            &format!("{device_name}-renamed"),
+            site,
+            role,
+            device_type,
+            None,
+        ),
+        Some(&session.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["primary_ip"], Value::Null);
+    assert_eq!(body["primary_ip4_id"], Value::Null);
+    assert_eq!(body["primary_ip6_id"], Value::Null);
+    let unchanged: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(unchanged, device_primary);
+
+    let renamed_vm = format!("{vm_name}-renamed");
+    let (status, body) = json_request(
+        &harness,
+        "GET",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        Value::Null,
+        Some(&session.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["primary_ip"],
+        Value::Null,
+        "hidden VM IP label is withheld"
+    );
+    assert_eq!(body["primary_ip4_id"], Value::Null);
+    assert_eq!(body["primary_ip6_id"], Value::Null);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        json!({"name": renamed_vm, "comments": "renamed"}),
+        Some(&session.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["primary_ip"], Value::Null);
+    assert_eq!(body["primary_ip4_id"], Value::Null);
+    assert_eq!(body["primary_ip6_id"], Value::Null);
+    let unchanged: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(unchanged, vm_primary);
+
+    let device_v4_replacement = test_address("10.242");
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_payload(
+            &format!("{device_name}-renamed"),
+            site,
+            role,
+            device_type,
+            Some(&device_v4_replacement),
+        ),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changed: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert!(changed.0.is_some() && changed.0 != device_primary.0);
+    assert_eq!(changed.1, device_primary.1);
+    let device_replacement = changed;
+
+    let vm_v4_replacement = test_address("10.243");
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        json!({"name": renamed_vm, "primary_ip": vm_v4_replacement}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let changed: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert!(changed.0.is_some() && changed.0 != vm_primary.0);
+    assert_eq!(changed.1, vm_primary.1);
+    let vm_replacement = changed;
+
+    let old_device_v4 = device_primary.0.ok_or("device IPv4 id")?;
+    let mut device_select = device_payload(
+        &format!("{device_name}-renamed"),
+        site,
+        role,
+        device_type,
+        None,
+    );
+    device_select["primary_ip4_id"] = json!(old_device_v4);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_select,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let selected: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(selected, device_primary);
+
+    let hidden_device_v4 = device_replacement.0.ok_or("device replacement IPv4 id")?;
+    let mut device_denied = device_payload(
+        &format!("{device_name}-renamed"),
+        site,
+        role,
+        device_type,
+        None,
+    );
+    let mut refusals = Vec::new();
+    for id in [hidden_device_v4, Uuid::now_v7()] {
+        device_denied["primary_ip4_id"] = json!(id);
+        let (status, error) = json_request(
+            &harness,
+            "PUT",
+            &format!("/api/v1/inventory/devices/{device}"),
+            device_denied.clone(),
+            Some(&session.cookie),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        let code = error["code"].as_str().ok_or("missing error code")?;
+        let message = error["message"].as_str().ok_or("missing error message")?;
+        refusals.push((code.to_owned(), message.to_owned()));
+    }
+    assert_eq!(refusals[0], refusals[1]);
+    let unchanged: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(unchanged, device_primary);
+
+    let old_vm_v4 = vm_primary.0.ok_or("vm IPv4 id")?;
+    let mut vm_select = json!({"name": renamed_vm});
+    vm_select["primary_ip4_id"] = json!(old_vm_v4);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        vm_select,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let selected: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(selected, vm_primary);
+
+    let hidden_vm_v4 = vm_replacement.0.ok_or("vm replacement IPv4 id")?;
+    let mut vm_denied = json!({"name": renamed_vm});
+    vm_denied["primary_ip4_id"] = json!(hidden_vm_v4);
+    let (status, _) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        vm_denied,
+        Some(&session.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let unchanged: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(unchanged, vm_primary);
+
+    let device_ip_v6 = format!("fd00::{:x}/128", Uuid::now_v7().as_u128() & 0xffff);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/ip-addresses/{old_device_v4}"),
+        json!({"address": device_ip_v6}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let stored: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT i.address::text, d.primary_ip4_id, d.primary_ip6_id \
+           FROM ipam_ipaddress i CROSS JOIN dcim_device d WHERE i.id=$1 AND d.id=$2",
+    )
+    .bind(old_device_v4)
+    .bind(device)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!stored.0.contains(':'));
+    assert_eq!((stored.1, stored.2), device_primary);
+
+    let vm_ip_v6 = format!("fd00::{:x}/128", Uuid::now_v7().as_u128() & 0xffff);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/ip-addresses/{old_vm_v4}"),
+        json!({"address": vm_ip_v6}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let stored: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT i.address::text, v.primary_ip4_id, v.primary_ip6_id \
+           FROM ipam_ipaddress i CROSS JOIN virtualization_virtualmachine v \
+          WHERE i.id=$1 AND v.id=$2",
+    )
+    .bind(old_vm_v4)
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert!(!stored.0.contains(':'));
+    assert_eq!((stored.1, stored.2), vm_primary);
+
+    let mut device_clear = device_payload(
+        &format!("{device_name}-renamed"),
+        site,
+        role,
+        device_type,
+        None,
+    );
+    device_clear["primary_ip4_id"] = Value::Null;
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_clear,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cleared: (Option<Uuid>, Option<Uuid>) =
+        sqlx::query_as("SELECT primary_ip4_id, primary_ip6_id FROM dcim_device WHERE id=$1")
+            .bind(device)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(cleared.0, None);
+    assert_eq!(cleared.1, device_primary.1, "IPv6 survives the IPv4 clear");
+
+    let mut vm_clear = json!({"name": renamed_vm});
+    vm_clear["primary_ip4_id"] = Value::Null;
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        vm_clear,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cleared: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT primary_ip4_id, primary_ip6_id FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(cleared.0, None);
+    assert_eq!(cleared.1, vm_primary.1, "IPv6 survives the IPv4 clear");
+
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/ip-addresses/{old_device_v4}"),
+        json!({"address": device_ip_v6}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT i.address::text, d.primary_ip4_id, d.primary_ip6_id \
+           FROM ipam_ipaddress i CROSS JOIN dcim_device d WHERE i.id=$1 AND d.id=$2",
+    )
+    .bind(old_device_v4)
+    .bind(device)
+    .fetch_one(&pool)
+    .await?;
+    assert!(stored.0.contains(':'));
+    assert_eq!((stored.1, stored.2), (None, device_primary.1));
+
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/ip-addresses/{old_vm_v4}"),
+        json!({"address": vm_ip_v6}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let stored: (String, Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT i.address::text, v.primary_ip4_id, v.primary_ip6_id \
+           FROM ipam_ipaddress i CROSS JOIN virtualization_virtualmachine v \
+          WHERE i.id=$1 AND v.id=$2",
+    )
+    .bind(old_vm_v4)
+    .bind(vm)
+    .fetch_one(&pool)
+    .await?;
+    assert!(stored.0.contains(':'));
+    assert_eq!((stored.1, stored.2), (None, vm_primary.1));
+
+    let valid_tag = json_request(
+        &harness,
+        "POST",
+        "/api/v1/inventory/tags",
+        json!({"name": format!("primary-ok-{suffix}"), "slug": format!("primary-ok-{suffix}"), "color": "123abc"}),
+        Some(&harness.cookie),
+    )
+    .await?
+    .1;
+    let valid_tag = valid_tag["id"].as_str().ok_or("valid tag id")?.to_owned();
+    let scoped_tag = json_request(
+        &harness,
+        "POST",
+        "/api/v1/inventory/tags",
+        json!({"name": format!("primary-bad-{suffix}"), "slug": format!("primary-bad-{suffix}"), "color": "abcdef"}),
+        Some(&harness.cookie),
+    )
+    .await?
+    .1;
+    let scoped_tag = scoped_tag["id"].as_str().ok_or("scoped tag id")?.to_owned();
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/tags/{scoped_tag}"),
+        json!({"object_types": ["dcim.site"]}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let mut device_tagged = device_payload(
+        &format!("{device_name}-renamed"),
+        site,
+        role,
+        device_type,
+        None,
+    );
+    device_tagged["tags"] = json!([valid_tag]);
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_tagged,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut device_rejected = device_payload(
+        &format!("{device_name}-renamed"),
+        site,
+        role,
+        device_type,
+        None,
+    );
+    device_rejected["tags"] = json!([scoped_tag]);
+    let (status, _) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{device}"),
+        device_rejected,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let device_tags: Vec<String> = sqlx::query_scalar("SELECT tags FROM dcim_device WHERE id=$1")
+        .bind(device)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(device_tags, vec![valid_tag.clone()]);
+
+    let (status, body) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        json!({"name": renamed_vm, "tags": [valid_tag]}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = json_request(
+        &harness,
+        "PUT",
+        &format!("/api/v1/inventory/virtual_machines/{vm}"),
+        json!({"name": renamed_vm, "tags": [scoped_tag]}),
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let vm_tags: Vec<String> =
+        sqlx::query_scalar("SELECT tags FROM virtualization_virtualmachine WHERE id=$1")
+            .bind(vm)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(vm_tags, vec![valid_tag]);
+
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}

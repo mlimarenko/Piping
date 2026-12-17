@@ -3,14 +3,14 @@
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
-use super::db_secret_store::DbSecretStore;
+use super::db_secret_store::{DbSecretStore, credential_revision_of};
 use crate::errors::AppError;
 use crate::inventory::domain::content_type::CONTENT_TYPES;
 use crate::secrets::application::consumer_type::INVENTORY_FHRP_GROUP_CONSUMER_TYPE;
 use crate::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldState,
 };
-use crate::secrets::domain::{ResolvedCredential, SecretUsageBinding};
+use crate::secrets::domain::{ResolvedCredential, ResolvedCredentialRevision, SecretUsageBinding};
 use crate::secrets::infrastructure::crypto::encrypt_secret;
 
 /// All persistence writers lock resource rows before secret variables. The
@@ -37,6 +37,26 @@ pub(crate) async fn lock_field_owner_scope(
     )
     .execute(&mut **transaction)
     .await?;
+    Ok(())
+}
+
+/// Nonwaiting form of [`lock_field_owner_scope`] with the same advisory key.
+///
+/// A busy owner returns the canonical Conflict instead of waiting on a
+/// connection the caller cannot spare.
+pub(crate) async fn try_lock_field_owner_scope(
+    transaction: &mut Transaction<'_, Postgres>,
+    owner_scope_type: &str,
+    owner_scope_id: Uuid,
+) -> Result<(), AppError> {
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("secret-owner/{owner_scope_type}/{owner_scope_id}"))
+            .fetch_one(&mut **transaction)
+            .await?;
+    if !acquired {
+        return Err(AppError::Conflict("secret_field_owner_busy".to_string()));
+    }
     Ok(())
 }
 
@@ -511,6 +531,34 @@ pub(crate) async fn resolve_field_credential(
     )))
 }
 
+/// Read the binding and ciphertext revision of one consumer field without
+/// decrypting the value.
+///
+/// It reuses the same statement and the same revision function as
+/// [`resolve_field_credential`]; only the decryption and the plaintext are
+/// omitted. Callers that compare which credential a decision was based on do not
+/// need the value, and must not obtain it.
+pub(crate) async fn resolve_field_credential_revision(
+    connection: &mut sqlx::PgConnection,
+    consumer_type: &str,
+    consumer_id: Uuid,
+    field_key: &str,
+) -> Result<Option<ResolvedCredentialRevision>, AppError> {
+    let stored: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT usage.secret_id, stored.encrypted_value \
+         FROM secret_usage_binding usage JOIN secrets_store stored USING (secret_id) \
+         WHERE usage.consumer_type = $1 AND usage.consumer_id = $2 AND usage.field_key = $3",
+    )
+    .bind(consumer_type)
+    .bind(consumer_id)
+    .bind(field_key)
+    .fetch_optional(connection)
+    .await?;
+    Ok(stored.map(|(secret_id, encrypted_value)| {
+        ResolvedCredentialRevision::new(secret_id, credential_revision_of(&encrypted_value))
+    }))
+}
+
 /// Re-check the credential a commit is about to rely on, under share locks.
 ///
 /// The usage binding must still point at `expected_secret_id` and the stored
@@ -579,10 +627,4 @@ async fn lock_stored_secret(
     .bind(secret_id)
     .fetch_optional(&mut **transaction)
     .await?)
-}
-
-/// Digest of the stored ciphertext, encoded as lowercase hexadecimal.
-fn credential_revision_of(encrypted_value: &str) -> String {
-    use sha2::{Digest, Sha256};
-    hex::encode(Sha256::digest(encrypted_value.as_bytes()))
 }

@@ -2,9 +2,9 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Code2, Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Button } from "@/shared/ui-primitives/button";
 import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import { cn } from "@/shared/lib/utils";

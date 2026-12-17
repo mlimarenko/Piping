@@ -140,12 +140,11 @@ describe("BgpSessionsSection", () => {
     expect(await screen.findByText("upstream-static-v4")).toBeInTheDocument();
     expect(screen.getByText("ix-dynamic-v6")).toBeInTheDocument();
     expect(screen.getByText("Static")).toBeInTheDocument();
-    expect(screen.getAllByText("Listen prefix").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("Listen prefix")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Edit upstream-static-v4" }));
-    fireEvent.change(screen.getByLabelText("BGP session mode"), {
-      target: { value: "listen_prefix" },
-    });
+    fireEvent.keyDown(screen.getByLabelText("BGP session mode"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "Listen prefix (remote prefix)" }));
 
     const prefixInput = screen.getByPlaceholderText("Remote Prefix UUID");
     fireEvent.change(prefixInput, {

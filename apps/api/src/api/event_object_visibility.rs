@@ -6,12 +6,14 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::api::access_control_helpers::build_access_control_service;
 use crate::api::connection_target_visibility::{
-    InventoryReadPolicyContext, InventoryReadVisibility, inventory_row_facets,
+    InventoryReadPolicyContext, InventoryReadVisibility,
+    connection_target_visibility_for_request_policies, inventory_row_facets,
     resolve_inventory_connection_target_visibility, resolve_inventory_read_context,
 };
 use crate::app::AppState;
@@ -232,6 +234,23 @@ impl EventObjectVisibility {
         })
     }
 
+    pub(crate) fn for_request_policies(
+        state: &AppState,
+        request: &RequestContext,
+        policies: Vec<Policy>,
+        at: DateTime<Utc>,
+    ) -> Result<Self, AppError> {
+        let host =
+            connection_target_visibility_for_request_policies(state, request, &policies, at)?
+                .into_filter()
+                .unwrap_or(VisibilityPredicate::Always);
+        Ok(Self {
+            read: InventoryReadPolicyContext::for_request_policies(state, request, policies, at)?,
+            host,
+            compiled: HashMap::new(),
+        })
+    }
+
     /// Visibility for an already-resolved principal. The principal must come
     /// from the canonical authority/loader that proved it active; this helper
     /// does not mint identity from an id. Time windows use the current time;
@@ -326,12 +345,22 @@ impl EventObjectVisibility {
         object_type: &str,
         object_id: Uuid,
     ) -> Result<bool, AppError> {
+        let mut connection = state.db_pool.acquire().await?;
+        self.allows_current_object_on(&mut connection, object_type, object_id)
+            .await
+    }
+
+    pub(crate) async fn allows_current_object_on(
+        &mut self,
+        connection: &mut sqlx::PgConnection,
+        object_type: &str,
+        object_id: Uuid,
+    ) -> Result<bool, AppError> {
         let Some(object) = supported_event_object(object_type)
             .filter(|object| has_complete_facet_projection(*object))
         else {
             return Ok(false);
         };
-        let mut connection = state.db_pool.acquire().await?;
         let host_type = match object.kind {
             EventObjectKind::Device => Some(EndpointType::Device),
             EventObjectKind::VirtualMachine => Some(EndpointType::VirtualMachine),
@@ -343,7 +372,7 @@ impl EventObjectVisibility {
                 object_id,
             };
             let facets = resolve_typed_connection_target_authorization_facets(
-                &mut connection,
+                connection,
                 &BTreeSet::from([host.clone()]),
             )
             .await?;
@@ -352,8 +381,7 @@ impl EventObjectVisibility {
             };
             inventory_row_facets(object_id, object.token, facets)
         } else {
-            let Some(Some(row)) =
-                current_row_facets(&mut connection, object, object_id, false).await?
+            let Some(Some(row)) = current_row_facets(connection, object, object_id, false).await?
             else {
                 return Ok(false);
             };

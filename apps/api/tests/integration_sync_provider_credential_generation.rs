@@ -21,19 +21,19 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use piping_backend::contexts::sync::application::netbox_provider_config::{
-    ProviderGenerationBinding, ProviderSecretResolver, ResolvedNetboxSource, resolve_netbox_source,
-    revalidate_provider_generation,
-};
-use piping_backend::contexts::sync::domain::{
-    Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
-};
 use piping_inventory_domain::secrets::application::consumer_type::SYNC_PROVIDER_OWNER_SCOPE_TYPE;
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use piping_inventory_domain::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
 };
 use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
+use piping_sync::application::netbox_provider_config::{
+    ProviderGenerationBinding, ProviderSecretResolver, ResolvedNetboxSource, resolve_netbox_source,
+    revalidate_provider_generation,
+};
+use piping_sync::domain::{
+    Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
+};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 
 type TestResult = Result<(), Box<dyn Error + Send + Sync>>;
 
@@ -452,10 +452,14 @@ async fn disable_and_endpoint_or_mode_change_refuse_the_generation() -> TestResu
     transaction.rollback().await?;
     assert!(disabled.is_err(), "a disabled source must refuse");
 
+    let expected = providers
+        .get_by_id(created.id)
+        .await?
+        .ok_or("provider missing for the endpoint change")?;
     let mut reenabled = created.clone();
     reenabled.is_enabled = true;
     reenabled.config = provider_config(None, "bidirectional", OTHER_BASE_URL);
-    let moved = providers.update(reenabled).await?;
+    let moved = providers.update(expected, reenabled).await?;
     let mut transaction = pool.begin().await?;
     let endpoint =
         revalidate_provider_generation(&mut transaction, &providers, secrets.as_ref(), &binding)
@@ -463,9 +467,10 @@ async fn disable_and_endpoint_or_mode_change_refuse_the_generation() -> TestResu
     transaction.rollback().await?;
     assert!(endpoint.is_err(), "a moved endpoint must refuse");
 
+    let expected = moved.clone();
     let mut pull_only = moved;
     pull_only.config = provider_config(None, "pull_only", BASE_URL);
-    providers.update(pull_only).await?;
+    providers.update(expected, pull_only).await?;
     let mut transaction = pool.begin().await?;
     let mode =
         revalidate_provider_generation(&mut transaction, &providers, secrets.as_ref(), &binding)

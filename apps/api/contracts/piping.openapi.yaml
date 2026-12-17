@@ -1362,6 +1362,179 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/admin/playbook-runners:
+    get:
+      tags:
+      - playbook-runners
+      summary: List registered outbound runners for administration.
+      description: |-
+        Reads the same control rows the dispatch path authenticates and uses its
+        freshness window, so `online` means the runner can be offered work now. The
+        read needs settings read authority; issuing or rotating a verifier
+        separately needs settings update and secret authority.
+      operationId: list_outbound_runners
+      parameters:
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: Registered outbound runners
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboundRunnerListResponse'
+        '400':
+          description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Settings read access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+    post:
+      tags:
+      - playbook-runners
+      summary: Register one addressed runner and return its verifier-free command.
+      operationId: grant_outbound_runner
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/GrantOutboundRunnerRequest'
+        required: true
+      responses:
+        '201':
+          description: Outbound runner grant issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboundRunnerIdentity'
+        '400':
+          description: Invalid runner grant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Runner administration access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Runner name or verifier already used
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/admin/playbook-runners/{id}/revoke:
+    post:
+      tags:
+      - playbook-runners
+      summary: |-
+        Retire the runner: advance the generation, clear both verifiers and drop
+        site scope, so the tombstone blocks no ordinary site deletion.
+      operationId: revoke_outbound_runner
+      parameters:
+      - name: id
+        in: path
+        description: Outbound runner UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RevokeOutboundRunnerRequest'
+        required: true
+      responses:
+        '200':
+          description: Outbound runner revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevokedOutboundRunner'
+        '400':
+          description: Invalid revoke request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Runner administration access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Expected generation conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/admin/playbook-runners/{id}/rotate:
+    post:
+      tags:
+      - playbook-runners
+      summary: Advance the generation, burn the next grant verifier and drop the holder.
+      operationId: rotate_outbound_runner
+      parameters:
+      - name: id
+        in: path
+        description: Outbound runner UUID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RotateOutboundRunnerRequest'
+        required: true
+      responses:
+        '200':
+          description: Replacement grant issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboundRunnerIdentity'
+        '400':
+          description: Invalid runner rotation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Runner administration access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Expected generation or verifier conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/v1/admin/proxy-node-assignments:
     get:
       tags:
@@ -1948,6 +2121,140 @@ paths:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '403':
           description: Admin access required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/admin/ssh-host-key-pins:
+    get:
+      tags:
+      - ssh-host-key-pins
+      summary: List the exact stored pins for one host and port.
+      description: |-
+        The read needs instance settings read authority. It returns only identity,
+        fingerprint and timestamps; the raw public key line stays out of the
+        response and every audit record.
+      operationId: list_ssh_host_key_pins
+      parameters:
+      - name: host
+        in: query
+        required: true
+        schema:
+          type: string
+      - name: port
+        in: query
+        required: true
+        schema:
+          type: integer
+          format: int32
+          minimum: 0
+      - name: key_type
+        in: query
+        required: false
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Pins for the exact endpoint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SshHostKeyPinList'
+        '400':
+          description: Invalid endpoint selector
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Settings read access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+    put:
+      tags:
+      - ssh-host-key-pins
+      summary: |-
+        Record one already verified public host key for its exact endpoint and key
+        type. The same instance governance as outbound runner trust administration
+        applies: settings update plus global secret authority.
+      operationId: record_ssh_host_key_pin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordSshHostKeyPinRequest'
+        required: true
+      responses:
+        '200':
+          description: Pin replaced
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SshHostKeyPinMutation'
+        '201':
+          description: Pin created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SshHostKeyPinMutation'
+        '400':
+          description: Invalid endpoint, key type or known_hosts line
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Instance trust administration denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Missing or stale expected fingerprint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+    delete:
+      tags:
+      - ssh-host-key-pins
+      summary: Remove one pin after confirming its exact current fingerprint.
+      operationId: remove_ssh_host_key_pin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RemoveSshHostKeyPinRequest'
+        required: true
+      responses:
+        '200':
+          description: Pin removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SshHostKeyPinMutation'
+        '400':
+          description: Invalid endpoint, key type or fingerprint
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Instance trust administration denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Pin not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Stale expected fingerprint
           content:
             application/json:
               schema:
@@ -16186,6 +16493,54 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+    patch:
+      tags:
+      - inventory
+      summary: Append one comment segment to a device.
+      description: |-
+        Only the canonical `comments` text is written; primary IP links, tags,
+        custom fields, local context and relations keep their stored values. The
+        reply carries the full stored text, so the device must be visible to the
+        caller and the caller must have both Inventory `Read` and `Update`.
+      operationId: append_device_comments
+      parameters:
+      - name: id
+        in: path
+        description: Device id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HostCommentsAppendPayload'
+        required: true
+      responses:
+        '200':
+          description: Device comments appended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostCommentsResponse'
+        '404':
+          description: Device not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        4XX:
+          description: Device comment append request was rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        5XX:
+          description: Device comment append request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/v1/inventory/devices/{id}/config-context:
     get:
       tags:
@@ -19453,6 +19808,12 @@ paths:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '404':
           description: IP address not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: IP assignment changed, or the address is still primary for a host when changing its family
           content:
             application/json:
               schema:
@@ -34150,6 +34511,54 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+    patch:
+      tags:
+      - inventory
+      summary: Append one comment segment to a virtual machine.
+      description: |-
+        Only the canonical `comments` text is written; primary IP links, tags,
+        custom fields, local context and relations keep their stored values. The
+        reply carries the full stored text, so the virtual machine must be visible to
+        the caller and the caller must have both Inventory `Read` and `Update`.
+      operationId: append_virtual_machine_comments
+      parameters:
+      - name: id
+        in: path
+        description: Virtual machine id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HostCommentsAppendPayload'
+        required: true
+      responses:
+        '200':
+          description: Virtual machine comments appended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HostCommentsResponse'
+        '404':
+          description: Virtual machine not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        4XX:
+          description: Virtual machine comment append request was rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        5XX:
+          description: Virtual machine comment append request failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/v1/inventory/virtual_machines/{id}/config-context:
     get:
       tags:
@@ -41414,6 +41823,65 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/playbooks/catalog:
+    get:
+      tags:
+      - playbooks
+      summary: List readable playbooks and their configuration, without contacting a runner.
+      operationId: list_playbook_catalog
+      parameters:
+      - name: source
+        in: query
+        description: The shipped catalogue (default) or the caller's readable job templates.
+        required: false
+        schema:
+          oneOf:
+          - $ref: '#/components/schemas/CatalogSubset'
+          - type: 'null'
+      - name: search
+        in: query
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - name: limit
+        in: query
+        required: false
+        schema:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+      - name: offset
+        in: query
+        required: false
+        schema:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 0
+      responses:
+        '200':
+          description: Catalog page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaybookCatalogPage'
+        '403':
+          description: No read access to the builtin catalog project
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Catalog item changed while the page was built
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/v1/playbooks/catalog/{slug}:
     get:
       tags:
@@ -41512,6 +41980,31 @@ paths:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '401':
           description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/playbooks/execution-environments/default:
+    get:
+      tags:
+      - playbooks
+      summary: Get the installation's default execution environment.
+      operationId: default_execution_environment
+      responses:
+        '200':
+          description: Default execution environment
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaybookExecutionEnvironment'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Not found
           content:
             application/json:
               schema:
@@ -42053,6 +42546,17 @@ paths:
         schema:
           type: string
           format: uuid
+      - name: expected_revision_id
+        in: query
+        description: |-
+          The project revision the caller previewed. When supplied, the selected
+          revision must still be this one and must be readable.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          format: uuid
       responses:
         '200':
           description: Effective parameter schema
@@ -42060,12 +42564,74 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/JobTemplateVarsSchema'
-        '404':
-          description: Not found
+        '403':
+          description: No read access to the job template, its project or the selected revision
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Job template or selected project revision not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: The selected project revision moved away from the expectation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/playbooks/managed-launches:
+    post:
+      tags:
+      - playbooks
+      summary: Confirm the same managed launch after rechecking current access and inputs.
+      operationId: confirm_managed_launch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmManagedLaunchRequest'
+        required: true
+      responses:
+        '201':
+          description: The created run group
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlaybookRunGroupCreated'
+        '400':
+          description: Invalid managed launch selection or proof
+        '403':
+          description: Access denied
+        '409':
+          description: Launch selection no longer matches the preview
+  /api/v1/playbooks/managed-launches/preview:
+    post:
+      tags:
+      - playbooks
+      summary: Prepare the explicitly selected managed targets without queuing a run.
+      operationId: preview_managed_launch
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ManagedLaunchInput'
+        required: true
+      responses:
+        '200':
+          description: Exact launch selection and proof
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ManagedLaunchPreview'
+        '400':
+          description: Invalid managed launch selection
+        '403':
+          description: Access denied
+        '409':
+          description: Selected revision changed
   /api/v1/playbooks/projects:
     get:
       tags:
@@ -42344,6 +42910,45 @@ paths:
                 $ref: '#/components/schemas/ProjectRevision'
         '404':
           description: The project revision does not exist
+  /api/v1/playbooks/projects/{id}/source-authority:
+    get:
+      tags:
+      - playbooks
+      summary: Get the non-secret authority projection for a Git project's HTTPS source.
+      operationId: get_project_source_authority
+      parameters:
+      - name: id
+        in: path
+        description: Project ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Project source credential authority
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectSourceAuthorityResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
   /api/v1/playbooks/projects/{id}/sync:
     post:
       tags:
@@ -42386,7 +42991,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '403':
-          description: Project, environment, controller or secret delegation denied
+          description: Project, execution environment, site runner or credential access denied
           content:
             application/json:
               schema:
@@ -42398,7 +43003,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '409':
-          description: Project or base revision changed during acquisition
+          description: Acquisition inputs changed, the site runner is busy, or a linked job cannot use the acquired revision
           content:
             application/json:
               schema:
@@ -42413,7 +43018,7 @@ paths:
     get:
       tags:
       - playbooks
-      summary: List playbook run groups for history, filterable by template and/or status.
+      summary: List playbook run groups, optionally filtered by template, status or schedule.
       operationId: list_run_groups
       parameters:
       - name: template_id
@@ -42432,6 +43037,15 @@ paths:
           type:
           - string
           - 'null'
+      - name: schedule_id
+        in: query
+        description: Restrict history to the run groups of one schedule.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          format: uuid
       - name: limit
         in: query
         required: false
@@ -42947,6 +43561,55 @@ paths:
                 $ref: '#/components/schemas/ApiErrorResponse'
         '404':
           description: Run group not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/playbooks/run-groups/{id}/repeat-draft:
+    get:
+      tags:
+      - playbooks
+      summary: Read-only prefill for repeating a terminal manual run group.
+      description: |-
+        The endpoint never launches or writes. It returns only an authorized
+        managed source and eligible original targets; execution still goes through
+        the existing managed launch preview/confirm pair.
+      operationId: get_repeat_managed_launch_draft
+      parameters:
+      - name: id
+        in: path
+        description: Playbook run group ID
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Repeat prefill
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepeatManagedLaunchDraft'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Access denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Run group not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Run group is not failed or timed out
           content:
             application/json:
               schema:
@@ -43559,6 +44222,30 @@ paths:
                 $ref: '#/components/schemas/ListServicePrincipalsResponse'
         '400':
           description: Bad request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/playbooks/site-runners:
+    get:
+      tags:
+      - playbooks
+      summary: List outbound runners the caller may explicitly select for a managed launch.
+      description: |-
+        The candidate rows are ready control rows, but each one is still checked
+        against the caller's explicit `ExecuteNative` grant on its authoritative
+        runner UUID. Denied candidates are omitted; the endpoint never substitutes a
+        bundled runner or exposes the administrator listing.
+      operationId: list_selectable_site_runners
+      responses:
+        '200':
+          description: Site runners the caller may select
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SelectableSiteRunnerList'
+        '401':
+          description: Authentication required
           content:
             application/json:
               schema:
@@ -44442,8 +45129,11 @@ paths:
     post:
       tags:
       - mapping-specs
-      summary: Create a new version of a mapping configuration.
-      description: Adds a version; the existing versions are kept.
+      summary: Create a new version of a mapping configuration from an explicit base.
+      description: |-
+        The caller must name the exact editable base version. A brand-new rule is
+        created only through the create endpoint; this path never replaces an
+        arbitrary head from a full body.
       operationId: create_mapping_configuration_version
       parameters:
       - name: id
@@ -44458,6 +45148,13 @@ paths:
         required: true
         schema:
           type: string
+      - name: expected_version
+        in: query
+        description: Exact editable base version
+        required: true
+        schema:
+          type: integer
+          format: int32
       requestBody:
         content:
           application/json:
@@ -44948,7 +45645,8 @@ paths:
           description: Provider connection is valid
           content:
             application/json:
-              schema: {}
+              schema:
+                $ref: '#/components/schemas/ProviderValidationResponse'
         4XX:
           description: Provider validation request was rejected
           content:
@@ -45484,6 +46182,123 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/sync/binding-preparation:
+    get:
+      tags:
+      - sync-conflicts
+      summary: Prepare one explicit source-to-native operator choice
+      description: object_id names the current native target. With a distinct proposed_object_id, returns the stored and proposed pairs only if the source and both targets are readable in the same snapshot. No binding or inventory record is changed. The preview does not report whether the destination is free or authorize execution.
+      operationId: get_binding_preparation
+      parameters:
+      - name: provider_id
+        in: query
+        description: Transport identity of the source the binding belongs to.
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: source_entity
+        in: query
+        description: Source resource kind, for example `dcim.sites`.
+        required: true
+        schema:
+          type: string
+      - name: external_id
+        in: query
+        description: External identity in that source kind.
+        required: true
+        schema:
+          type: string
+      - name: object_type
+        in: query
+        description: Canonical native content type, for example `dcim.site`.
+        required: true
+        schema:
+          type: string
+      - name: object_id
+        in: query
+        description: Native object ID in the current binding.
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: proposed_object_id
+        in: query
+        description: Proposed replacement of the same native type, within the same source domain.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          format: uuid
+      - name: operation
+        in: query
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+      - name: rule_id
+        in: query
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          format: uuid
+      responses:
+        '200':
+          description: Read-only binding preparation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BindingPreparation'
+        '400':
+          description: Invalid request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '403':
+          description: Forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/sync/bindings/commands:
+    post:
+      tags:
+      - sync-conflicts
+      operationId: post_binding_command
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LinkCommandRequest'
+        required: true
+      responses:
+        '200':
+          description: Applied binding
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LinkReceipt'
+        '400':
+          description: Invalid request
+        '401':
+          description: Authentication required
+        '403':
+          description: Forbidden
+        '404':
+          description: Not found
+        '409':
+          description: Command refused or stale
   /api/v1/sync/conflicts:
     get:
       tags:
@@ -45575,11 +46390,13 @@ paths:
           format: uuid
       responses:
         '200':
-          description: Reachable recorded discrepancy
+          description: Reachable recorded discrepancies
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ConflictObjectLink'
+                type: array
+                items:
+                  $ref: '#/components/schemas/ConflictObjectLink'
         '400':
           description: Invalid request
           content:
@@ -46360,6 +47177,52 @@ paths:
                 $ref: '#/components/schemas/ApiErrorResponse'
         5XX:
           description: Sync mapping configuration update failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+  /api/v1/sync/mapping-configurations/{id}/prospective-create-preview:
+    post:
+      tags:
+      - mapping-specs
+      summary: |-
+        Read-only first-projection preview. It performs no write, creates no sync
+        job, binds nothing and does not change provider enablement or schedules.
+      operationId: preview_prospective_create
+      parameters:
+      - name: id
+        in: path
+        description: Exact '<logical_id>:<version_id>' mapping version
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Read-only prospective create plan or blockers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProspectiveCreatePreviewResponse'
+        '403':
+          description: Source read or native CREATE denied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '404':
+          description: Mapping version not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        '409':
+          description: Stale version, credential or occupied identity
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiErrorResponse'
+        4XX:
+          description: Preview refused
           content:
             application/json:
               schema:
@@ -48186,6 +49049,7 @@ components:
       - object_type
       - object_id
       - contact_id
+      - role_id
       properties:
         contact_id:
           type: string
@@ -48200,9 +49064,7 @@ components:
           - string
           - 'null'
         role_id:
-          type:
-          - string
-          - 'null'
+          type: string
           format: uuid
     AddressGroup:
       type: object
@@ -50167,6 +51029,56 @@ components:
           type:
           - string
           - 'null'
+    BindingPreparation:
+      type: object
+      description: |-
+        The current stored binding and, for a replacement preview, the proposed pair.
+        The proposal neither reserves the destination nor attests its remote incarnation.
+      required:
+      - status
+      - reason
+      properties:
+        action:
+          oneOf:
+          - $ref: '#/components/schemas/PreparationAction'
+          - type: 'null'
+        binding:
+          oneOf:
+          - $ref: '#/components/schemas/StoredBinding'
+          - type: 'null'
+        ceilings:
+          oneOf:
+          - $ref: '#/components/schemas/Ceilings'
+          - type: 'null'
+        command_preview:
+          oneOf:
+          - $ref: '#/components/schemas/LinkCommandPreview'
+          - type: 'null'
+        incarnation:
+          oneOf:
+          - $ref: '#/components/schemas/IncarnationEvidence'
+          - type: 'null'
+        proposed_binding:
+          oneOf:
+          - $ref: '#/components/schemas/ProposedBinding'
+          - type: 'null'
+        reason:
+          $ref: '#/components/schemas/BindingPreparationReason'
+        status:
+          $ref: '#/components/schemas/BindingPreparationStatus'
+    BindingPreparationReason:
+      type: string
+      enum:
+      - stored_binding_with_active_state
+      - stored_binding_without_live_state
+      - stored_binding_not_found
+      - stored_live_state_not_active
+    BindingPreparationStatus:
+      type: string
+      enum:
+      - recorded
+      - replacement_preview
+      - unverified
     BootstrapLastErrorResponse:
       type: object
       required:
@@ -50856,6 +51768,23 @@ components:
                 type:
                 - string
                 - 'null'
+                description: |-
+                  Legacy address selector. On update, omission preserves the stored links,
+                  `null` clears both families, and an address sets that family only.
+              primary_ip4_id:
+                type:
+                - string
+                - 'null'
+                format: uuid
+                description: |-
+                  Explicit IPv4 primary selector. On update, omission preserves the stored
+                  link, `null` clears it, and an assigned IP id selects it.
+              primary_ip6_id:
+                type:
+                - string
+                - 'null'
+                format: uuid
+                description: Explicit IPv6 primary selector, with the same omission/null/id semantics.
               rack_id:
                 type:
                 - string
@@ -50876,6 +51805,13 @@ components:
                 type:
                 - string
                 - 'null'
+              tags:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+                  pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                uniqueItems: true
               tenant_id:
                 type:
                 - string
@@ -52102,6 +53038,23 @@ components:
                 type:
                 - string
                 - 'null'
+                description: |-
+                  Legacy address selector. On update, omission preserves the stored links,
+                  `null` clears both families, and an address sets that family only.
+              primary_ip4_id:
+                type:
+                - string
+                - 'null'
+                format: uuid
+                description: |-
+                  Explicit IPv4 primary selector. On update, omission preserves the stored
+                  link, `null` clears it, and an assigned IP id selects it.
+              primary_ip6_id:
+                type:
+                - string
+                - 'null'
+                format: uuid
+                description: Explicit IPv6 primary selector, with the same omission/null/id semantics.
               role_id:
                 type:
                 - string
@@ -52114,6 +53067,13 @@ components:
                 type:
                 - string
                 - 'null'
+              tags:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+                  pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                uniqueItems: true
               tenant_id:
                 type:
                 - string
@@ -52650,6 +53610,7 @@ components:
             - cooling_outflow_count
             - id
             - name
+            - tags
             properties:
               airflow:
                 type:
@@ -52746,6 +53707,13 @@ components:
                 type:
                 - string
                 - 'null'
+              tags:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+                  pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                uniqueItems: true
               tenant_id:
                 type:
                 - string
@@ -54272,6 +55240,7 @@ components:
             required:
             - id
             - name
+            - tags
             properties:
               cluster_id:
                 type:
@@ -54342,6 +55311,13 @@ components:
                 type:
                 - string
                 - 'null'
+              tags:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+                  pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+                uniqueItems: true
               tenant_id:
                 type:
                 - string
@@ -56650,6 +57626,52 @@ components:
       description: |-
         Server-issued evidence that launch inputs were checked against the shipped
         collector. Runtime endorsement is a separate server policy checked at ingest.
+    CatalogConfiguration:
+      oneOf:
+      - type: object
+        required:
+        - status
+        properties:
+          status:
+            type: string
+            enum:
+            - configured
+      - type: object
+        required:
+        - status
+        properties:
+          status:
+            type: string
+            enum:
+            - requires_setup
+      - type: object
+        required:
+        - status
+        properties:
+          status:
+            type: string
+            enum:
+            - disabled
+      - type: object
+        required:
+        - status
+        properties:
+          status:
+            type: string
+            enum:
+            - read_access_required
+      - type: object
+        required:
+        - reason
+        - status
+        properties:
+          reason:
+            $ref: '#/components/schemas/BuiltinUnavailableReason'
+          status:
+            type: string
+            enum:
+            - unavailable
+      description: Configuration only; reaching a runner or a target is not part of this read.
     CatalogEntryItem:
       type: object
       required:
@@ -56660,6 +57682,25 @@ components:
           type: string
         name:
           type: string
+    CatalogItemRevision:
+      type: object
+      required:
+      - id
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_commit_oid:
+          type:
+          - string
+          - 'null'
+    CatalogItemSource:
+      type: string
+      enum:
+      - system
+      - example
+      - git
+      - editable
     CatalogResponse:
       type: object
       required:
@@ -56695,6 +57736,11 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/CatalogEntryItem'
+    CatalogSubset:
+      type: string
+      enum:
+      - builtin
+      - own
     Ceilings:
       type: object
       description: |-
@@ -58701,6 +59747,18 @@ components:
           - 'null'
         template_code:
           type: string
+    ConfirmManagedLaunchRequest:
+      type: object
+      required:
+      - launch
+      - expected_launch_digest
+      properties:
+        expected_launch_digest:
+          type: string
+          description: Proof returned by preview, not a proof fetched at confirmation time.
+        launch:
+          $ref: '#/components/schemas/ManagedLaunchInput'
+      additionalProperties: false
     ConflictDetail:
       type: object
       required:
@@ -58746,10 +59804,11 @@ components:
           - 'null'
     ConflictObjectLink:
       type: object
-      description: The only information a native card needs to open a recorded discrepancy.
+      description: An authorized source and its recorded discrepancy for a native card.
       required:
       - provider_id
       - conflict_id
+      - provider_name
       properties:
         conflict_id:
           type: string
@@ -58757,6 +59816,8 @@ components:
         provider_id:
           type: string
           format: uuid
+        provider_name:
+          type: string
     ConflictSummary:
       type: object
       required:
@@ -60117,6 +61178,8 @@ components:
       - contact_id
       - contact_name
       - contact_email
+      - role_id
+      - role_name
       - priority
       properties:
         contact_email:
@@ -60132,14 +61195,10 @@ components:
         priority:
           type: string
         role_id:
-          type:
-          - string
-          - 'null'
+          type: string
           format: uuid
         role_name:
-          type:
-          - string
-          - 'null'
+          type: string
     ContactAssignmentUpdatePayload:
       type: object
       properties:
@@ -61399,6 +62458,7 @@ components:
         persisted; none of them restates a measurement with a guessed value.
       enum:
       - optional_namespace_withheld
+      - source_record_not_observed
       - read_not_completed
       - access_denied
       - offline_or_unverified_receipt
@@ -61827,6 +62887,20 @@ components:
           type:
           - boolean
           - 'null'
+    CreateProjectNewCredential:
+      type: object
+      required:
+      - value
+      properties:
+        username:
+          type:
+          - string
+          - 'null'
+          description: Basic-auth username. Omit for a bearer token.
+        value:
+          type: string
+          description: Token or password. Never returned, logged or audited.
+      additionalProperties: false
     CreateProjectRequest:
       type: object
       required:
@@ -61837,8 +62911,22 @@ components:
           type:
           - string
           - 'null'
+        initial_entries:
+          type:
+          - array
+          - 'null'
+          items:
+            $ref: '#/components/schemas/ProjectEntry'
         name:
           type: string
+        new_credential:
+          oneOf:
+          - $ref: '#/components/schemas/CreateProjectNewCredential'
+            description: |-
+              Write-only HTTPS credential created, stored and bound in the same
+              transaction as the project. The Git source must use anonymous auth; the
+              response carries only the generated named-secret UUID.
+          - type: 'null'
         source:
           $ref: '#/components/schemas/ProjectSource'
     CreateProxyNodeAssignmentRequest:
@@ -61986,6 +63074,11 @@ components:
           - string
           - 'null'
           format: date-time
+          description: If omitted for an enabled schedule, compute the first firing from cron and timezone.
+        outbound_runner:
+          oneOf:
+          - $ref: '#/components/schemas/ScheduleOutboundRunner'
+          - type: 'null'
         overrides:
           oneOf:
           - $ref: '#/components/schemas/ParameterOverrides'
@@ -64176,6 +65269,23 @@ components:
           type:
           - string
           - 'null'
+          description: |-
+            Legacy address selector. On update, omission preserves the stored links,
+            `null` clears both families, and an address sets that family only.
+        primary_ip4_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: |-
+            Explicit IPv4 primary selector. On update, omission preserves the stored
+            link, `null` clears it, and an assigned IP id selects it.
+        primary_ip6_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Explicit IPv6 primary selector, with the same omission/null/id semantics.
         rack_id:
           type:
           - string
@@ -64196,6 +65306,13 @@ components:
           type:
           - string
           - 'null'
+        tags:
+          type: array
+          items:
+            type: string
+            format: uuid
+            pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+          uniqueItems: true
         tenant_id:
           type:
           - string
@@ -64273,6 +65390,7 @@ components:
       - cooling_outflow_count
       - id
       - name
+      - tags
       properties:
         airflow:
           type:
@@ -64369,6 +65487,13 @@ components:
           type:
           - string
           - 'null'
+        tags:
+          type: array
+          items:
+            type: string
+            format: uuid
+            pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+          uniqueItems: true
         tenant_id:
           type:
           - string
@@ -67351,6 +68476,29 @@ components:
           type: array
           items:
             type: string
+    GrantOutboundRunnerRequest:
+      type: object
+      description: |-
+        Administrator grant issuance. The verifier is generated by the administrator
+        off-instance; the API only records it.
+      required:
+      - runner_id
+      - site_id
+      - name
+      - grant_sha256
+      properties:
+        grant_sha256:
+          type: string
+        name:
+          type: string
+          description: Human name shown to administrators and operators; not a credential.
+        runner_id:
+          type: string
+          format: uuid
+        site_id:
+          type: string
+          format: uuid
+      additionalProperties: false
     GroupInput:
       type: object
       required:
@@ -67404,6 +68552,35 @@ components:
           type:
           - string
           - 'null'
+    HostCommentsAppendPayload:
+      type: object
+      description: |-
+        One `append_comments` request body for a Device or VirtualMachine detail URL.
+
+        The body is closed: `append_comments` is the only accepted field, so a client
+        that intends to replace `comments` gets a validation error instead of a
+        silently ignored field. The segment is trimmed, must be non-empty and is
+        limited to 4000 characters. This never replaces the stored text: the segment
+        is appended as a new line.
+      required:
+      - append_comments
+      properties:
+        append_comments:
+          type: string
+      additionalProperties: false
+    HostCommentsResponse:
+      type: object
+      description: The canonical `comments` text of one Device or VirtualMachine after an append.
+      required:
+      - id
+      - comments
+      properties:
+        comments:
+          type: string
+          description: Full stored text after the append.
+        id:
+          type: string
+          format: uuid
     HostLabelEntry:
       type: object
       required:
@@ -67934,6 +69111,35 @@ components:
         row_number:
           type: integer
           minimum: 0
+    IncarnationAmbiguity:
+      type: string
+      description: |-
+        The remote incarnation is never proved by a stored binding. Reuse, clone,
+        restore and migration remain possible and must not be collapsed into one
+        guessed cause.
+      enum:
+      - reuse
+      - clone
+      - restore
+      - migration
+    IncarnationAmbiguityStatus:
+      type: string
+      enum:
+      - unverified
+    IncarnationEvidence:
+      type: object
+      required:
+      - status
+      - possible
+      properties:
+        possible:
+          type: array
+          items:
+            $ref: '#/components/schemas/IncarnationAmbiguity'
+          description: Every possible ambiguity, never a selected cause.
+        status:
+          $ref: '#/components/schemas/IncarnationAmbiguityStatus'
+          description: Always `unverified` in this read model.
     InstallPublicationStatus:
       type: string
       enum:
@@ -78309,18 +79515,32 @@ components:
       type: object
       description: |-
         Effective parameter declaration exposed to clients: the single provenance
-        plus the resolved JSON Schema and its revision. `schema` is absent only when
+        plus the resolved JSON Schema and its digest. `schema` is absent only when
         the template declares no parameters.
       required:
       - source
       properties:
+        project_revision_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: |-
+            The project revision this response proved and read, or null when an
+            inline/no-schema template was read without a revision expectation.
         revision:
           type:
           - string
           - 'null'
+          description: Digest of the resolved schema document, not a project revision identity.
         schema: {}
         source:
           $ref: '#/components/schemas/VarsSchemaSource'
+        source_commit_oid:
+          type:
+          - string
+          - 'null'
+          description: The Git commit OID of the checked revision, when its snapshot records one.
     JournalEntry:
       type: object
       required:
@@ -78872,6 +80092,44 @@ components:
           oneOf:
           - $ref: '#/components/schemas/LatestMetricSourceInfo'
           - type: 'null'
+    LaunchInventory:
+      oneOf:
+      - type: object
+        required:
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - managed
+          target_set_id:
+            type:
+            - string
+            - 'null'
+            format: uuid
+      - type: object
+        required:
+        - sources
+        - kind
+        properties:
+          kind:
+            type: string
+            enum:
+            - native
+          sources:
+            type: array
+            items:
+              type: string
+          ssh_record_id:
+            type:
+            - string
+            - 'null'
+            format: uuid
+      description: |-
+        Inventory captured in an immutable launch spec.
+
+        A template launch records its saved target set; a one-off explicit selection
+        carries the resolved targets without inventing a saved target set.
     LaunchJobTemplateRequest:
       type: object
       properties:
@@ -78935,7 +80193,6 @@ components:
     LaunchSpec:
       type: object
       required:
-      - template_id
       - project_id
       - revision_id
       - tree_sha256
@@ -78965,9 +80222,16 @@ components:
           type: string
           description: Resolved `sha256:<64 lowercase hex>` manifest digest dispatched with `image`.
         inventory:
-          $ref: '#/components/schemas/InventorySelection'
+          $ref: '#/components/schemas/LaunchInventory'
         options:
           $ref: '#/components/schemas/LaunchOptions'
+        outbound_recipient:
+          oneOf:
+          - $ref: '#/components/schemas/OutboundRecipient'
+            description: |-
+              Explicitly selected outbound runner recipient. Absent keeps the bundled
+              runner path and legacy launch digests unchanged.
+          - type: 'null'
         playbook_paths:
           type: array
           items:
@@ -78983,8 +80247,11 @@ components:
           items:
             $ref: '#/components/schemas/ResolvedTarget'
         template_id:
-          type: string
+          type:
+          - string
+          - 'null'
           format: uuid
+          description: Template anchor; absent for a one-off explicit project launch.
         tree_sha256:
           type: string
         vars_schema:
@@ -79101,6 +80368,134 @@ components:
         status:
           type: string
         syncedAt:
+          type: string
+    LinkCommandPreview:
+      type: object
+      required:
+      - operation
+      - provider_id
+      - rule_ref
+      - external
+      - target
+      - expected_revision
+      - expected_fingerprint
+      - preview_token
+      properties:
+        expected_fingerprint:
+          type: string
+        expected_revision:
+          $ref: '#/components/schemas/LinkExpectedRevision'
+        external:
+          $ref: '#/components/schemas/LinkSourceIdentity'
+        operation:
+          type: string
+        preview_token:
+          type: string
+        previous_target: {}
+        provider_id:
+          type: string
+          format: uuid
+        rule_ref:
+          type: string
+        target:
+          $ref: '#/components/schemas/LinkTargetIdentity'
+    LinkCommandRequest:
+      type: object
+      required:
+      - command_id
+      - operation
+      - provider_id
+      - rule_ref
+      - external
+      - target
+      - expected_revision
+      - expected_fingerprint
+      - preview_token
+      properties:
+        command_id:
+          type: string
+          format: uuid
+        expected_fingerprint:
+          type: string
+        expected_revision:
+          $ref: '#/components/schemas/LinkExpectedRevision'
+        external:
+          $ref: '#/components/schemas/LinkSourceIdentity'
+        operation:
+          type: string
+        preview_token:
+          type: string
+        previous_target: {}
+        provider_id:
+          type: string
+          format: uuid
+        rule_ref:
+          type: string
+        target:
+          $ref: '#/components/schemas/LinkTargetIdentity'
+    LinkExpectedRevision:
+      type: object
+      required:
+      - rule
+      properties:
+        binding:
+          type:
+          - integer
+          - 'null'
+          format: int64
+          description: A link requires the absence of a binding; a present value is stale.
+        rule:
+          type: integer
+          format: int32
+          description: The immutable rule version (`mapping_configurations.version_id`).
+    LinkReceipt:
+      type: object
+      required:
+      - command_id
+      - operation
+      - outcome
+      - binding
+      - revision
+      - audit_id
+      properties:
+        audit_id:
+          type: string
+          format: uuid
+        binding:
+          $ref: '#/components/schemas/StoredBinding'
+        command_id:
+          type: string
+          format: uuid
+        operation:
+          type: string
+        outcome:
+          type: string
+        revision:
+          $ref: '#/components/schemas/LinkExpectedRevision'
+    LinkSourceIdentity:
+      type: object
+      required:
+      - domain_id
+      - source_entity
+      - external_id
+      properties:
+        domain_id:
+          type: string
+          format: uuid
+        external_id:
+          type: string
+        source_entity:
+          type: string
+    LinkTargetIdentity:
+      type: object
+      required:
+      - object_type
+      - object_id
+      properties:
+        object_id:
+          type: string
+          format: uuid
+        object_type:
           type: string
     ListAutomationSecretsResponse:
       type: object
@@ -79832,6 +81227,117 @@ components:
           type:
           - string
           - 'null'
+      additionalProperties: false
+    ManagedLaunchInput:
+      type: object
+      required:
+      - source
+      - target_ids
+      properties:
+        outbound_runner:
+          oneOf:
+          - $ref: '#/components/schemas/OutboundRunnerSelection'
+            description: Explicitly selected outbound runner. Absent keeps the bundled runner path.
+          - type: 'null'
+        overrides:
+          oneOf:
+          - $ref: '#/components/schemas/ParameterOverrides'
+          - type: 'null'
+        service_principal_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        source:
+          $ref: '#/components/schemas/ManagedLaunchSource'
+        target_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          description: Explicit nonempty selection. Native inventory is not a managed selection.
+      additionalProperties: false
+    ManagedLaunchPreview:
+      type: object
+      required:
+      - launch_digest
+      - revision_id
+      - tree_sha256
+      - execution_environment_id
+      - image_digest
+      - playbook_paths
+      - targets
+      properties:
+        execution_environment_id:
+          type: string
+          format: uuid
+        image_digest:
+          type: string
+        launch_digest:
+          type: string
+        outbound_recipient:
+          oneOf:
+          - $ref: '#/components/schemas/OutboundRecipient'
+            description: Bound recipient, covered by `launch_digest`; `null` for bundled dispatch.
+          - type: 'null'
+        playbook_paths:
+          type: array
+          items:
+            type: string
+        revision_id:
+          type: string
+          format: uuid
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResolvedTarget'
+        tree_sha256:
+          type: string
+    ManagedLaunchSource:
+      oneOf:
+      - $ref: '#/components/schemas/ManagedTemplateLaunchSource'
+      - $ref: '#/components/schemas/ManagedProjectLaunchSource'
+    ManagedProjectLaunchSource:
+      type: object
+      required:
+      - kind
+      - project_id
+      - revision_id
+      - playbook_path
+      - execution_environment_id
+      properties:
+        execution_environment_id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/ProjectLaunchKind'
+        playbook_path:
+          type: string
+        project_id:
+          type: string
+          format: uuid
+        revision_id:
+          type: string
+          format: uuid
+        vars_schema:
+          $ref: '#/components/schemas/VarsSchemaSource'
+      additionalProperties: false
+    ManagedTemplateLaunchSource:
+      type: object
+      required:
+      - kind
+      - template_id
+      - revision_id
+      properties:
+        kind:
+          $ref: '#/components/schemas/TemplateLaunchKind'
+        revision_id:
+          type: string
+          format: uuid
+          description: Revision shown before opening preparation.
+        template_id:
+          type: string
+          format: uuid
       additionalProperties: false
     Manufacturer:
       type: object
@@ -82154,6 +83660,162 @@ components:
         field:
           type: string
       additionalProperties: false
+    OutboundRecipient:
+      type: object
+      description: |-
+        One admin-enrolled outbound runner and the single Inventory site it serves.
+
+        Bound into the immutable launch spec at managed preview/confirm, so the
+        recipient generation and site are covered by the launch digest. Dispatch
+        re-reads the live authority and refuses on any mismatch; it never falls back
+        to the bundled runner.
+      required:
+      - runner_id
+      - site_id
+      - generation
+      properties:
+        generation:
+          type: integer
+          format: int64
+        runner_id:
+          type: string
+          format: uuid
+        site_id:
+          type: string
+          format: uuid
+      additionalProperties: false
+    OutboundRunnerIdentity:
+      type: object
+      description: Non-secret identity and bootstrap command.
+      required:
+      - runner_id
+      - site_id
+      - name
+      - generation
+      - enroll_command
+      properties:
+        enroll_command:
+          type: string
+        generation:
+          type: integer
+          format: int64
+        name:
+          type: string
+        runner_id:
+          type: string
+          format: uuid
+        site_id:
+          type: string
+          format: uuid
+    OutboundRunnerListResponse:
+      type: object
+      required:
+      - items
+      - total
+      - limit
+      - offset
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/OutboundRunnerRegistration'
+        limit:
+          type: integer
+          format: int32
+          minimum: 0
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+        total:
+          type: integer
+          format: int64
+          minimum: 0
+    OutboundRunnerRegistration:
+      type: object
+      description: |-
+        One registered runner for the administrator list.
+
+        Deliberately carries no grant, credential or verifier material and no host
+        names or addresses: only identity, site display, lifecycle state and control
+        timestamps. The site fields are empty after revocation, which drops scope.
+      required:
+      - runner_id
+      - name
+      - generation
+      - status
+      - created_at
+      - updated_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        generation:
+          type: integer
+          format: int64
+        last_seen_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        name:
+          type: string
+        revoked_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        runner_id:
+          type: string
+          format: uuid
+        site_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        site_name:
+          type:
+          - string
+          - 'null'
+        site_slug:
+          type:
+          - string
+          - 'null'
+        status:
+          $ref: '#/components/schemas/OutboundRunnerStatus'
+        updated_at:
+          type: string
+          format: date-time
+    OutboundRunnerSelection:
+      type: object
+      description: Non-secret identity of one admin-enrolled outbound runner.
+      required:
+      - runner_id
+      - generation
+      properties:
+        generation:
+          type: integer
+          format: int64
+          description: Generation observed when the operator selected the runner.
+        runner_id:
+          type: string
+          format: uuid
+      additionalProperties: false
+    OutboundRunnerStatus:
+      type: string
+      description: |-
+        Administrative state of a registered outbound runner.
+
+        One state combines the three facts the control row owns: whether a grant is
+        still pending, whether a credential is enrolled, and whether the latest
+        heartbeat is inside the dispatch freshness window. Revocation wins over the
+        other states because the row then keeps no site scope or verifier.
+      enum:
+      - pending_enrollment
+      - enrollment_expired
+      - online
+      - offline
+      - revoked
     OutboxEventEntry:
       type: object
       required:
@@ -82706,6 +84368,73 @@ components:
       - not_dispatched
       - runner_confirmed
       - deadline_expired
+    PlaybookCatalogItem:
+      type: object
+      required:
+      - id
+      - name
+      - source
+      - project_id
+      - configuration
+      properties:
+        configuration:
+          $ref: '#/components/schemas/CatalogConfiguration'
+        description:
+          type:
+          - string
+          - 'null'
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        project_id:
+          type: string
+          format: uuid
+        revision:
+          oneOf:
+          - $ref: '#/components/schemas/CatalogItemRevision'
+          - type: 'null'
+        slug:
+          type:
+          - string
+          - 'null'
+        source:
+          $ref: '#/components/schemas/CatalogItemSource'
+        template_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    PlaybookCatalogPage:
+      type: object
+      required:
+      - items
+      - total
+      - limit
+      - offset
+      properties:
+        builtin_unavailable:
+          oneOf:
+          - $ref: '#/components/schemas/BuiltinUnavailableReason'
+            description: A failed builtin load is not an empty catalogue. Own jobs are independent.
+          - type: 'null'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlaybookCatalogItem'
+        limit:
+          type: integer
+          format: int32
+          minimum: 0
+        offset:
+          type: integer
+          format: int32
+          minimum: 0
+        total:
+          type: integer
+          format: int64
+          minimum: 0
     PlaybookConnectionReadiness:
       type: object
       description: |-
@@ -82791,6 +84520,14 @@ components:
           - string
           - 'null'
           format: uuid
+    PlaybookPreDispatchRefusal:
+      type: string
+      enum:
+      - revision_unavailable
+      - access_denied
+      - credentials_unavailable
+      - preparation_failed
+      - runner_unavailable
     PlaybookRun:
       type: object
       required:
@@ -82978,7 +84715,6 @@ components:
       type: object
       required:
       - id
-      - template_id
       - launch_spec
       - trigger_kind
       - status
@@ -83049,6 +84785,12 @@ components:
           - 'null'
           format: date-time
         metadata: {}
+        project_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Project anchor for a one-off explicit launch; absent for template runs.
         requested_by_user_id:
           type:
           - string
@@ -83085,8 +84827,18 @@ components:
           - 'null'
           format: uuid
         template_id:
-          type: string
+          type:
+          - string
+          - 'null'
           format: uuid
+          description: Template anchor; absent for a one-off explicit project launch.
+        template_name:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Current job-template name, projected by the read handler only for callers
+            that pass the addressed job-template Read gate. Not persisted.
         timeout_runs:
           type: integer
           format: int32
@@ -83131,6 +84883,11 @@ components:
       - run_group
       - runs
       properties:
+        pre_dispatch_refusal:
+          oneOf:
+          - $ref: '#/components/schemas/PlaybookPreDispatchRefusal'
+            description: Reason stamped by the worker when the group failed before its first dispatch.
+          - type: 'null'
         run_group:
           $ref: '#/components/schemas/PlaybookRunGroup'
         runs:
@@ -83206,6 +84963,11 @@ components:
           - string
           - 'null'
           format: date-time
+        outbound_runner:
+          oneOf:
+          - $ref: '#/components/schemas/ScheduleOutboundRunner'
+            description: Explicit site runner, or `None` for the bundled runner.
+          - type: 'null'
         overrides:
           $ref: '#/components/schemas/ParameterOverrides'
           description: Run overrides resolved on top of the template's job layer at fire time.
@@ -84827,6 +86589,28 @@ components:
           type:
           - string
           - 'null'
+    PreparationAction:
+      type: object
+      required:
+      - status
+      properties:
+        reason:
+          oneOf:
+          - $ref: '#/components/schemas/PreparationUnavailableReason'
+          - type: 'null'
+        status:
+          $ref: '#/components/schemas/PreparationActionStatus'
+    PreparationActionStatus:
+      type: string
+      enum:
+      - already_bound
+      - unavailable
+      - available
+    PreparationUnavailableReason:
+      type: string
+      enum:
+      - command_not_supported
+      - insufficient_authority
     Preview:
       type: object
       required:
@@ -85541,6 +87325,10 @@ components:
             - symlink
           target:
             type: string
+    ProjectLaunchKind:
+      type: string
+      enum:
+      - project
     ProjectRevision:
       type: object
       required:
@@ -85616,6 +87404,106 @@ components:
             type: string
             enum:
             - system
+    ProjectSourceAuthorityResponse:
+      type: object
+      required:
+      - credential_provisioned
+      properties:
+        credential_provisioned:
+          type: boolean
+          description: |-
+            True only when the project's canonical binding names the current
+            destination and records the credential as project-provisioned.
+    ProposedBinding:
+      type: object
+      description: Hypothetical destination of the recorded source identity, not a stored binding.
+      required:
+      - domain_id
+      - source_entity
+      - external_id
+      - target_entity
+      - local_id
+      properties:
+        domain_id:
+          type: string
+          format: uuid
+        external_id:
+          type: string
+        local_id:
+          type: string
+          format: uuid
+        source_entity:
+          type: string
+        target_entity:
+          type: string
+    ProspectiveBlocker:
+      type: object
+      required:
+      - code
+      properties:
+        code:
+          type: string
+        field:
+          type:
+          - string
+          - 'null'
+    ProspectiveCreatePreviewResponse:
+      type: object
+      description: |-
+        A read-only preview of creating exactly one new native VM from one explicit
+        QEMU VMID.
+
+        `action = "create"` states only that the shared planner found no blocker and
+        the caller currently holds native CREATE. It is not an import, a binding, an
+        activation or a promise that a later write will succeed unchanged.
+      required:
+      - intent
+      - mapping_version
+      - source
+      - target_entity
+      - action
+      - fields
+      - blockers
+      properties:
+        action:
+          type: string
+        blockers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProspectiveBlocker'
+        fields: {}
+        intent:
+          type: string
+        mapping_version:
+          type: string
+        plan_digest:
+          type:
+          - string
+          - 'null'
+        source:
+          $ref: '#/components/schemas/ProspectiveSourceIdentity'
+        target_entity:
+          type: string
+        target_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    ProspectiveSourceIdentity:
+      type: object
+      description: The explicit source identity of one prospective create.
+      required:
+      - domain_id
+      - source_entity
+      - external_id
+      properties:
+        domain_id:
+          type: string
+          format: uuid
+        external_id:
+          type: string
+        source_entity:
+          type: string
     Provider:
       type: object
       description: Provider domain model (circuit provider).
@@ -85858,6 +87746,35 @@ components:
           type: string
         slug:
           type: string
+    ProviderType:
+      type: string
+      description: Provider type enum
+      enum:
+      - netbox
+      - custom
+      - proxmox
+    ProviderValidationResponse:
+      type: object
+      required:
+      - id
+      - provider_type
+      - valid
+      properties:
+        access_coverage_note:
+          type:
+          - string
+          - 'null'
+        id:
+          type: string
+          format: uuid
+        preflight:
+          oneOf:
+          - $ref: '#/components/schemas/ProxmoxPreflight'
+          - type: 'null'
+        provider_type:
+          $ref: '#/components/schemas/ProviderType'
+        valid:
+          type: boolean
     ProvisioningBindingItem:
       type: object
       required:
@@ -86201,6 +88118,86 @@ components:
         uncertain:
           type: integer
           format: int64
+    ProxmoxAccessCoverage:
+      type: string
+      enum:
+      - unverified
+    ProxmoxAuditGrant:
+      type: string
+      description: The two PVE ACL privileges the connection check actually observes.
+      enum:
+      - Sys.Audit
+      - VM.Audit
+    ProxmoxPreflight:
+      type: object
+      description: |-
+        Result of a read-only Proxmox transport check.
+
+        The selected node and VM privileges are checked, but do not establish
+        coverage of any other objects. Overall coverage remains unverified. The
+        verified scope names only the two addressed paths and grants.
+      required:
+      - version
+      - access_coverage
+      - verified_scope
+      properties:
+        access_coverage:
+          $ref: '#/components/schemas/ProxmoxAccessCoverage'
+        verified_scope:
+          $ref: '#/components/schemas/ProxmoxVerifiedScope'
+        version:
+          $ref: '#/components/schemas/ProxmoxVersion'
+    ProxmoxVerifiedScope:
+      type: object
+      description: |-
+        The exact node/VM paths and ACL grants observed by the connection check.
+
+        This is an ACL observation, not an inventory fact: it does not prove the VM
+        exists, is QEMU, or belongs to the node, and it grants no pool/tag/cluster-wide
+        read, full census, or create/write right.
+      required:
+      - node
+      - vmid
+      - node_grant
+      - vm_grant
+      properties:
+        node:
+          type: string
+          description: Selected node whose `/nodes/<node>` `Sys.Audit` was observed.
+        node_grant:
+          $ref: '#/components/schemas/ProxmoxAuditGrant'
+        vm_grant:
+          $ref: '#/components/schemas/ProxmoxAuditGrant'
+        vmid:
+          type: integer
+          format: int32
+          description: Selected VMID whose `/vms/<vmid>` `VM.Audit` was observed.
+          minimum: 0
+    ProxmoxVersion:
+      type: object
+      description: |-
+        The bounded, normalized PVE version reported by `GET /version`.
+
+        Only numeric components are retained. The upstream string never reaches the
+        response or an error, so an arbitrary or empty body cannot be projected as a
+        version.
+      required:
+      - major
+      - minor
+      - patch
+      properties:
+        major:
+          type: integer
+          format: int32
+          minimum: 0
+        minor:
+          type: integer
+          format: int32
+          minimum: 0
+        patch:
+          type: integer
+          format: int32
+          minimum: 0
     ProxyConnectionDetailsResponse:
       type: object
       description: |-
@@ -86529,6 +88526,26 @@ components:
 
               Always the `<app>.<resource>` shape; free-form paths and provider URLs are
               rejected.
+      additionalProperties: false
+    PullSelectionStats:
+      type: object
+      required:
+      - included
+      - excluded
+      - unknown
+      properties:
+        excluded:
+          type: integer
+          format: int64
+          minimum: 0
+        included:
+          type: integer
+          format: int64
+          minimum: 0
+        unknown:
+          type: integer
+          format: int64
+          minimum: 0
       additionalProperties: false
     QuerySourceAssignmentItem:
       type: object
@@ -88000,6 +90017,32 @@ components:
         updated:
           type: integer
           minimum: 0
+    RecordSshHostKeyPinRequest:
+      type: object
+      description: |-
+        Record one already verified public host key. A new row omits
+        `expected_fingerprint`; replacing an existing row requires the current one.
+      required:
+      - host
+      - port
+      - key_type
+      - known_hosts_line
+      properties:
+        expected_fingerprint:
+          type:
+          - string
+          - 'null'
+        host:
+          type: string
+        key_type:
+          type: string
+        known_hosts_line:
+          type: string
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+      additionalProperties: false
     RefusedDecision:
       type: object
       required:
@@ -88114,6 +90157,26 @@ components:
       enum:
       - one
       - many
+    RemoveSshHostKeyPinRequest:
+      type: object
+      description: Remove one pin only when its current fingerprint is confirmed.
+      required:
+      - host
+      - port
+      - key_type
+      - expected_fingerprint
+      properties:
+        expected_fingerprint:
+          type: string
+        host:
+          type: string
+        key_type:
+          type: string
+        port:
+          type: integer
+          format: int32
+          minimum: 0
+      additionalProperties: false
     RenderedConfigContextResponse:
       type: object
       description: |-
@@ -88168,6 +90231,67 @@ components:
           type: string
         sha256:
           type: string
+    RepeatManagedLaunchBlockedReason:
+      type: string
+      description: Why a repeated launch draft is only partially prefilled.
+      enum:
+      - revision_unavailable
+      - source_unavailable
+      - native_inventory
+      - inputs_unavailable
+    RepeatManagedLaunchDraft:
+      type: object
+      description: REST-only prefill for the existing managed launch preview/confirm flow.
+      required:
+      - targets
+      - omitted_targets
+      - extra_vars
+      properties:
+        blocked_reason:
+          oneOf:
+          - $ref: '#/components/schemas/RepeatManagedLaunchBlockedReason'
+          - type: 'null'
+        extra_vars:
+          description: Non-secret declared scalar values still accepted by the current schema.
+        omitted_targets:
+          type: integer
+          format: int32
+          description: Number of original targets omitted because they are not eligible.
+          minimum: 0
+        project_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Project anchor for a readable template source.
+        source:
+          oneOf:
+          - $ref: '#/components/schemas/ManagedLaunchSource'
+            description: Reusable managed source, or `null` when the operator must choose one.
+          - type: 'null'
+        targets:
+          type: array
+          items:
+            $ref: '#/components/schemas/RepeatManagedLaunchTarget'
+    RepeatManagedLaunchTarget:
+      type: object
+      description: One original target that is still readable, connectable and delegable.
+      required:
+      - target_id
+      - source_id
+      - source_kind
+      - name
+      properties:
+        name:
+          type: string
+        source_id:
+          type: string
+          format: uuid
+        source_kind:
+          type: string
+        target_id:
+          type: string
+          format: uuid
     ReplayOutboxRequest:
       type: object
       properties:
@@ -88307,6 +90431,7 @@ components:
       - SETTINGS
       - BRANDING
       - PROXY_NODE
+      - SITE_RUNNER
       - MONITORING
       - BACKUP
       - CCTV
@@ -88380,6 +90505,33 @@ components:
           revision_id:
             type: string
             format: uuid
+    RevokeOutboundRunnerRequest:
+      type: object
+      description: Administrator revocation. The expected generation fences a stale caller.
+      required:
+      - expected_generation
+      properties:
+        expected_generation:
+          type: integer
+          format: int64
+      additionalProperties: false
+    RevokedOutboundRunner:
+      type: object
+      description: Result of a revocation. A retired runner keeps no site scope.
+      required:
+      - runner_id
+      - generation
+      - revoked_at
+      properties:
+        generation:
+          type: integer
+          format: int64
+        revoked_at:
+          type: string
+          format: date-time
+        runner_id:
+          type: string
+          format: uuid
     RirBulkCreatePayload:
       type: object
       required:
@@ -88542,6 +90694,19 @@ components:
           type: string
         name:
           type: string
+    RotateOutboundRunnerRequest:
+      type: object
+      description: Administrator rotation of a live or pending runner.
+      required:
+      - expected_generation
+      - grant_sha256
+      properties:
+        expected_generation:
+          type: integer
+          format: int64
+        grant_sha256:
+          type: string
+      additionalProperties: false
     RouteTargetBulkCreatePayload:
       type: object
       required:
@@ -88668,15 +90833,30 @@ components:
 
         The field is present exactly when the caller may see run evidence, so an
         absent `census` never means "no observation": [`CensusEvidenceState`] carries
-        the difference between a confirmed observation, none at all, and evidence
-        that could not be read for this response.
+        the difference between a confirmed observation of the currently configured
+        area, none at all, and evidence that could not be read for this response.
+        An observation made under other source bounds is never published as
+        `observation`; it is carried separately by `historical`.
       required:
       - state
       properties:
+        historical:
+          oneOf:
+          - $ref: '#/components/schemas/SyncRunCensus'
+            description: |-
+              The newest confirmed observation under bounds other than the currently
+              configured area.
+
+              It states what that run observed then; it is not evidence that the area
+              is unchanged and never authority for a new apply. Absent when the
+              observation is current or when no observation survived.
+          - type: 'null'
         observation:
           oneOf:
           - $ref: '#/components/schemas/SyncRunCensus'
-            description: The confirmed observation, present exactly when `state` is `confirmed`.
+            description: |-
+              The confirmed observation of the currently configured area, present
+              exactly when `state` is `confirmed`.
           - type: 'null'
         state:
           $ref: '#/components/schemas/CensusEvidenceState'
@@ -88889,6 +91069,25 @@ components:
       - integer
       - number
       - boolean
+    ScheduleOutboundRunner:
+      type: object
+      description: |-
+        Explicit site-runner reference stored on a schedule.
+
+        Only the identity and the generation observed when the operator saved are
+        persisted. The runner's site stays authoritative on the runner row, so a
+        schedule never duplicates target-site state.
+      required:
+      - runner_id
+      - generation
+      properties:
+        generation:
+          type: integer
+          format: int64
+        runner_id:
+          type: string
+          format: uuid
+      additionalProperties: false
     ScheduleTargets:
       oneOf:
       - type: object
@@ -89221,6 +91420,54 @@ components:
           type:
           - string
           - 'null'
+    SelectableSiteRunner:
+      type: object
+      description: |-
+        One runner the caller may explicitly select for a managed launch.
+
+        Only ready runners carrying the caller's own `ExecuteNative` grant are
+        returned; the listing never falls back to the bundled runner or to a broad
+        administrator view.
+      required:
+      - runner_id
+      - name
+      - site_id
+      - site_name
+      - generation
+      - status
+      - last_seen_at
+      properties:
+        generation:
+          type: integer
+          format: int64
+        last_seen_at:
+          type: string
+          format: date-time
+        name:
+          type: string
+        runner_id:
+          type: string
+          format: uuid
+        site_id:
+          type: string
+          format: uuid
+        site_name:
+          type: string
+        site_slug:
+          type:
+          - string
+          - 'null'
+        status:
+          $ref: '#/components/schemas/OutboundRunnerStatus'
+    SelectableSiteRunnerList:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SelectableSiteRunner'
     SelectionOutcome:
       type: string
       description: What a compiled selection decided for one record.
@@ -90637,6 +92884,69 @@ components:
             enum:
             - unknown
       description: Typed value shape of one field.
+    SshHostKeyPinChange:
+      type: string
+      description: The deliberate change a host-pin request made.
+      enum:
+      - created
+      - replaced
+      - removed
+    SshHostKeyPinList:
+      type: object
+      description: Exact pins for one host and port.
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SshHostKeyPinView'
+    SshHostKeyPinMutation:
+      type: object
+      description: Result of recording or removing one host pin.
+      required:
+      - change
+      - pin
+      properties:
+        change:
+          $ref: '#/components/schemas/SshHostKeyPinChange'
+        pin:
+          $ref: '#/components/schemas/SshHostKeyPinView'
+        previous_fingerprint:
+          type:
+          - string
+          - 'null'
+    SshHostKeyPinView:
+      type: object
+      description: One stored public SSH host key, without the raw key blob.
+      required:
+      - id
+      - host
+      - port
+      - key_type
+      - fingerprint
+      - created_at
+      - last_seen_at
+      properties:
+        created_at:
+          type: string
+          format: date-time
+        fingerprint:
+          type: string
+        host:
+          type: string
+        id:
+          type: string
+          format: uuid
+        key_type:
+          type: string
+        last_seen_at:
+          type: string
+          format: date-time
+        port:
+          type: integer
+          format: int32
+          minimum: 0
     SshOptionCatalogResponse:
       type: object
       required:
@@ -90908,6 +93218,58 @@ components:
           - 'null'
         labels:
           description: Per-target label override (for example `job`, `cluster`, `component`).
+    StoredBinding:
+      type: object
+      description: |-
+        The exact persisted cross-identity of one binding, plus the current live
+        revision when the typed native row has live state.
+
+        This is a read model only: it never creates, re-keys or classifies a
+        binding. `source_created_at`/`source_updated_at` are the binding's own
+        observations; `sync_revision` and `mapping_fingerprint` are present only when
+        the live state joins the exact typed row.
+      required:
+      - domain_id
+      - source_entity
+      - external_id
+      - target_entity
+      - local_id
+      properties:
+        domain_id:
+          type: string
+          format: uuid
+        external_id:
+          type: string
+        lifecycle:
+          type:
+          - string
+          - 'null'
+        local_id:
+          type: string
+          format: uuid
+        mapping_fingerprint:
+          type:
+          - string
+          - 'null'
+        source_created_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        source_entity:
+          type: string
+        source_updated_at:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        sync_revision:
+          type:
+          - integer
+          - 'null'
+          format: int64
+        target_entity:
+          type: string
     SuggestReverseRequest:
       type: object
       required:
@@ -91019,6 +93381,11 @@ components:
           - 'null'
         id:
           type: string
+        selection:
+          oneOf:
+          - $ref: '#/components/schemas/PullSelectionStats'
+            description: Outcomes of the committed selector, not a census or evidence of absence.
+          - type: 'null'
         started_at:
           type:
           - string
@@ -91063,6 +93430,11 @@ components:
           type: string
         provider_id:
           type: string
+        selection:
+          oneOf:
+          - $ref: '#/components/schemas/PullSelectionStats'
+            description: Outcomes of the committed selector, not a census or evidence of absence.
+          - type: 'null'
         started_at:
           type:
           - string
@@ -91137,6 +93509,11 @@ components:
         in_flight_job_count:
           type: integer
           format: int64
+        in_flight_job_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
         is_latest:
           type: boolean
         logical_id:
@@ -91207,6 +93584,13 @@ components:
           description: |-
             The enabled environment whose image and pull policy are resolved by the
             authenticated runner before Git acquisition.
+        outbound_runner:
+          oneOf:
+          - $ref: '#/components/schemas/OutboundRunnerSelection'
+            description: |-
+              Explicit site runner; absence selects the bundled runner. A refused site
+              request is never redirected to another runner.
+          - type: 'null'
       additionalProperties: false
     SyncRunCensus:
       type: object
@@ -91243,6 +93627,13 @@ components:
         run_id:
           type: string
           description: The run whose receipt proves this observation.
+        source_capability:
+          type:
+          - string
+          - 'null'
+          description: |-
+            Optional-namespace capability the observed traversal ran under. A changed
+            capability is a different observed area even at the same mapping version.
     SyncRunCoverage:
       type: object
       description: |-
@@ -91730,6 +94121,10 @@ components:
         total:
           type: integer
           format: int64
+    TemplateLaunchKind:
+      type: string
+      enum:
+      - template
     TemplateOutputPolicy:
       type: string
       enum:
@@ -92417,6 +94812,14 @@ components:
           type:
           - string
           - 'null'
+        new_credential:
+          oneOf:
+          - $ref: '#/components/schemas/CreateProjectNewCredential'
+            description: |-
+              Write-only replacement credential. The submitted Git source must be
+              anonymous; the replacement secret is created and bound in the update
+              transaction and only its UUID becomes readable.
+          - type: 'null'
         source:
           oneOf:
           - $ref: '#/components/schemas/ProjectSource'
@@ -92490,6 +94893,11 @@ components:
           - string
           - 'null'
           format: date-time
+        outbound_runner:
+          oneOf:
+          - $ref: '#/components/schemas/ScheduleOutboundRunner'
+            description: Omitted keeps the stored runner; `null` clears it to the bundled runner.
+          - type: 'null'
         overrides:
           oneOf:
           - $ref: '#/components/schemas/ParameterOverrides'
@@ -93712,6 +96120,23 @@ components:
           type:
           - string
           - 'null'
+          description: |-
+            Legacy address selector. On update, omission preserves the stored links,
+            `null` clears both families, and an address sets that family only.
+        primary_ip4_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: |-
+            Explicit IPv4 primary selector. On update, omission preserves the stored
+            link, `null` clears it, and an assigned IP id selects it.
+        primary_ip6_id:
+          type:
+          - string
+          - 'null'
+          format: uuid
+          description: Explicit IPv6 primary selector, with the same omission/null/id semantics.
         role_id:
           type:
           - string
@@ -93724,6 +96149,13 @@ components:
           type:
           - string
           - 'null'
+        tags:
+          type: array
+          items:
+            type: string
+            format: uuid
+            pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+          uniqueItems: true
         tenant_id:
           type:
           - string
@@ -93747,6 +96179,7 @@ components:
       required:
       - id
       - name
+      - tags
       properties:
         cluster_id:
           type:
@@ -93817,6 +96250,13 @@ components:
           type:
           - string
           - 'null'
+        tags:
+          type: array
+          items:
+            type: string
+            format: uuid
+            pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+          uniqueItems: true
         tenant_id:
           type:
           - string

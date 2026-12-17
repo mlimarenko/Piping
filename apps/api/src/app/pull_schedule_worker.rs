@@ -8,16 +8,16 @@ use super::{
     worker_backoff::{WorkerBackoff, WorkerRetryConfig},
 };
 use crate::api::sync_helpers::{build_inventory_pull_runner, build_pull_schedule_service};
-use crate::contexts::sync::application::inventory_pull::InventoryPullError;
-use crate::contexts::sync::application::lock::{DomainLease, DomainLeaseError, LivenessFence};
-use crate::contexts::sync::application::pull_schedule::{PullOccurrenceLease, next_occurrence};
-use crate::contexts::sync::domain::{MappingRef, SyncStatus};
-use crate::contexts::sync::infrastructure::persistence::{
-    OccurrenceResult, PullOccurrence, PullSchedule, SqlxPullScheduleRepository, SyncJobRepository,
-};
 use piping_inventory_domain::config::constants::SYNC_LOCK_TTL_SECONDS;
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::observability::metrics::{self, Worker};
+use piping_sync::application::inventory_pull::InventoryPullError;
+use piping_sync::application::lock::{DomainLease, DomainLeaseError, LivenessFence};
+use piping_sync::application::pull_schedule::{PullOccurrenceLease, next_occurrence};
+use piping_sync::domain::{MappingRef, SyncStatus};
+use piping_sync::infrastructure::persistence::{
+    OccurrenceResult, PullOccurrence, PullSchedule, SqlxPullScheduleRepository, SyncJobRepository,
+};
 
 const POLL_MS: u64 = 5_000;
 const LEASE_SECONDS: i32 = 90;
@@ -204,10 +204,9 @@ async fn execute(
         Ok(_) => (OccurrenceResult::Completed, "COMPLETED"),
         Err(InventoryPullError::Busy(_)) => (OccurrenceResult::Skipped, "PROVIDER_BUSY"),
         Err(InventoryPullError::Failed(error)) => {
-            let code = crate::api::rest::error_mapping::rest_error_metadata(error).code;
             tracing::warn!(
                 schedule_id = %schedule.id,
-                error_code = code,
+                error = ?error,
                 "scheduled pull failed"
             );
             (OccurrenceResult::Failed, "PULL_FAILED")
@@ -299,15 +298,42 @@ async fn reconcile(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contexts::sync::application::CommitPrincipal;
-    use crate::contexts::sync::domain::{Provider, ProviderType};
-    use crate::contexts::sync::infrastructure::ProviderRepository;
     use chrono::Duration as ChronoDuration;
     use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
     use piping_inventory_domain::access_control::domain::{
         Action, ResourceType, UserApiTokenScope,
     };
+    use piping_sync::application::CommitPrincipal;
+    use piping_sync::domain::{Provider, ProviderType};
+    use piping_sync::infrastructure::ProviderRepository;
+    use piping_sync::infrastructure::persistence::{
+        MappingConfigurationRepository, MappingVersionBase,
+    };
     use sqlx::postgres::PgPoolOptions;
+
+    async fn assert_not_dispatched(
+        repo: &SqlxPullScheduleRepository,
+        pool: &sqlx::PgPool,
+        schedule: &PullSchedule,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let occurrence = repo
+            .occurrences(schedule.id, 1)
+            .await?
+            .pop()
+            .ok_or("missing refused occurrence")?;
+        assert_eq!(occurrence.status, "failed");
+        assert_eq!(
+            occurrence.result_code.as_deref(),
+            Some("SOURCE_OR_MAPPING_UNAVAILABLE")
+        );
+        assert!(occurrence.job_id.is_none());
+        let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM sync_job WHERE provider_id = $1")
+            .bind(schedule.provider_id)
+            .fetch_one(pool)
+            .await?;
+        assert_eq!(jobs, 0);
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires a PostgreSQL superuser and an isolated Redis fixture"]
@@ -383,6 +409,7 @@ mod tests {
             (3, "disabled"),
             (2, "revoked"),
             (1, "legacy-token"),
+            (0, "replaced"),
         ] {
             let provider = Uuid::now_v7();
             let mapping = Uuid::now_v7();
@@ -445,6 +472,14 @@ mod tests {
                 .bind(principal)
                 .execute(&pool)
                 .await?;
+            } else if case == "replaced" {
+                let mappings = &state.repositories.sync_mapping_configurations;
+                let mut replacement = mappings.get(mapping, 1).await?.ok_or("v1 missing")?;
+                replacement.version_id = 2;
+                replacement.created_at = now;
+                mappings
+                    .insert_new_version(&replacement, &[], &[], MappingVersionBase::FromVersion(1))
+                    .await?;
             }
             schedules.push((schedule, due));
         }
@@ -524,22 +559,7 @@ mod tests {
                 Ok(())
             })
             .await?;
-        let disabled_occurrence = repo
-            .occurrences(schedules[1].0.id, 1)
-            .await?
-            .pop()
-            .ok_or("disabled occurrence missing")?;
-        assert_eq!(disabled_occurrence.status, "failed");
-        assert_eq!(
-            disabled_occurrence.result_code.as_deref(),
-            Some("SOURCE_OR_MAPPING_UNAVAILABLE")
-        );
-        let disabled_jobs: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM sync_job WHERE provider_id = $1")
-                .bind(schedules[1].0.provider_id)
-                .fetch_one(&pool)
-                .await?;
-        assert_eq!(disabled_jobs, 0);
+        assert_not_dispatched(&repo, &pool, &schedules[1].0).await?;
         tick_once(&state, &mut shutdown).await?;
         let recovered = state
             .repositories
@@ -583,6 +603,12 @@ mod tests {
         assert_eq!(stored.principal_user_id, Some(legacy_user));
         assert_eq!(stored.principal_token_id, Some(legacy_token));
         assert!(stored.service_principal_id.is_none());
+        tick_once(&state, &mut shutdown).await?;
+        let replaced = &schedules[4].0;
+        assert_not_dispatched(&repo, &pool, replaced).await?;
+        let pinned = repo.get(replaced.id).await?.ok_or("schedule missing")?;
+        assert_eq!(pinned.mapping_version_id, 1);
+        assert_eq!(pinned.service_principal_id, replaced.service_principal_id);
         Ok(())
     }
 }

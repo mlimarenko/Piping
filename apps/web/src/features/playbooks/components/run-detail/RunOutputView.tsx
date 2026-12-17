@@ -1,6 +1,8 @@
-import { memo } from "react";
+import { memo, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { CheckCircle2, Circle, Loader2, XCircle } from "lucide-react";
+import { ArrowDown, CheckCircle2, ChevronDown, Circle, Loader2, XCircle } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/shared/ui-primitives/collapsible";
 
 import { cn } from "@/shared/lib/utils";
 import { type PlaybookRun, type PlaybookRunEvent } from "@/features/playbooks/api";
@@ -8,9 +10,78 @@ import { runStatusLabelKey } from "@/features/playbooks/runPhase";
 import { parseAnsiLine } from "@/features/playbooks/runOutput";
 import { classifyEvent, keySegmentsByOffset, scopedEventMessage } from "./runEventText";
 
-// ---------------------------------------------------------------------------
-// Output-stream primitives — ansible-native lines, end marker, empty state
-// ---------------------------------------------------------------------------
+export function RunDisclosure({ label, children }: { label: string; children: ReactNode }) {
+  return <Collapsible className="min-w-0 border-t border-border">
+    <CollapsibleTrigger asChild>
+      <Button type="button" variant="ghost" className="group h-auto min-h-11 w-full justify-start whitespace-normal px-2 py-2 text-left">
+        <ChevronDown className="size-4 shrink-0 group-data-[state=closed]:-rotate-90" aria-hidden="true" />{label}
+      </Button>
+    </CollapsibleTrigger>
+    <CollapsibleContent className="min-w-0 px-2 pb-2">{children}</CollapsibleContent>
+  </Collapsible>;
+}
+
+export function RunEventLog({ children, follow = false, regionRef }: {
+  children: ReactNode;
+  follow?: boolean;
+  regionRef?: RefObject<HTMLDivElement | null>;
+}) {
+  const { t } = useTranslation();
+  const localRef = useRef<HTMLDivElement>(null);
+  const viewport = regionRef ?? localRef;
+  const [overflowing, setOverflowing] = useState(false);
+  const [paused, setPaused] = useState(false);
+
+  const sync = useEffectEvent(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const overflow = el.scrollHeight > el.clientHeight;
+    setOverflowing(overflow);
+    if (!overflow) setPaused(false);
+    else if (follow && !paused) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+  });
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const observer = new ResizeObserver(() => sync());
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [viewport]);
+
+  return <>
+    <div ref={viewport} role="region" aria-label={t("playbooks.nativeConsole.events")}
+      tabIndex={overflowing ? 0 : -1}
+      className="max-h-[min(24rem,55dvh)] min-w-0 overflow-auto rounded-md bg-card p-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+      onKeyDown={event => {
+        if (!overflowing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (event.key !== "Home" && event.key !== "End") return;
+        event.preventDefault();
+        const home = event.key === "Home";
+        if (follow) setPaused(home);
+        event.currentTarget.scrollTo({ top: home ? 0 : event.currentTarget.scrollHeight, behavior: "instant" });
+      }}
+      onScroll={event => {
+        const el = event.currentTarget;
+        if (follow) setPaused(el.scrollHeight - el.scrollTop - el.clientHeight > 1);
+      }}>
+      <div className="flow-root">{children}</div>
+    </div>
+    {follow && paused && overflowing && <div className="flex justify-end p-2">
+      <Button type="button" variant="outline" size="sm" onClick={() => {
+        const el = viewport.current;
+        if (!el) return;
+        el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+        el.focus({ preventScroll: true });
+        el.scrollIntoView({ block: "nearest" });
+        setPaused(false);
+      }}>
+        <ArrowDown className="size-4" aria-hidden="true" />
+        {t("playbooks.runDetail.scrollToBottom")}
+      </Button>
+    </div>}
+  </>;
+}
 
 export const AnsibleEventLine = memo(function AnsibleEventLine({
   event,
@@ -74,8 +145,8 @@ export function OutputEndMarker({
   else if (canceled) state = "canceled";
   else if (unreported) state = "unreported";
   let toneClass = "text-muted-foreground";
-  if (failed) toneClass = "text-status-negative/80";
-  else if (canceled) toneClass = "text-status-warning/80";
+  if (failed) toneClass = "text-status-negative";
+  else if (canceled) toneClass = "text-status-warning";
   let stateIcon = <CheckCircle2 className="h-3 w-3 shrink-0" />;
   if (failed) stateIcon = <XCircle className="h-3 w-3 shrink-0" />;
   else if (canceled || unreported) stateIcon = <Circle className="h-3 w-3 shrink-0" />;
@@ -98,61 +169,17 @@ export function OutputEndMarker({
   );
 }
 
-export type RunGroupOutputAggregateDisplay = {
-  doneCount: number;
-  totalCount: number;
-  failedCount: number;
-  canceledCount: number;
-  unreportedCount: number;
-  anyCanceled: boolean;
-  allActiveStopping: boolean;
-};
-
 export function EmptyOutputState({
   spinning,
   message,
-  aggregateDisplay,
 }: Readonly<{
   spinning: boolean;
   message: string;
-  aggregateDisplay?: RunGroupOutputAggregateDisplay | null;
 }>) {
-  const { t } = useTranslation();
   return (
-    <div className="flex flex-col items-center justify-center gap-2 py-6 text-center text-sm text-muted-foreground">
-      <div className="flex items-center justify-center gap-2">
-        {spinning ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
-        <span>{message}</span>
-      </div>
-      {aggregateDisplay ? (
-        <div className="flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-xs">
-          <span>
-            {t("playbooks.runDetail.outputEmptyProgress", {
-              done: aggregateDisplay.doneCount,
-              total: aggregateDisplay.totalCount,
-            })}
-          </span>
-          {aggregateDisplay.failedCount > 0 ? (
-            <span className="text-status-negative">
-              {t("playbooks.runDetail.failedCount", { count: aggregateDisplay.failedCount })}
-            </span>
-          ) : null}
-          {aggregateDisplay.canceledCount > 0 ? (
-            <span className="text-status-warning">
-              {t("playbooks.runDetail.canceledCount", {
-                count: aggregateDisplay.canceledCount,
-              })}
-            </span>
-          ) : null}
-          {aggregateDisplay.unreportedCount > 0 ? (
-            <span className="text-muted-foreground">
-              {t("playbooks.runDetail.unreportedCount", {
-                count: aggregateDisplay.unreportedCount,
-              })}
-            </span>
-          ) : null}
-        </div>
-      ) : null}
+    <div className="flex flex-wrap items-center gap-2 px-2 py-3 text-sm text-muted-foreground">
+      {spinning ? <Loader2 className="size-3 animate-spin" /> : null}
+      <span>{message}</span>
     </div>
   );
 }

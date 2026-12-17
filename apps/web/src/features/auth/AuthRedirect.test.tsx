@@ -61,7 +61,7 @@ describe("AuthRedirect", () => {
   it("preserves the error code when returning to login", () => {
     renderRedirect("/auth/redirect?error=license_seat_limit");
 
-    fireEvent.click(screen.getByRole("button", { name: /back to login/i }));
+    fireEvent.click(screen.getByRole("link", { name: /back to login/i }));
 
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/auth/login?error=license_seat_limit",

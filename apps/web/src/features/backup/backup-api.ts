@@ -18,18 +18,11 @@ export interface FullBackupTable {
   rows: unknown[];
 }
 
-export type FullBackupSection =
-  | "inventory"
-  | "connections"
-  | "settings"
-  | "access"
-  | "secrets"
-  | "automation"
-  | "synchronization"
-  | "observability"
-  | "assistant"
-  | "licensing"
-  | "appearance";
+export const backupSections = [
+  "inventory", "connections", "settings", "access", "secrets", "automation",
+  "synchronization", "observability", "assistant", "licensing", "appearance",
+] as const;
+export type FullBackupSection = (typeof backupSections)[number];
 
 export interface FullBackupSelection {
   sections?: FullBackupSection[];
@@ -130,7 +123,13 @@ async function parseError(response: Response): Promise<Error> {
 }
 
 function parseBackupArchive(value: unknown): FullBackupArchive {
-  if (!isRecord(value) || value.version !== "piping-full-backup-v1" || !Array.isArray(value.tables)) {
+  if (!isRecord(value) || value.version !== "piping-full-backup-v1"
+    || typeof value.createdAt !== "string" || !Number.isFinite(Date.parse(value.createdAt))
+    || typeof value.includeSecrets !== "boolean" || !Number.isSafeInteger(value.tableCount) || !Number.isSafeInteger(value.rowCount)
+    || (value.schemaVersion != null && !Number.isSafeInteger(value.schemaVersion))
+    || !Array.isArray(value.tables) || !value.tables.every(table =>
+      isRecord(table) && typeof table.name === "string" && backupSections.some(section => section === table.section)
+      && Array.isArray(table.rows) && Array.isArray(table.columns))) {
     throw new Error("Backup file must contain a Piping full backup archive");
   }
   return value as unknown as FullBackupArchive;
@@ -178,7 +177,15 @@ export async function importFullBackup(input: {
     }),
   });
   if (!response.ok) throw await parseError(response);
-  return (await response.json()) as FullBackupImportSummary;
+  const result: unknown = await response.json();
+  const valid = isRecord(result) && (input.dryRun
+    ? result.applied === false && isRecord(result.plan) && result.plan.dryRun === true
+      && Array.isArray(result.plan.tables) && Array.isArray(result.plan.warnings)
+    : result.applied === true);
+  if (!valid) {
+    throw new Error("Unexpected backup import result");
+  }
+  return result as unknown as FullBackupImportSummary;
 }
 
 export function downloadBackupFile(payload: FullBackupArchive): void {

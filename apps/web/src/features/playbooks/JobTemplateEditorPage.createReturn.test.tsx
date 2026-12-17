@@ -52,7 +52,7 @@ describe("job editor create-and-return", () => {
     updateTargetSetReturnFlowTarget(state, createdId);
     mount(state);
     expect(await screen.findByRole("textbox", { name: /^name$/i })).toHaveValue("Edited job");
-    expect(screen.getByRole("combobox", { name: /target set/i })).toHaveTextContent("Created set · Fixed set · 4 hosts");
+    expect(screen.getByRole("combobox", { name: /target set/i })).toHaveTextContent(/Created set.*Static · 4 hosts/);
     await waitFor(() => expect(readTargetSetReturnFlow(state, jobTemplateReturnFlowDraft)).toBeNull());
   });
 

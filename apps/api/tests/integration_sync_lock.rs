@@ -11,7 +11,7 @@
 
 mod common;
 
-use piping_backend::contexts::sync::application::SyncLock;
+use piping_sync::application::SyncLock;
 use uuid::Uuid;
 
 fn unique_key(kind: &str) -> String {

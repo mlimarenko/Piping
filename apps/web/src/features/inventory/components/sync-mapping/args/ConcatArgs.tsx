@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { Plus, X, GripVertical } from "lucide-react";
 import { z } from "zod";
-import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import type { ArgsFormProps } from "../OperatorArgsForm";
 
@@ -78,7 +78,6 @@ const ConcatArgs = ({ args, onChange, disabled }: ArgsFormProps) => {
               update(next);
             }}
             className="w-20 shrink-0"
-            triggerClassName="h-9 border-input/30"
             options={[
               { value: "field", label: "field" },
               { value: "literal", label: "literal" },

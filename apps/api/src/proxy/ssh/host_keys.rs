@@ -86,7 +86,7 @@ pub(super) fn stored_fingerprint_for(
 /// Pure classifier for an OpenSSH host-key failure in captured stderr. Returns
 /// the user-visible refusal naming `host:port`, the stored fingerprint when the
 /// seed carries one, and the only sanctioned repair: verify the host out of
-/// band, delete the pin, reconnect.
+/// band, then use the authenticated admin host-pin API, and reconnect.
 pub(super) fn classify_ssh_host_key_failure(
     stderr: &str,
     host: &str,
@@ -103,9 +103,10 @@ pub(super) fn classify_ssh_host_key_failure(
         None => format!(
             "SSH host key mismatch for {host}:{port}: the presented key did not match the pinned \
              key. The pin is authoritative and is never overwritten silently. Verify the host out \
-             of band, then delete the pinned row with `{}` and reconnect to record the verified \
-             key.",
-            delete_pin_statement(host, port)
+             of band, then use the authenticated admin host-pin API \
+             (`GET /api/v1/admin/ssh-host-key-pins`, then \
+             `DELETE /api/v1/admin/ssh-host-key-pins` with the current fingerprint) and reconnect \
+             to record the verified key."
         ),
     };
     Some(AppError::External(message))

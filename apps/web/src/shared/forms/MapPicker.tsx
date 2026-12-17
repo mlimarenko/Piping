@@ -1,8 +1,8 @@
 import { lazy, Suspense, useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MapPin } from "lucide-react";
-import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
 import {
   formatCoord,

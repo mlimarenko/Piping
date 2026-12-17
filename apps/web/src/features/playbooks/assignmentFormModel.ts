@@ -1,6 +1,12 @@
 import type { CreatePlaybookAssignmentRequest, PlaybookAssignment, PlaybookAssignmentScopeKind } from "./api";
 import { isUuid } from "@/shared/lib/ids";
+import { TABLE_PAGE_SIZE_OPTIONS } from "@/shared/settings/registry";
+import { tableSnapshotSchema } from "@/shared/ui-shared/tableState";
 import { z } from "zod";
+
+export const ASSIGNMENT_SCOPES = [
+  "global", "connection_target", "role", "site", "region", "tenant", "cluster", "platform",
+] as const satisfies readonly PlaybookAssignmentScopeKind[];
 
 export interface AssignmentForm {
   jobTemplateId: string;
@@ -38,7 +44,7 @@ const assignmentFormSchema = z.object({
   jobTemplateId: z.string(),
   targetSetId: z.string(),
   name: z.string(),
-  scopeKind: z.enum(["global", "region", "site", "tenant", "role", "platform", "cluster", "connection_target"]),
+  scopeKind: z.enum(ASSIGNMENT_SCOPES),
   scopeId: z.string(),
   priority: z.string(),
   enabled: z.boolean(),
@@ -47,10 +53,11 @@ const assignmentFormSchema = z.object({
   quickActionEnabled: z.boolean(),
 });
 
-/** Draft carried through the target-set create flow; assignment metadata only, no secret or run payload. */
 const assignmentReturnFlowDraftSchema = z.object({
   editingId: z.string().refine(isUuid).nullable(),
   form: assignmentFormSchema,
+  baseline: assignmentFormSchema,
+  table: tableSnapshotSchema.extend({ pageSize: z.literal(TABLE_PAGE_SIZE_OPTIONS) }),
 });
 
 export type AssignmentReturnFlowDraft = z.infer<typeof assignmentReturnFlowDraftSchema>;

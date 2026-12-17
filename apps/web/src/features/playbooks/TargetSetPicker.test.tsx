@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import "@/shared/i18n";
+import i18n from "@/shared/i18n";
+import en from "@/shared/i18n/locales/en";
 import type { PlaybookTargetSetListItem } from "./api";
 import { TargetSetPicker } from "./TargetSetPicker";
 
@@ -30,8 +31,8 @@ describe("TargetSetPicker", () => {
   it("labels every option with the name, the mode and the resolved host count", () => {
     render(<TargetSetPicker targetSets={sets} value="" onValueChange={vi.fn()} />);
     openList();
-    expect(screen.getByRole("option", { name: /Production/ })).toHaveTextContent("Production · Fixed set · 3 hosts");
-    expect(screen.getByRole("option", { name: /Backup/ })).toHaveTextContent("Backup · Dynamic selector · 2 hosts");
+    expect(screen.getByRole("option", { name: /Production/ })).toHaveTextContent("Static · 3 hosts");
+    expect(screen.getByRole("option", { name: /Backup/ })).toHaveTextContent("Dynamic · 2 hosts");
   });
 
   it("never reports an unknown host count as zero", () => {
@@ -42,6 +43,24 @@ describe("TargetSetPicker", () => {
     expect(unknown).not.toHaveTextContent("0 hosts");
   });
 
+  it.each([
+    ["ru", ["0 хостов", "1 хост", "2 хоста", "5 хостов"]],
+    ["en", ["0 hosts", "1 host", "2 hosts", "5 hosts"]],
+  ] as const)("shows localized counts and no raw id when the selection is missing in %s", async (language, counts) => {
+    const previous = i18n.language;
+    await i18n.changeLanguage(language);
+    try {
+      const { rerender } = render(<TargetSetPicker targetSets={sets} value="missing" onValueChange={vi.fn()} />);
+      expect(screen.getByRole("combobox")).toHaveTextContent(i18n.t("playbooks.targetSetPicker.unavailable"));
+      for (const [index, total] of [0, 1, 2, 5].entries()) {
+        rerender(<TargetSetPicker targetSets={sets} value="set-1" onValueChange={vi.fn()} preview={{ kind: "ready", total }} />);
+        expect(screen.getByRole("combobox")).toHaveTextContent(counts[index]!);
+      }
+    } finally {
+      await i18n.changeLanguage(previous);
+    }
+  });
+
   it("selects a set by id", () => {
     const onValueChange = vi.fn();
     render(<TargetSetPicker targetSets={sets} value="" onValueChange={onValueChange} />);
@@ -50,9 +69,15 @@ describe("TargetSetPicker", () => {
     expect(onValueChange).toHaveBeenCalledWith("set-2");
   });
 
+  it("shows the live count instead of a stale or unknown count", () => {
+    render(<TargetSetPicker targetSets={sets} value="set-1" onValueChange={vi.fn()} preview={{ kind: "ready", total: 5 }} />);
+    expect(screen.getByRole("combobox")).toHaveTextContent("Static · 5 hosts");
+    expect(screen.queryByText(/3 hosts/)).toBeNull();
+    expect(screen.getAllByText(/5 hosts/)).toHaveLength(1);
+  });
+
   it.each([
-    [{ kind: "ready", total: 5 } as const, "Resolves to 5 hosts"],
-    [{ kind: "denied" } as const, "You don't have access to this section"],
+    [{ kind: "denied" } as const, en.accessDenied.title],
     [{ kind: "pending" } as const, "Resolving targets..."],
     [{ kind: "error" } as const, "Target preview failed"],
   ])("renders the %o preview of the selected set", (preview, text) => {
@@ -62,9 +87,9 @@ describe("TargetSetPicker", () => {
 
   it("shows no preview box without a selected set or without a resolved preview", () => {
     const { rerender } = render(<TargetSetPicker targetSets={sets} value="" onValueChange={vi.fn()} preview={{ kind: "ready", total: 5 }} />);
-    expect(screen.queryByText("Resolves to 5 hosts")).toBeNull();
+    expect(screen.queryByText(/5 hosts/)).toBeNull();
     rerender(<TargetSetPicker targetSets={sets} value="set-1" onValueChange={vi.fn()} preview={{ kind: "idle" }} />);
-    expect(screen.queryByText("Resolves to 5 hosts")).toBeNull();
+    expect(screen.queryByText(/5 hosts/)).toBeNull();
   });
 
   it("renders the create action only when the owner provides it", () => {

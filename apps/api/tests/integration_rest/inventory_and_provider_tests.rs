@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 
@@ -1288,6 +1288,139 @@ async fn inventory_virtual_machines_crud() {
     .await
     .expect("request");
     assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn inventory_virtual_machine_create_response_matches_get() {
+    let state = build_test_app_state().await.expect("app state");
+    let app = piping_backend::app::build_router(state);
+    let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .expect("login");
+    let suffix = Uuid::now_v7();
+
+    let create_body = json!({
+        "name": format!("create-parity-{suffix}"),
+        "vcpus": 2,
+        "memory": 1024,
+    })
+    .to_string();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(&create_body),
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::CREATED);
+    let created: Value = serde_json::from_slice(&body).expect("json");
+    let id = created["id"].as_str().expect("id").to_string();
+    let (status, body) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/inventory/virtual_machines/{id}"),
+        None,
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::OK);
+    let fetched: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        created, fetched,
+        "single create response must equal GET for the same actor"
+    );
+
+    let explicit_body = json!({
+        "name": format!("create-parity-status-{suffix}"),
+        "status": "planned",
+    })
+    .to_string();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(&explicit_body),
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::CREATED);
+    let explicit: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(explicit["status"], "planned");
+    let explicit_id = explicit["id"].as_str().expect("id").to_string();
+    let (status, body) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/inventory/virtual_machines/{explicit_id}"),
+        None,
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::OK);
+    let explicit_get: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        explicit, explicit_get,
+        "explicit status must survive create and GET unchanged"
+    );
+
+    let bulk_body = json!({
+        "items": [{
+            "name": format!("create-parity-bulk-{suffix}"),
+            "vcpus": 3,
+            "memory": 2048,
+        }],
+    })
+    .to_string();
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines/bulk",
+        Some(&bulk_body),
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::OK);
+    let bulk: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        bulk["errors"].as_array().map(|errors| errors.len()),
+        Some(0)
+    );
+    let item = bulk["created"][0].clone();
+    let bulk_id = item["id"].as_str().expect("bulk id").to_string();
+    let (status, body) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/inventory/virtual_machines/{bulk_id}"),
+        None,
+        Some(&cookie),
+    )
+    .await
+    .expect("request");
+    assert_eq!(status, StatusCode::OK);
+    let bulk_get: Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(
+        item, bulk_get,
+        "bulk item response must equal GET for the same actor"
+    );
+
+    for id in [id, explicit_id, bulk_id] {
+        let (status, _) = request(
+            &app,
+            "DELETE",
+            &format!("/api/v1/inventory/virtual_machines/{id}"),
+            None,
+            Some(&cookie),
+        )
+        .await
+        .expect("request");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
 }
 
 async fn create_inventory_site(

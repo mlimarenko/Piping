@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Copy } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
 import FieldLabel from "@/shared/ui-shared/FieldLabel";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/shared/ui-primitives/dialog";
 import { notify } from "@/shared/lib/notifications";
 import { writeBrowserClipboardText } from "@/shared/lib/clipboard";
 import type { CreatedProxyNodeResponse, ProxyNodeBootstrap } from "@/features/connections/proxies-api";

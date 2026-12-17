@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
 use uuid::Uuid;
@@ -8,6 +9,8 @@ use super::repository::{
     RoleAssignmentFilter, RoleAssignmentRepository, push_identity_terms,
 };
 use crate::access_control::domain::RoleAssignment;
+use crate::access_control::domain::role_assignment::RecoveryRoleUse;
+use crate::access_control::domain::user_api_token::recovery_role_assignment_pattern;
 use crate::errors::AppError;
 use crate::search::domain::push_label_rank_order_by;
 use crate::shared::list_query::{WhereState, push_order_by, push_uuid_in};
@@ -277,23 +280,37 @@ impl RoleAssignmentRepository for SqlxRoleAssignmentRepository {
     async fn create_assignment(
         &self,
         assignment: RoleAssignment,
+        recovery: Option<RecoveryRoleUse>,
     ) -> Result<RoleAssignment, AppError> {
-        let row = sqlx::query(
-            r#"
-            INSERT INTO rbac_role_assignment (id, user_id, group_id, role_id)
-            VALUES ($1, $2, $3, $4)
-            RETURNING id, user_id, group_id, role_id
-            "#,
+        let Some(recovery) = recovery else {
+            return self.insert_assignment(&self.pool, assignment).await;
+        };
+        let recipient = assignment
+            .user_id
+            .filter(|_| assignment.group_id.is_none())
+            .ok_or_else(|| AppError::Forbidden("TOKEN_SCOPE_DENIED".into()))?;
+        let mut tx = self.pool.begin().await?;
+        let expires_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+            "SELECT t.expires_at FROM auth_user_api_token t
+             JOIN auth_user_api_token_scope s ON s.token_id = t.id
+             JOIN identity_user u ON u.id = t.user_id
+             WHERE t.id = $1 AND t.user_id = $2 AND t.status = 'active' AND u.status = 'active'
+               AND s.action = 'MANAGE_ROLES' AND s.resource_type = 'ROLE' AND s.resource_pattern = $3
+             FOR SHARE OF t, s, u",
         )
-        .bind(assignment.id)
-        .bind(assignment.user_id)
-        .bind(assignment.group_id)
-        .bind(assignment.role_id)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| AppError::Database(format!("Failed to create role assignment: {}", e)))?;
-
-        Self::parse_assignment_row(&row)
+        .bind(recovery.token_id)
+        .bind(recovery.owner_user_id)
+        .bind(recovery_role_assignment_pattern(assignment.role_id, recipient))
+        .fetch_optional(tx.as_mut())
+        .await?
+        .flatten()
+        .ok_or_else(|| AppError::Auth("TOKEN_INVALID".into()))?;
+        require_current_expiry(tx.as_mut(), expires_at).await?;
+        let created = self.insert_assignment(tx.as_mut(), assignment).await?;
+        // The insert can wait on another transaction after authorization.
+        require_current_expiry(tx.as_mut(), expires_at).await?;
+        tx.commit().await?;
+        Ok(created)
     }
 
     async fn delete_assignment(&self, assignment_id: Uuid) -> Result<bool, AppError> {
@@ -305,4 +322,42 @@ impl RoleAssignmentRepository for SqlxRoleAssignmentRepository {
 
         Ok(result.rows_affected() > 0)
     }
+}
+
+impl SqlxRoleAssignmentRepository {
+    async fn insert_assignment<'e>(
+        &self,
+        executor: impl sqlx::PgExecutor<'e>,
+        assignment: RoleAssignment,
+    ) -> Result<RoleAssignment, AppError> {
+        let row = sqlx::query(
+            "INSERT INTO rbac_role_assignment (id, user_id, group_id, role_id)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, user_id, group_id, role_id",
+        )
+        .bind(assignment.id)
+        .bind(assignment.user_id)
+        .bind(assignment.group_id)
+        .bind(assignment.role_id)
+        .fetch_one(executor)
+        .await
+        .map_err(|error| {
+            AppError::Database(format!("Failed to create role assignment: {error}"))
+        })?;
+        Self::parse_assignment_row(&row)
+    }
+}
+
+async fn require_current_expiry(
+    connection: &mut sqlx::PgConnection,
+    expires_at: DateTime<Utc>,
+) -> Result<(), AppError> {
+    let active: bool = sqlx::query_scalar("SELECT clock_timestamp() < $1")
+        .bind(expires_at)
+        .fetch_one(connection)
+        .await?;
+    if !active {
+        return Err(AppError::Auth("TOKEN_EXPIRED".into()));
+    }
+    Ok(())
 }

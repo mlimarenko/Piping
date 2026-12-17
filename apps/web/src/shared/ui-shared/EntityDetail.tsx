@@ -9,10 +9,7 @@ import StatusChip from "@/shared/ui-shared/StatusChip";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import DefinitionGrid, { type DefinitionGridField } from "./DefinitionGrid";
 
-export interface EntityDetailField {
-  label: string;
-  value: ReactNode;
-}
+export type EntityDetailField = DefinitionGridField;
 
 export interface EntityDetailStatus {
   tone: ComponentProps<typeof StatusChip>["status"];

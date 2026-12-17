@@ -12,11 +12,12 @@ import { captureLayoutThemes, expect, test } from "./fixtures";
  * result has resolved.
  */
 
-const TOPOLOGY = "Topology";
+const DIAGRAM = "Flow diagram";
+const DIAGRAM_VIEW = "Diagram";
 const DATABASE = "db-primary-01";
 
 async function focusDatabase(page: Page) {
-  const search = page.getByRole("textbox", { name: "Find node…" });
+  const search = page.getByRole("textbox", { name: "Find object" });
   await search.fill(DATABASE);
   const result = page.getByRole("button", { name: /^db-primary-01 · / });
   await result.focus();
@@ -32,8 +33,10 @@ test("focus, inspect, Back, Forward and reload keep the permitted topology conte
   const proof = process.env.PIP419_PROOF_DIR ?? testInfo.outputDir;
 
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: TOPOLOGY, exact: true });
+  const topology = page.getByRole("region", { name: DIAGRAM, exact: true });
   await expect(topology).toBeVisible();
+  const initialCentre = topology.getByRole("button", { name: /^Highlight connections for / }).and(page.locator('[aria-pressed="true"]'));
+  await expect(initialCentre).not.toBeFocused();
   const centre = await focusDatabase(page);
   const focusedUrl = page.url();
   expect(focusedUrl).toContain("focus=");
@@ -42,11 +45,11 @@ test("focus, inspect, Back, Forward and reload keep the permitted topology conte
   expect(page.url()).toBe(focusedUrl);
   await captureLayoutThemes(page, proof, "topology-focused-1440");
 
-  const bucket = topology.getByRole("button", { name: "Internal flow: db-primary-01 · 4 flows · Mixed statuses: Active 1, Draft 1, Disabled 2" });
+  const bucket = topology.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows", exact: true });
   await bucket.click();
   const opener = topology.getByRole("button", { name: "Inspect Legacy replication 1" });
   await opener.click();
-  const detail = page.getByRole("dialog", { name: "Legacy replication 1" });
+  const detail = page.getByRole("complementary", { name: "Legacy replication 1" });
   await expect(detail).toBeVisible();
   expect(page.url()).toContain("flow=");
 
@@ -68,18 +71,35 @@ test("focus, inspect, Back, Forward and reload keep the permitted topology conte
   await page.reload();
   await expect(topology).toBeVisible();
   await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).not.toBeFocused();
   expect(page.url()).toContain("focus=");
   await captureLayoutThemes(page, proof, "topology-reloaded-1440");
 
   // A real refetch after the selection must not replace or clear it.
-  await page.getByRole("link", { name: "List", exact: true }).click();
+  await page.getByRole("link", { name: "Table", exact: true }).click();
   await page.getByRole("table").getByRole("button", { name: "Actions for Database health check 1", exact: true }).click();
   await page.getByRole("menuitem", { name: "Disable", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^Select row .*Inspect Database health check 1/ })).toContainText("Disabled");
-  await page.getByRole("link", { name: TOPOLOGY, exact: true }).click();
+  await expect(page.getByRole("row").filter({ has: page.getByRole("button", { name: "Inspect Database health check 1", exact: true }) })).toContainText("Disabled");
+  await page.getByRole("link", { name: DIAGRAM_VIEW, exact: true }).click();
   await expect(topology).toBeVisible();
   await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).not.toBeFocused();
   expect(page.url()).toBe(focusedUrl);
+});
+
+test("filtering out the diagram centre keeps the typed query and the other URL fields", async ({ appPage: page }) => {
+  await page.goto("/inventory/dataflows?lang=en&view=topology#flows");
+  await focusDatabase(page);
+  const field = page.getByRole("textbox", { name: "Flow, endpoint or port…" });
+  await field.pressSequentially("site dns");
+  await expect(page).toHaveURL(url => !url.searchParams.has("focus") && url.searchParams.get("q") === "site dns"
+    && url.searchParams.get("view") === "topology" && url.hash === "#flows");
+  await expect(field).toBeFocused();
+  await expect(field).toHaveValue("site dns");
+  await expect(page.getByRole("button", { name: "Highlight connections for Amsterdam Edge" })).toBeVisible();
+  await page.reload();
+  await expect(field).toHaveValue("site dns");
+  await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).toHaveCount(0);
 });
 
 test("an unauthorized or deleted focus settles safely on the resolved result", async ({ appPage: page }, testInfo) => {
@@ -87,13 +107,14 @@ test("an unauthorized or deleted focus settles safely on the resolved result", a
   const proof = process.env.PIP419_PROOF_DIR ?? testInfo.outputDir;
 
   await page.goto("/inventory/dataflows?lang=en&view=topology&focus=deleted-endpoint");
-  const topology = page.getByRole("region", { name: TOPOLOGY, exact: true });
+  const topology = page.getByRole("region", { name: DIAGRAM, exact: true });
   await expect(topology).toBeVisible();
   await expect(page.getByText("The focused endpoint is not in this result. Showing the most connected endpoint.")).toBeVisible();
   await expect(page).not.toHaveURL(/[?&]focus=/);
   // The default centre is a real authorized node, never the vanished identity.
   const pressed = topology.getByRole("button", { name: /^Highlight connections for / }).and(page.locator('[aria-pressed="true"]'));
   await expect(pressed).toHaveCount(1);
+  await expect(pressed).not.toBeFocused();
   await captureLayoutThemes(page, proof, "topology-unavailable-focus-1440");
 });
 
@@ -102,13 +123,13 @@ test("the narrow stack keeps the restored focus and keyboard path usable", async
   const proof = process.env.PIP419_PROOF_DIR ?? testInfo.outputDir;
 
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: TOPOLOGY, exact: true });
+  const topology = page.getByRole("region", { name: DIAGRAM, exact: true });
   await expect(topology).toBeVisible();
   const centre = await focusDatabase(page);
   // Narrow layout is a readable stack, not a scaled canvas.
-  await expect(topology.getByRole("region", { name: "Scrollable connection topology" }).locator("marker")).toHaveCount(0);
+  await expect(topology.getByRole("region", { name: "Object neighborhood" }).locator("marker")).toHaveCount(0);
 
-  await topology.getByRole("button", { name: "Internal flow: db-primary-01 · 4 flows · Mixed statuses: Active 1, Draft 1, Disabled 2" }).click();
+  await topology.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows", exact: true }).click();
   const opener = topology.getByRole("button", { name: "Inspect Legacy replication 1" });
   await opener.click();
   const detail = page.getByRole("dialog", { name: "Legacy replication 1" });
@@ -121,25 +142,6 @@ test("the narrow stack keeps the restored focus and keyboard path usable", async
   await page.reload();
   await expect(topology).toBeVisible();
   await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).toHaveAttribute("aria-pressed", "true");
-  const toolbarButtons = ["Previous neighbors", "More neighbors", "Zoom out", "Zoom in", "Fit", "Reset topology"];
-  for (const width of [390, 320]) {
-    await page.setViewportSize({ width, height: 760 });
-    const bounds = (await topology.boundingBox())!;
-    const boxes = await Promise.all(toolbarButtons.map(async name => {
-      const button = topology.getByRole("button", { name, exact: true });
-      await expect(button).toBeVisible();
-      return (await button.boundingBox())!;
-    }));
-    for (const [index, box] of boxes.entries()) {
-      expect(box.x, toolbarButtons[index]).toBeGreaterThanOrEqual(bounds.x - 1);
-      expect(box.x + box.width, toolbarButtons[index]).toBeLessThanOrEqual(bounds.x + bounds.width + 1);
-      for (const other of boxes.slice(index + 1)) {
-        const overlaps = box.x < other.x + other.width && box.x + box.width > other.x
-          && box.y < other.y + other.height && box.y + box.height > other.y;
-        expect(overlaps, toolbarButtons[index]).toBe(false);
-      }
-    }
-  }
-  await page.setViewportSize({ width: 390, height: 760 });
+  await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).not.toBeFocused();
   await captureLayoutThemes(page, proof, "topology-focus-narrow-390");
 });

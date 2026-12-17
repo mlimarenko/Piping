@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { HOST_CARD_LAYOUT_KEYS, normalizeHostCardLayout } from "@/shared/settings/hostCardLayout";
 import { MemoryRouter, useLocation } from "react-router";
 import type { ReactElement } from "react";
 import "@/shared/i18n";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import TreeNodeInspector from "./TreeNodeInspector";
-import { inventoryResourceHref } from "@/features/inventory/resourceLinks";
+import { inventoryResourceDetailHref, inventoryResourceEditPath, inventoryResourceReturnPath } from "@/features/inventory/resourceLinks";
 import type { Resource } from "@/shared/api/types";
 import { testUuid } from "@/test/ids";
 
@@ -50,25 +51,15 @@ const inspectorMocks = vi.hoisted(() => {
         loading: boolean;
       } => ({ contacts: [], loading: false }),
     ),
-    useContactCatalog: vi.fn(() => ({ contacts: [], roles: [], loading: false })),
     useHostNetworkInterfaces: vi.fn(
       (): { interfaces: Resource[]; addressesByInterfaceId: Map<string, Resource[]>; loading: boolean } => ({
       interfaces: [],
       addressesByInterfaceId: new Map(),
       loading: false,
     })),
-    // Overridable permission gate so individual tests can flip UPDATE to exercise
-    // the header edit-in-workspace vs inventory-deep-link fallback.
     can: vi.fn((_action?: string, _subject?: string): boolean => true),
     useRelatedEntityNames: vi.fn((): Map<string, string> => new Map()),
-    useSiteDevices: vi.fn(emptyRelation),
-    useSiteRacks: vi.fn(emptyRelation),
-    useSiteLocations: vi.fn(emptyRelation),
-    useRegionSites: vi.fn(emptyRelation),
-    useTenantDevices: vi.fn(emptyRelation),
-    useTenantVms: vi.fn(emptyRelation),
-    useClusterDevices: vi.fn(emptyRelation),
-    useClusterVms: vi.fn(emptyRelation),
+    useInspectorRelation: vi.fn(emptyRelation),
     hostMetricsPreview: vi.fn((_props: { enabled?: boolean }) => null),
     revealEntityCustomFields: vi.fn(() => Promise.resolve({})),
   };
@@ -103,17 +94,9 @@ vi.mock("./inspectorData", () => ({
   useResolvedGroupId: inspectorMocks.useResolvedGroupId,
   useEntityDetail: inspectorMocks.useEntityDetail,
   useEntityContacts: inspectorMocks.useEntityContacts,
-  useContactCatalog: inspectorMocks.useContactCatalog,
   useHostNetworkInterfaces: inspectorMocks.useHostNetworkInterfaces,
   useRelatedEntityNames: inspectorMocks.useRelatedEntityNames,
-  useSiteDevices: inspectorMocks.useSiteDevices,
-  useSiteRacks: inspectorMocks.useSiteRacks,
-  useSiteLocations: inspectorMocks.useSiteLocations,
-  useRegionSites: inspectorMocks.useRegionSites,
-  useTenantDevices: inspectorMocks.useTenantDevices,
-  useTenantVms: inspectorMocks.useTenantVms,
-  useClusterDevices: inspectorMocks.useClusterDevices,
-  useClusterVms: inspectorMocks.useClusterVms,
+  useInspectorRelation: inspectorMocks.useInspectorRelation,
 }));
 
 vi.mock("@/features/observability/HostMetricsPreviewSection", () => ({
@@ -121,6 +104,10 @@ vi.mock("@/features/observability/HostMetricsPreviewSection", () => ({
     inspectorMocks.hostMetricsPreview(props);
     return null;
   },
+}));
+
+vi.mock("./HostPlaybookActionsSection", () => ({
+  default: () => <div data-testid="playbook-section">Playbooks</div>,
 }));
 
 vi.mock("@/features/inventory/custom-fields-api", () => ({
@@ -143,16 +130,20 @@ vi.mock("@/shared/auth/permissionsContext", () => ({
 // the probe records the resulting location so tests can assert the destination.
 function LocationProbe() {
   const location = useLocation();
-  return <div data-testid="location">{`${location.pathname}${location.search}`}</div>;
+  return <div data-testid="location">{`${location.pathname}${location.search}${location.hash}`}</div>;
 }
 
-function renderWithClient(ui: ReactElement) {
+function renderWithClient(ui: ReactElement, initialEntry = "/", layouts?: { device?: unknown; virtual_machine?: unknown }) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
+  for (const kind of ["device", "virtual_machine"] as const) {
+    if (layouts?.[kind] === undefined) continue;
+    client.setQueryData(["settings", "effective", HOST_CARD_LAYOUT_KEYS[kind]], { source: "user", value: layouts[kind] });
+  }
   return render(
     <QueryClientProvider client={client}>
-      <MemoryRouter>
+      <MemoryRouter initialEntries={[initialEntry]}>
         {ui}
         <LocationProbe />
       </MemoryRouter>
@@ -171,8 +162,6 @@ describe("TreeNodeInspector", () => {
     launchPrefetch.mockClear();
     inspectorMocks.useEntityContacts.mockClear();
     inspectorMocks.useEntityContacts.mockReturnValue({ contacts: [], loading: false });
-    inspectorMocks.useContactCatalog.mockClear();
-    inspectorMocks.useContactCatalog.mockReturnValue({ contacts: [], roles: [], loading: false });
     inspectorMocks.useHostNetworkInterfaces.mockClear();
     inspectorMocks.useHostNetworkInterfaces.mockReturnValue({
       interfaces: [],
@@ -181,19 +170,8 @@ describe("TreeNodeInspector", () => {
     });
     inspectorMocks.useRelatedEntityNames.mockClear();
     inspectorMocks.useRelatedEntityNames.mockReturnValue(new Map());
-    for (const hook of [
-      inspectorMocks.useSiteDevices,
-      inspectorMocks.useSiteRacks,
-      inspectorMocks.useSiteLocations,
-      inspectorMocks.useRegionSites,
-      inspectorMocks.useTenantDevices,
-      inspectorMocks.useTenantVms,
-      inspectorMocks.useClusterDevices,
-      inspectorMocks.useClusterVms,
-    ]) {
-      hook.mockClear();
-      hook.mockReturnValue({ items: [], loading: false, error: null });
-    }
+    inspectorMocks.useInspectorRelation.mockClear();
+    inspectorMocks.useInspectorRelation.mockReturnValue({ items: [], loading: false, error: null });
     inspectorMocks.hostMetricsPreview.mockClear();
     inspectorMocks.revealEntityCustomFields.mockClear();
     inspectorMocks.revealEntityCustomFields.mockResolvedValue({});
@@ -209,18 +187,18 @@ describe("TreeNodeInspector", () => {
     const inspector = (id: string) => <TreeNodeInspector node={{ type: "host", id, name: id,
       host: { id: testUuid(id), name: id, targetKind: "device", site: "Test site" } }} onClose={() => {}} />;
     const first = renderWithClient(inspector("first"));
-    expect(screen.getByRole("button", { name: "Info" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Placement and role" })).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByText("Test site")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Info" }));
+    fireEvent.click(screen.getByRole("button", { name: "Placement and role" }));
     expect(screen.getByText("Test site")).toBeInTheDocument();
     first.unmount();
     const second = renderWithClient(inspector("second"));
-    expect(screen.getByRole("button", { name: "Info" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: "Placement and role" })).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByText("Test site")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Info" }));
+    fireEvent.click(screen.getByRole("button", { name: "Placement and role" }));
     second.unmount();
     renderWithClient(inspector("third"));
-    expect(screen.getByRole("button", { name: "Info" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("button", { name: "Placement and role" })).toHaveAttribute("aria-expanded", "false");
   });
 
   it("shows host field provenance in the details section", () => {
@@ -230,9 +208,91 @@ describe("TreeNodeInspector", () => {
     }, isLoading: false });
     renderWithClient(<TreeNodeInspector node={{ type: "host", id: "host", name: "Host", host: { id: testUuid("host"), name: "Host", targetKind: "device" } }} onClose={() => {}} />);
     act(() => { vi.advanceTimersByTime(100); });
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
     expect(screen.getByText("Serial — Changed since collection")).toBeInTheDocument();
     expect(screen.getByText(/Last collection source:/)).toBeInTheDocument();
+  });
+
+  it("opens a host comment without append controls for a reader", () => {
+    inspectorMocks.can.mockImplementation((action, subject) => action !== "UPDATE" || subject !== "INVENTORY");
+    const id = testUuid("read-only-host");
+    inspectorMocks.useEntityDetail.mockReturnValue({
+      data: { resource: { id, name: "Host", comments: "Existing comment" }, raw: {} }, isLoading: false,
+    });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, name: "Host", targetKind: "device",
+    } }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    const dialog = within(screen.getByRole("dialog", { name: "Comment" }));
+    expect(dialog.getByText("Existing comment")).toBeInTheDocument();
+    expect(dialog.queryByRole("textbox", { name: "Addition" })).not.toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: "Append" })).not.toBeInTheDocument();
+  });
+
+  it.each(["device", "virtual_machine"] as const)("places %s playbooks after object sections and before monitoring", (targetKind) => {
+    const id = testUuid("ordered-host");
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, name: "Host", targetKind, site: "Site",
+    } }} onClose={() => {}} onPlaybookQuickAction={vi.fn()} />);
+    const placement = screen.getByRole("button", { name: "Placement and role" });
+    const properties = screen.getByRole("button", { name: "Properties" });
+    const contacts = screen.getByRole("button", { name: /^Contacts/ });
+    const playbooks = screen.getByTestId("playbook-section");
+    const metrics = screen.getByRole("button", { name: "Selected metrics" });
+    expect(placement.compareDocumentPosition(properties) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(contacts.compareDocumentPosition(playbooks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(playbooks.compareDocumentPosition(metrics) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("uses the VM profile's section order and localizes an explicitly visible empty field", () => {
+    const id = testUuid("vm-layout");
+    const layout = normalizeHostCardLayout({
+      sections: [
+        { id: "contacts", enabled: false },
+        { id: "metrics", enabled: true },
+        { id: "overview", enabled: true, fields: [{ id: "cluster", visibility: "always" }, { id: "region", visibility: "hidden" }] },
+      ],
+      actions: [],
+    });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "VM", host: {
+      id, name: "VM", targetKind: "virtual_machine", site: "Some site", region: "Hidden region",
+    } }} onClose={() => {}} />, "/", { virtual_machine: layout, device: normalizeHostCardLayout(undefined) });
+    const placement = screen.getByRole("button", { name: "Placement and role" });
+    const metrics = screen.getByRole("button", { name: "Selected metrics" });
+    expect(metrics.compareDocumentPosition(placement) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^Contacts/ })).not.toBeInTheDocument();
+    fireEvent.click(placement);
+    expect(screen.getByText("Not set")).toBeInTheDocument();
+    expect(screen.getByText("Some site")).toBeInTheDocument();
+    expect(screen.queryByText("Hidden region")).not.toBeInTheDocument();
+  });
+
+  it.each(["device", "virtual_machine"] as const)("does not duplicate %s status and shows an empty properties state", (targetKind) => {
+    const id = testUuid("status-host");
+    let loaded = false;
+    inspectorMocks.useEntityDetail.mockImplementation((_entity, _id, enabled) => {
+      if (enabled) loaded = true;
+      return { data: loaded ? { resource: { id, name: "Host", status: "active" }, raw: { id, name: "Host", status: "active" } } : undefined, isLoading: false };
+    });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, name: "Host", targetKind, status: "active",
+    } }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
+    expect(screen.getByText("No fields to show")).toBeInTheDocument();
+    expect(screen.getAllByText("Active")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
+    expect(screen.getByRole("button", { name: "Properties" })).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("keeps status in group details", () => {
+    const id = testUuid("status-site");
+    inspectorMocks.useResolvedGroupId.mockReturnValue({ id, loading: false });
+    inspectorMocks.useEntityDetail.mockReturnValue({ data: {
+      resource: { id, name: "Site", status: "active" }, raw: { id, name: "Site", status: "active" },
+    }, isLoading: false });
+    renderWithClient(<TreeNodeInspector node={{ type: "site", id, name: "Site", hosts: [] }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    expect(screen.getByText("Active")).toBeInTheDocument();
   });
 
   it("renders tenant group nodes without crashing", () => {
@@ -292,7 +352,7 @@ describe("TreeNodeInspector", () => {
     );
 
     expect(launchPrefetch).not.toHaveBeenCalled();
-    fireEvent.pointerEnter(screen.getByRole("button", { name: "Open connection" }));
+    fireEvent.pointerEnter(screen.getByRole("button", { name: "Connect" }));
     expect(launchPrefetch).toHaveBeenCalledWith(expect.anything(), testUuid("host-1"));
   });
 
@@ -316,14 +376,11 @@ describe("TreeNodeInspector", () => {
       />,
     );
 
-    // With UPDATE held, the host header name is the edit-in-workspace button; the
-    // inventory deep-link survives as a small secondary "Open in inventory" link.
-    expect(screen.getByRole("button", { name: /pxm-piping01/ })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open in inventory" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "pxm-piping01" })).toBeInTheDocument();
     // The collapsed Details body does not trigger the entity detail read.
     expect(inspectorMocks.useEntityDetail).toHaveBeenLastCalledWith("Devices", "device-1", false);
     expect(inspectorMocks.hostMetricsPreview).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
     expect(inspectorMocks.useEntityDetail).toHaveBeenLastCalledWith("Devices", "device-1", true);
     expect(inspectorMocks.hostMetricsPreview).not.toHaveBeenCalled();
   });
@@ -442,7 +499,7 @@ describe("TreeNodeInspector", () => {
     else Reflect.deleteProperty(navigator, "clipboard");
   });
 
-  it("offers assignment from the object menu without an empty-section add button", async () => {
+  it("offers assignment inside the empty contacts section", async () => {
     vi.useRealTimers();
     inspectorMocks.useResolvedGroupId.mockReturnValue({
       id: testUuid("tenant-entity-1"),
@@ -454,18 +511,18 @@ describe("TreeNodeInspector", () => {
         node={{ type: "tenant", id: "tenant-acme", name: "Acme Corp", hosts: [] }}
         onClose={() => {}}
       />,
+      "/connections?view=tree#target",
     );
 
-    expect(screen.queryByRole("button", { name: "Add contact" })).toBeNull();
-    expect(screen.queryByRole("dialog")).toBeNull();
-    fireEvent.keyDown(screen.getByRole("button", { name: "Actions" }), { key: "ArrowDown" });
-    const assign = await screen.findByRole("menuitem", { name: "Assign contact" });
+    expect(screen.queryByRole("link", { name: "Assign contact" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Contacts/ }));
+    const assign = await screen.findByRole("link", { name: "Assign contact" });
     fireEvent.click(assign);
     const url = new URL(screen.getByTestId("location").textContent, "https://example.test");
     expect(url.pathname).toBe("/inventory/resources/Contact%20Assignments/new");
     expect(url.searchParams.get("object_type")).toBe("tenancy.tenant");
     expect(url.searchParams.get("object_id")).toBe(testUuid("tenant-entity-1"));
-    expect(url.searchParams.get("return")).toBe("/");
+    expect(url.searchParams.get("return")).toBe("/connections?view=tree#target");
   });
 
   it("edits the assignment rather than the shared Contact for role and priority", async () => {
@@ -529,7 +586,7 @@ describe("TreeNodeInspector", () => {
       isLoading: false,
     });
     renderWithClient(<TreeNodeInspector node={{ type: "site", id: "site", name: "Previous Site", hosts: [] }} onClose={() => {}} />);
-    expect(screen.getByRole("button", { name: "Renamed Site" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Renamed Site" })).toBeInTheDocument();
     expect(screen.queryByText("Previous Site")).not.toBeInTheDocument();
   });
 
@@ -537,7 +594,87 @@ describe("TreeNodeInspector", () => {
     inspectorMocks.can.mockImplementation((action) => action !== "CREATE");
     inspectorMocks.useResolvedGroupId.mockReturnValue({ id: testUuid("site-1"), loading: false });
     renderWithClient(<TreeNodeInspector node={{ type: "site", id: "site", name: "Synthetic site", hosts: [] }} onClose={() => {}} />);
-    expect(screen.queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^Contacts/ }));
+    expect(screen.queryByRole("link", { name: "Assign contact" })).not.toBeInTheDocument();
+  });
+
+  it.each(["device", "virtual_machine"] as const)("opens the %s owner's interface editor from the expanded empty section", (kind) => {
+    const id = testUuid(kind);
+    const entity = kind === "device" ? "Devices" : "Virtual Machines";
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, name: "Host", targetKind: kind, ...(kind === "device" ? { deviceId: id } : { vmId: id }),
+    } }} onClose={() => {}} />, "/connections?view=tree#target");
+    expect(screen.queryByRole("link", { name: /edit interfaces/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: kind === "device" ? /^Interfaces/i : /^VM interfaces/i }));
+    expect(screen.getByRole("link", { name: /edit interfaces/i })).toHaveAttribute("href", inventoryResourceEditPath(entity, id, "/connections?view=tree#target", "interfaces"));
+  });
+
+  it("does not offer interface or local context editing without UPDATE", () => {
+    inspectorMocks.can.mockImplementation((action) => action !== "UPDATE" && action !== "CREATE");
+    const id = testUuid("read-only-device");
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: { id, deviceId: id, name: "Host", targetKind: "device" } }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Interfaces/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Config context" }));
+    expect(screen.queryByRole("link", { name: /edit interfaces/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /edit local context/i })).not.toBeInTheDocument();
+  });
+
+  it("links local context to the owning editor only inside the expanded section", () => {
+    const id = testUuid("context-device");
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, deviceId: id, name: "Host", targetKind: "device",
+    } }} onClose={() => {}} />, "/connections?view=tree#target");
+    expect(screen.queryByRole("link", { name: "Edit local context" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Config context" }));
+    expect(screen.getByRole("link", { name: "Edit local context" })).toHaveAttribute(
+      "href", inventoryResourceEditPath("Devices", id, "/connections?view=tree#target", "local-context"),
+    );
+  });
+
+  it("shows related fields as text without inventory read or update", () => {
+    inspectorMocks.can.mockImplementation((action, subject) => subject !== "INVENTORY" || (action !== "READ" && action !== "UPDATE" && action !== "CREATE"));
+    const id = testUuid("device-no-inventory");
+    const siteId = testUuid("site-no-inventory");
+    const ipId = testUuid("ip-no-inventory");
+    inspectorMocks.useEntityDetail.mockReturnValue({
+      data: { resource: { id, name: "Host", primaryIp: "192.0.2.1/32", primaryIp4Id: ipId }, raw: {} },
+      isLoading: false,
+    });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, deviceId: id, name: "Host", targetKind: "device", site: "Restricted site", siteId,
+    } }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "Placement and role" }));
+    expect(screen.getByText("Restricted site")).toBeInTheDocument();
+    expect(screen.queryByText("192.0.2.1/32")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Restricted site" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "192.0.2.1/32" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Properties" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Interfaces/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Contacts/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Config context" })).not.toBeInTheDocument();
+    expect(inspectorMocks.useEntityDetail).toHaveBeenLastCalledWith("Devices", id, false);
+    expect(inspectorMocks.useHostNetworkInterfaces).toHaveBeenLastCalledWith("device", undefined, false);
+    expect(inspectorMocks.useEntityContacts).toHaveBeenLastCalledWith("dcim.device", undefined, false);
+  });
+
+  it("keeps write actions but never shows cached related data without inventory read", () => {
+    inspectorMocks.can.mockImplementation((action, subject) => subject !== "INVENTORY" || action !== "READ");
+    const id = testUuid("write-only-device");
+    inspectorMocks.useEntityContacts.mockReturnValue({ contacts: [{ id: "assignment", name: "Cached contact" }], loading: false });
+    inspectorMocks.useHostNetworkInterfaces.mockReturnValue({ interfaces: [{ id: "iface", name: "Cached interface", type: "interface" }], addressesByInterfaceId: new Map(), loading: false });
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id, name: "Host", host: {
+      id, deviceId: id, name: "Host", targetKind: "device",
+    } }} onClose={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: /^Interfaces/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Contacts/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Config context" }));
+    expect(screen.getByRole("link", { name: "Edit interfaces" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Assign contact" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Edit local context" })).toBeInTheDocument();
+    expect(screen.queryByText("Cached contact")).not.toBeInTheDocument();
+    expect(screen.queryByText("Cached interface")).not.toBeInTheDocument();
+    expect(inspectorMocks.useHostNetworkInterfaces).toHaveBeenLastCalledWith("device", undefined, false);
+    expect(inspectorMocks.useEntityContacts).toHaveBeenLastCalledWith("dcim.device", undefined, false);
   });
 
   it("does not leak VM-only cluster into a device inspector", () => {
@@ -638,7 +775,7 @@ describe("TreeNodeInspector", () => {
       id: testUuid("host-1"), name: "srv-1", targetKind,
       ...(targetKind === "device" ? { deviceId: entityId } : { vmId: entityId }),
     }, hosts: [] }} onClose={() => {}} />);
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
     expect(screen.getByText("visible detail")).toBeInTheDocument();
     expect(screen.queryByText("Local Context Data")).not.toBeInTheDocument();
     expect(screen.queryByText(/context_only/)).not.toBeInTheDocument();
@@ -691,14 +828,10 @@ describe("TreeNodeInspector", () => {
       vi.advanceTimersByTime(100);
     });
 
-    // FK detail rows are edit buttons that navigate to the canonical editor.
-    fireEvent.click(screen.getByRole("button", { name: "Details" }));
-    const rackButton = screen.getByRole("button", { name: "Rack A" });
-    expect(screen.getByRole("button", { name: "10.0.0.10/32" })).toBeInTheDocument();
-    fireEvent.click(rackButton);
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      `/inventory/resources/Racks/${rackId}/edit`,
-    );
+    // FK detail rows link to the read-only inventory detail.
+    fireEvent.click(screen.getByRole("button", { name: "Properties" }));
+    expect(screen.getByRole("link", { name: "Rack A" })).toHaveAttribute("href", inventoryResourceDetailHref("Racks", rackId, "/"));
+    expect(screen.getByRole("link", { name: "10.0.0.10/32" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Copy Rack" }));
     expect(writeText).toHaveBeenCalledWith("Rack A");
 
@@ -1006,11 +1139,7 @@ describe("TreeNodeInspector", () => {
     // The region FK row is a populated edit button that navigates to the canonical
     // editor (not "—" under "show empty", and not an inventory link).
     fireEvent.click(screen.getByRole("button", { name: "Details" }));
-    const regionButton = screen.getByRole("button", { name: "EU Region" });
-    fireEvent.click(regionButton);
-    expect(screen.getByTestId("location")).toHaveTextContent(
-      `/inventory/resources/Regions/${regionId}/edit`,
-    );
+    expect(screen.getByRole("link", { name: "EU Region" })).toHaveAttribute("href", inventoryResourceDetailHref("Regions", regionId, "/"));
   });
 
   it("navigates to the canonical editor from the header when UPDATE is held (host)", () => {
@@ -1037,12 +1166,9 @@ describe("TreeNodeInspector", () => {
       vi.advanceTimersByTime(100);
     });
 
-    // The header name is the edit button; it navigates to the canonical editor.
-    const headerButton = screen.getByRole("button", { name: /srv-1/ });
-    fireEvent.click(headerButton);
-    expect(screen.getByTestId("location")).toHaveTextContent(
+    expect(screen.getByRole("link", { name: "Edit" })).toHaveAttribute("href", expect.stringContaining(
       `/inventory/resources/Devices/${deviceId}/edit`,
-    );
+    ));
   });
 
   it("navigates to the canonical editor for an editable group node (site)", () => {
@@ -1064,13 +1190,13 @@ describe("TreeNodeInspector", () => {
       vi.advanceTimersByTime(100);
     });
 
-    fireEvent.click(screen.getByRole("button", { name: /^DC/ }));
-    expect(screen.getByTestId("location")).toHaveTextContent(
+    expect(screen.queryByRole("button", { name: "Copy host link" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Edit" })).toHaveAttribute("href", expect.stringContaining(
       `/inventory/resources/Sites/${siteId}/edit`,
-    );
+    ));
   });
 
-  it("falls back to the inventory deep-link header (no edit) without UPDATE", () => {
+  it("offers a read-only inventory detail and no edit command without UPDATE", () => {
     inspectorMocks.can.mockImplementation((action?: string) => action !== "UPDATE");
     const deviceId = testUuid("device-1");
     inspectorMocks.useEntityDetail.mockReturnValue({
@@ -1084,7 +1210,7 @@ describe("TreeNodeInspector", () => {
           type: "host",
           id: "host-1",
           name: "srv-1",
-          host: { id: testUuid("host-1"), name: "srv-1", targetKind: "device", deviceId },
+          host: { id: testUuid("host-1"), name: "srv-1", targetKind: "device", deviceId, site: "Warehouse", siteId: testUuid("site-1") },
           hosts: [],
         }}
         onClose={() => {}}
@@ -1095,10 +1221,67 @@ describe("TreeNodeInspector", () => {
       vi.advanceTimersByTime(100);
     });
 
-    // No UPDATE → header is the inventory deep-link, and nothing navigates.
-    const headerLink = screen.getByRole("link", { name: "srv-1" });
-    expect(headerLink).toHaveAttribute("href", inventoryResourceHref("Devices", deviceId));
-    expect(screen.queryByRole("button", { name: /srv-1/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Placement and role" }));
+    expect(screen.getByRole("link", { name: "Warehouse" })).toHaveAttribute("href", inventoryResourceDetailHref("Sites", "site-1", "/"));
+    expect(screen.getByRole("link", { name: "Open in inventory" })).toHaveAttribute("href", inventoryResourceDetailHref("Devices", deviceId, "/"));
+    expect(screen.queryByRole("link", { name: "Edit" })).not.toBeInTheDocument();
+  });
+
+  it("keeps placement and role on read-only detail with the exact workspace return when UPDATE is held", () => {
+    const deviceId = testUuid("device-1");
+    const roleId = testUuid("role-1");
+    const siteId = testUuid("site-1");
+    const returnTo = "/connections?view=tree&host=host-1#target";
+    inspectorMocks.useEntityDetail.mockReturnValue({
+      data: { resource: { id: deviceId, name: "srv-1" }, raw: { id: deviceId, name: "srv-1" } },
+      isLoading: false,
+    });
+
+    renderWithClient(
+      <TreeNodeInspector
+        node={{
+          type: "host",
+          id: "host-1",
+          name: "srv-1",
+          host: {
+            id: testUuid("host-1"),
+            name: "srv-1",
+            targetKind: "device",
+            deviceId,
+            role: "Edge role",
+            roleId,
+            site: "Warehouse",
+            siteId,
+          },
+          hosts: [],
+        }}
+        onClose={() => {}}
+      />,
+      returnTo,
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Placement and role" }));
+    const role = screen.getByRole("link", { name: "Edge role" });
+    const site = screen.getByRole("link", { name: "Warehouse" });
+    expect(role).toHaveAttribute("href", inventoryResourceDetailHref("Device Roles", roleId, returnTo));
+    expect(site).toHaveAttribute("href", inventoryResourceDetailHref("Sites", siteId, returnTo));
+    expect(site.getAttribute("href")).not.toContain("/edit");
+    expect(role.getAttribute("href")).not.toContain("/edit");
+    const detail = new URL(site.getAttribute("href")!, "https://app.test");
+    expect(inventoryResourceReturnPath(detail.searchParams.get("return"), "Sites")).toBe(returnTo);
+  });
+
+  it("keeps the host link without exposing inventory or connect commands to a reader of connection targets", () => {
+    inspectorMocks.can.mockImplementation((action, subject) => action === "READ" && subject === "CONNECTION_TARGET");
+    const host = { id: testUuid("target"), deviceId: testUuid("device"), name: "Host", targetKind: "device" as const };
+    renderWithClient(<TreeNodeInspector node={{ type: "host", id: host.id, name: host.name, host }} onClose={() => {}} onConnect={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy host link" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Actions" })).not.toBeInTheDocument();
   });
 
   describe("relations registry — each node type renders its own section set", () => {

@@ -21,6 +21,25 @@ pub async fn lock_field_catalog_for_usage(
     Ok(())
 }
 
+/// Nonwaiting admission for a caller that must not consume a connection while
+/// waiting for the catalog.
+///
+/// The key is the same shared lock the blocking writer takes; only the
+/// acquisition is nonwaiting, and a busy catalog is the canonical Conflict.
+pub async fn try_lock_field_catalog_for_usage(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), AppError> {
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock_shared(hashtextextended('inventory-secret-field-catalog', 0))",
+    )
+    .fetch_one(&mut **transaction)
+    .await?;
+    if !acquired {
+        return Err(AppError::Conflict("secret_field_catalog_busy".to_string()));
+    }
+    Ok(())
+}
+
 async fn lock_field_catalog_for_definition(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), AppError> {

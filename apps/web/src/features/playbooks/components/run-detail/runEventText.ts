@@ -32,7 +32,7 @@ export function classifyEvent(event: PlaybookRunEvent): {
     return { colorClass: "text-foreground/80 font-medium", prefix: "", isHeader: true };
   }
   if (et === "playbook_on_task_start" || msg.startsWith("TASK [")) {
-    return { colorClass: "text-status-warning/80", prefix: "", isHeader: false };
+    return { colorClass: "text-status-warning", prefix: "", isHeader: false };
   }
   if (et === "runner_ok" || /^\s*ok:/.test(msg)) {
     return { colorClass: "text-status-positive", prefix: "", isHeader: false };
@@ -52,9 +52,9 @@ export function classifyEvent(event: PlaybookRunEvent): {
     return { colorClass: "text-foreground/70 font-medium", prefix: "", isHeader: true };
   }
   if (event.event_kind === "status") {
-    return { colorClass: "text-status-warning/80", prefix: "", isHeader: false };
+    return { colorClass: "text-status-warning", prefix: "", isHeader: false };
   }
-  return { colorClass: "text-muted-foreground/70", prefix: "", isHeader: false };
+  return { colorClass: "text-muted-foreground", prefix: "", isHeader: false };
 }
 
 export function scopedEventMessage(

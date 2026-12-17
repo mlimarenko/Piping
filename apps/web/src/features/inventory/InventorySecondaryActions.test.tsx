@@ -38,7 +38,7 @@ beforeEach(() => {
   mocks.choices.mockResolvedValue({ items: [{ id: "choices", name: "Locations", extra_choices: [] }], total: 1 });
   mocks.contexts.mockResolvedValue({ items: [{ id: "context", name: "Routing", description: "", weight: 100, active: true, data: "{}" }], total: 1 });
   mocks.bindings.mockResolvedValue({ items: [], total: 0 });
-  mocks.mappings.mockResolvedValue({ items: [{ id: "mapping", logical_id: "logical", name: "Device mapping", version: 1, is_latest: true, direction: "pull", provider_id: "provider" }], total: 1 });
+  mocks.mappings.mockResolvedValue({ items: [{ id: "mapping", logical_id: "logical", name: "Device mapping", version: 1, is_latest: true, status: "active", direction: "pull", provider_id: "provider" }], total: 1 });
 });
 
 describe("Inventory secondary row actions", () => {
@@ -94,7 +94,8 @@ describe("Inventory secondary row actions", () => {
     for (const value of ["0", "2000", "32767"]) {
       fireEvent.change(weight, { target: { value } });
       expect(create).toBeEnabled();
-      expect(weight).toHaveAttribute("aria-invalid", "false");
+      expect(weight).not.toHaveAttribute("aria-invalid", "true");
+      expect(weight).not.toHaveAttribute("aria-describedby");
     }
   });
 
@@ -103,16 +104,15 @@ describe("Inventory secondary row actions", () => {
     await screen.findByText("Routing");
     fireEvent.click(within(screen.getByRole("banner")).getByRole("button", { name: "New Context" }));
     fireEvent.change(await screen.findByRole("textbox", { name: /Name/ }), { target: { value: "Tagged override" } });
-    const editorHost = await screen.findByLabelText(en.configContexts.contextData);
-    await waitFor(() => expect(editorHost.querySelector(".cm-editor")).not.toBeNull());
-    const view = EditorView.findFromDOM(editorHost.querySelector<HTMLElement>(".cm-editor")!)!;
+    const textbox = await screen.findByRole("textbox", { name: en.configContexts.contextData });
+    const view = EditorView.findFromDOM(textbox)!;
     const create = screen.getByRole("button", { name: "Create" });
     for (const value of ["[]", "null", "1", '"text"']) {
       act(() => {
         view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value } });
       });
       await waitFor(() => expect(create).toBeDisabled());
-      expect(editorHost).toHaveAttribute("aria-invalid", "true");
+      expect(textbox).toHaveAttribute("aria-invalid", "true");
       expect(screen.getByText(new RegExp(en.configContexts.invalidJson.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")))).toBeVisible();
     }
     act(() => {
@@ -121,7 +121,7 @@ describe("Inventory secondary row actions", () => {
       });
     });
     await waitFor(() => expect(create).toBeEnabled());
-    expect(editorHost).toHaveAttribute("aria-invalid", "false");
+    expect(textbox).toHaveAttribute("aria-invalid", "false");
   });
 
   it.each([
@@ -188,8 +188,10 @@ describe("Inventory secondary row actions", () => {
     fireEvent.keyDown(contextTrigger, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
 
-    fireEvent.click(await screen.findByRole("switch", { name: "active" }));
-    expect(screen.getByRole("switch", { name: "inactive" })).toBeInTheDocument();
+    const enabled = await screen.findByRole("switch", { name: "Enabled", checked: true });
+    expect(enabled).toHaveAccessibleDescription(en.configContexts.activeHint);
+    fireEvent.click(enabled);
+    expect(enabled).not.toBeChecked();
 
     const bindingTrigger = await screen.findByRole("button", { name: /Actions:.*Site A/ });
     fireEvent.keyDown(bindingTrigger, { key: "Enter" });
@@ -210,8 +212,9 @@ describe("Inventory secondary row actions", () => {
     fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
 
     expect(await screen.findByText(en.configContexts.scope.globalWhenActive)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("switch", { name: "inactive" }));
-    expect(screen.getByRole("switch", { name: "active" })).toBeInTheDocument();
+    const enabled = screen.getByRole("switch", { name: "Enabled", checked: false });
+    fireEvent.click(enabled);
+    expect(enabled).toBeChecked();
     expect(screen.getByText(en.configContexts.scope.globalWhenActive)).toBeInTheDocument();
     expect(screen.queryByText(en.configContexts.scope.appliesGlobally)).not.toBeInTheDocument();
   });

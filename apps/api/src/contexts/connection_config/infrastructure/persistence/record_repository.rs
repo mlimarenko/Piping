@@ -417,6 +417,23 @@ impl SqlxConnConfRecordRepository {
         super::record_identity_search::search_identity(&self.pool, whole_query, terms, limit).await
     }
 
+    pub(crate) async fn find_for_share(
+        connection: &mut sqlx::PgConnection,
+        id: Uuid,
+    ) -> Result<Option<ConnConfRecord>, AppError> {
+        let query = concat!(
+            "SELECT ",
+            record_columns!(),
+            " FROM connconf_record WHERE id = $1 FOR SHARE NOWAIT"
+        );
+        let row = sqlx::query(query)
+            .bind(id)
+            .fetch_optional(connection)
+            .await
+            .map_err(piping_inventory_domain::errors::classify_sqlx_nowait_error)?;
+        row.map(map_row).transpose()
+    }
+
     pub(crate) async fn find_for_update(
         &self,
         transaction: &mut sqlx::Transaction<'_, Postgres>,

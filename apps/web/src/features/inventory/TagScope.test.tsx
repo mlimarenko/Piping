@@ -52,25 +52,60 @@ describe("native Tag scope controls", () => {
     expect(onValueChange).toHaveBeenCalledWith([contentTypes[0].id]);
   });
 
-  it("offers only compatible and explicitly unrestricted Tags without dropping saved selections", () => {
+  it.each([
+    ["Wireless LAN Groups", "wireless.wirelesslangroup"],
+    ["Devices", "dcim.device"],
+    ["Virtual Machines", "virtualization.virtualmachine"],
+  ] as const)("offers only compatible Tags for %s and keeps hidden membership out of the edit", (entity, targetType) => {
     const onField = vi.fn();
+    const host = entity === "Devices" || entity === "Virtual Machines";
     const options = [
       { id: "any", name: "Any target", objectTypes: [] },
-      { id: "group", name: "Wireless only", objectTypes: ["wireless.wirelesslangroup"] },
-      { id: "device", name: "Device only", objectTypes: ["dcim.device"] },
+      { id: "match", name: "Applies here", objectTypes: [targetType] },
+      { id: "site", name: "Site only", objectTypes: ["dcim.site"] },
       { id: "unknown", name: "Missing metadata" },
     ];
-    render(<AllPermissions><EntityFormBody entity="Wireless LAN Groups" draft={{ tags: "device" }}
+    render(<AllPermissions><EntityFormBody entity={entity} draft={{ tags: "site" }}
       visibleKeys={new Set(["tags"])} onField={onField} loadOptions={() => options} onRequestCreate={() => undefined} /></AllPermissions>);
-    expect(screen.getByRole("button", { name: "Remove device" })).toBeInTheDocument();
+    if (host) expect(screen.queryByText("site")).not.toBeInTheDocument();
+    else expect(screen.getByRole("button", { name: "Remove site" })).toBeInTheDocument();
     expect(onField).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("combobox", { name: "Tags" }));
     expect(screen.getByRole("option", { name: "Any target" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "Wireless only" })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: "Device only" })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Applies here" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Site only" })).not.toBeInTheDocument();
     expect(screen.queryByRole("option", { name: "Missing metadata" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("option", { name: "Wireless only" }));
-    expect(onField).toHaveBeenCalledWith("tags", "device,group");
+    fireEvent.click(screen.getByRole("option", { name: "Applies here" }));
+    expect(onField).toHaveBeenCalledWith("tags", host ? "match" : "site,match");
+  });
+
+  it.each(["Devices", "Virtual Machines"] as const)("replaces only readable %s tags while the server keeps hidden membership", (entity) => {
+    const hiddenId = "99999999-9999-4999-8999-999999999999";
+    const savedId = "00000000-0000-4000-8000-000000000801";
+    const addedId = "00000000-0000-4000-8000-000000000802";
+    const targetType = entity === "Devices" ? "dcim.device" : "virtualization.virtualmachine";
+    const resource = { id: "host", name: "Host", type: entity.toLowerCase(), tags: [hiddenId, savedId] };
+    const initial = buildEntityDraft(entity, resource);
+    function HostTags() {
+      const [draft, setDraft] = useState(initial);
+      return <><EntityFormBody entity={entity} draft={draft} visibleKeys={new Set(["tags"])}
+        onField={(key, value) => setDraft(current => ({ ...current, [key]: value }))}
+        loadOptions={() => [
+          { id: savedId, name: "Saved", objectTypes: [targetType] },
+          { id: addedId, name: "Added", objectTypes: [targetType] },
+        ]} onRequestCreate={() => undefined} />
+        <output data-testid="payload">{JSON.stringify(draftToResourceUpdate(entity, draft, "Host", resource, initial))}</output></>;
+    }
+    render(<AllPermissions><HostTags /></AllPermissions>);
+    expect(screen.queryByText(hiddenId)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove Saved" })).toBeInTheDocument();
+    expect(JSON.parse(screen.getByTestId("payload").textContent)).not.toHaveProperty("tags");
+    fireEvent.click(screen.getByRole("combobox", { name: "Tags" }));
+    fireEvent.click(screen.getByRole("option", { name: "Added" }));
+    expect(JSON.parse(screen.getByTestId("payload").textContent)).toHaveProperty("tags", [savedId, addedId]);
+    fireEvent.click(screen.getByRole("button", { name: "Remove Saved" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Added" }));
+    expect(JSON.parse(screen.getByTestId("payload").textContent)).toHaveProperty("tags", []);
   });
 
   it("keeps scoped metadata on shared catalogue options and fails closed for unknown attachment types", () => {

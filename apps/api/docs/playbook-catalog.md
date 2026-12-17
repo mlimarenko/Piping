@@ -157,6 +157,45 @@ pins for each endpoint. It makes no remote connection. A truncated or timed-out
 check never confirms the whole selection; schedule execution still checks its
 owner's current authority at run time.
 
+## Schedule history
+
+The catalogue opens the existing schedule editor for the addressed saved job.
+Fixed schedules store the selected host snapshot; dynamic schedules resolve their
+selector at each firing. The scheduler checks the recorded user's or service
+principal's current permissions in both cases.
+An enabled schedule without an explicit `next_run_at` starts at the next
+occurrence of its cron expression in the configured time zone.
+
+`GET /api/v1/playbooks/run-groups?schedule_id=<uuid>` returns the groups of one
+schedule, subject to run-group Read and addressed schedule Read. The filter
+combines with template and status filters before pagination. Use the returned
+group and Run IDs to open a result; do not infer them from the template or the
+last firing time. If launch authority is lost, the schedule may be paused with
+`metadata.owner_migration_pause_reason = "owner_access_revoked"` rather than
+creating a group.
+
+## Run results
+
+The group result uses persisted host counts to distinguish a partial failure
+from an all-target failure. The target log uses the addressed Run and its
+events; it does not substitute the group log if that Run is unreadable.
+
+For an initial refusal before a dispatch is recorded, the worker writes a
+server-owned event in the existing journal. The group detail can then report
+`pre_dispatch_refusal` with one of `revision_unavailable`,
+`access_denied`, `credentials_unavailable`, or `preparation_failed`. The UI
+explains that category without presenting the worker's raw diagnostic.
+Caller metadata does not supply this reason. Historical groups without a code
+still show whether a dispatch was recorded.
+
+`GET /api/v1/playbooks/run-groups/{id}/repeat-draft` reads a failed or timed-out
+group and returns a draft for the managed launch form. It omits targets the
+caller can no longer use and does not copy secret references or values from
+the previous snapshot. If the previous revision is unavailable, the operator
+must choose a source; the draft does not pick the current revision for them.
+Preview and confirmation use the existing managed launch endpoints. A
+confirmed repeat creates a new group and leaves the original unchanged.
+
 ## Revision and lookup
 
 One immutable `playbook_project_revision` is created per catalog tree hash. New
@@ -197,6 +236,24 @@ no instance targets, so the lookup says `targets_not_configured` until an
 operator configures them; it never claims a launchable job it cannot launch.
 - `revision_unavailable` — the selected snapshot is missing or incompatible
   with the job's current catalog-owned entrypoint or schema.
+
+`GET /api/v1/playbooks/catalog` lists the validated shipped definitions.
+`source=own` lists job templates from readable Git and editable projects. The
+manifest's non-system entries are examples (`requires_setup`), not seeded jobs
+and not eligible for builtin privileges. A failed builtin load is reported
+separately from a loaded catalogue with no matching rows.
+
+The read applies addressed job and project permissions before `total` and
+paging. Environment, target set and revision state is only evaluated with
+the corresponding Read permission. A restricted dependency yields
+`read_access_required` without its details. The response does not include
+Git authentication, variables, credentials, target members or launch options.
+
+`configured` means an enabled job has an enabled environment, configured
+inventory and a readable selected revision. For own jobs, the list checks
+revision identity without reading the project tree. It does not verify
+materialized files, launch parameters, runner or image availability, or host
+reachability. The list never contacts a runner or creates a run.
 
 ## Migration status
 

@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useState } from "react";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Link, useSearchParams } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -235,45 +236,31 @@ export default function PhysicalTopologySection({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span>{t("inventory.physicalTopology.depthLabel")}</span>
-            <select
-              aria-label={t("inventory.physicalTopology.depthLabel")}
-              value={viewState.maxHops}
-              onChange={(e) => {
-                updateView({ maxHops: Number(e.target.value) });
+            <FormSelect
+              label={t("inventory.physicalTopology.depthLabel")}
+              value={String(viewState.maxHops)}
+              onValueChange={(value) => {
+                updateView({ maxHops: Number(value) });
                 setSelectedEdgeId(null);
               }}
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-            >
-              {[1, 2, 3].map((hops) => (
-                <option key={hops} value={hops}>
-                  {t("inventory.physicalTopology.hopsOption", { count: hops })}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={[1, 2, 3].map((hops) => ({
+                value: String(hops),
+                label: t("inventory.physicalTopology.hopsOption", { count: hops }),
+              }))}
+            />
 
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span>{t("inventory.physicalTopology.groupingLabel")}</span>
-            <select
-              aria-label={t("inventory.physicalTopology.groupingLabel")}
+            <FormSelect
+              label={t("inventory.physicalTopology.groupingLabel")}
               value={viewState.grouping}
-              onChange={(e) =>
+              onValueChange={(value) =>
                 updateView({
-                  grouping: e.target.value as PhysicalTopologyGrouping,
+                  grouping: value as PhysicalTopologyGrouping,
                 })
               }
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-              data-testid="physical-topology-grouping"
-            >
-              {(["none", "site", "location", "rack"] as const).map((g) => (
-                <option key={g} value={g}>
-                  {t(`inventory.physicalTopology.groupings.${g}`)}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={(["none", "site", "location", "rack"] as const).map((value) => ({
+                value, label: t(`inventory.physicalTopology.groupings.${value}`),
+              }))}
+            />
 
           <Button
             type="button"

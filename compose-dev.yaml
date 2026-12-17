@@ -18,6 +18,9 @@ services:
       - ssh-target
     networks:
       - piping
+      # The first execution target for a stock job network; this is not a
+      # general LAN route. Jobs cannot reach the control plane.
+      - jobs
     deploy:
       resources: &dev-resources-small
         limits:

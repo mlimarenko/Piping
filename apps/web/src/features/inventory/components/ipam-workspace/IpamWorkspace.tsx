@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
@@ -11,7 +11,6 @@ import {
   Network,
   Plus,
   RefreshCw,
-  Sparkles,
 } from "lucide-react";
 import {
   createResource,
@@ -21,10 +20,10 @@ import {
   prefixOccupancy,
   previewNextAvailablePrefix,
   type PrefixOccupancy,
-  type PrefixPlanningPreview,
   type PrefixTreeNode,
 } from "@/features/inventory/api";
 import { inventoryResourceOptions, inventoryResourceOptionsQuery } from "@/features/inventory/resourceOptions";
+import { inventoryResourceStatusLabel, inventoryResourceStatusTone } from "@/features/inventory/resourceStatus";
 import type { InventoryEntityKey, Resource } from "@/shared/api/types";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import EntityCreateEditor from "@/shared/forms/EntityCreateEditor";
@@ -34,16 +33,16 @@ import { relatedEntitiesForEntity } from "@/shared/forms/entityRelatedEntities";
 import { IPAM_WORKSPACE_PREFIXES_TABLE_CONFIG } from "./ipamWorkspaceTableConfig";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { TreeRowGuides } from "@/shared/ui-shared/TreeRowGuides";
-import { treeRowPaths, treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
+import { TREE_DISCLOSURE_CLASS, treeRowPaths, treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import { PageActions } from "@/shared/ui-shared/PageChrome";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import SearchInput from "@/shared/ui-shared/SearchInput";
-import FormSelect from "@/shared/ui-shared/FormSelect";
+import FilterSelect from "@/shared/ui-shared/FilterSelect";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
-import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
+import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { notify } from "@/shared/lib/notifications";
 import { cn } from "@/shared/lib/utils";
@@ -129,24 +128,71 @@ function utilizationTone(node: PrefixTreeNode): {
   };
 }
 
-function selectedPrefixLength(prefix?: string): number {
-  const raw = prefix?.split("/")[1];
-  const parsed = raw ? Number.parseInt(raw, 10) : NaN;
-  if (!Number.isFinite(parsed)) return 24;
-  return Math.min(32, parsed + 1);
-}
-
-function planningTone(status: string): "ok" | "warn" | "muted" {
-  if (status === "available") return "ok";
-  if (status === "invalid" || status === "exhausted" || status === "window_exhausted") return "warn";
-  return "muted";
-}
-
-function prefixStatusTone(status: string): "positive" | "warning" | "negative" | "neutral" {
-  if (status === "active") return "positive";
-  if (status === "reserved" || status === "container") return "warning";
-  if (status === "deprecated") return "negative";
-  return "neutral";
+function PrefixPlanning({ node, onCreate }: Readonly<{
+  node: PrefixTreeNode;
+  onCreate?: (prefix: string) => void;
+}>) {
+  const { t } = useTranslation();
+  const id = useId();
+  const form = useRef<HTMLFormElement>(null);
+  const min = Number(node.prefix.split("/")[1]) + 1;
+  const [length, setLength] = useState(String(min));
+  const [requested, setRequested] = useState(false);
+  const valid = /^\d+$/.test(length) && Number(length) >= min && Number(length) <= 32;
+  const preview = useQuery({
+    queryKey: ["inventory", "ipam-workspace", "planning-preview", node.id, length],
+    enabled: false,
+    retry: false,
+    queryFn: async () => {
+      const data = await previewNextAvailablePrefix(node.id, Number(length));
+      if (data.parent_id !== node.id || data.parent_prefix !== node.prefix || data.requested_prefix_length !== Number(length)
+        || (data.status === "available" && (!data.candidate_prefix?.endsWith(`/${Number(length)}`) || data.conflicts.length))) {
+        throw new Error("Inconsistent prefix preview");
+      }
+      return data;
+    },
+  });
+  const result = requested && !preview.isFetching && preview.isSuccess ? preview.data : null;
+  const failed = requested && preview.isError;
+  useLayoutEffect(() => {
+    if ((result || failed || !valid) && form.current?.contains(document.activeElement)) {
+      form.current.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [result, failed, valid]);
+  if (node.family === 6 || min > 32) {
+    return <p className="text-sm text-muted-foreground">{t(node.family === 6
+      ? "inventory.ipamWorkspace.planning.reason.ipv6_prefix_planning_not_calculated"
+      : "inventory.ipamWorkspace.planning.noChildren")}</p>;
+  }
+  const candidate = result?.status === "available" ? result.candidate_prefix : null;
+  return <form ref={form} className="grid min-w-0 scroll-my-2 grid-cols-1 gap-2" onSubmit={event => {
+    event.preventDefault();
+    if (!valid || preview.isFetching) return;
+    setRequested(true);
+    void preview.refetch();
+  }}>
+    <label htmlFor={id} className="text-sm font-medium">{t("inventory.ipamWorkspace.planning.prefixLength")}</label>
+    <div className="flex flex-wrap gap-2">
+      <Input id={id} type="number" min={min} max={32} required value={length}
+        aria-invalid={!valid} aria-describedby={valid ? undefined : `${id}-error`}
+        onChange={event => { setRequested(false); setLength(event.target.value); }}
+        className="min-w-[84px] flex-1" />
+      <Button type="submit" variant="outline" size="sm" className="min-h-9" aria-disabled={preview.isFetching} disabled={!valid} aria-busy={preview.isFetching}>
+        {t(preview.isFetching ? "loading" : failed ? "retry" : "inventory.ipamWorkspace.planning.preview")}
+      </Button>
+    </div>
+    {!valid && <p id={`${id}-error`} className="text-sm text-destructive">{t("inventory.ipamWorkspace.planning.lengthRange", { min })}</p>}
+    {failed && <p role="alert" className="text-sm text-destructive">{t("inventory.ipamWorkspace.planning.failed")}</p>}
+    {result && <output className="text-sm font-medium">
+      {candidate ?? t(`inventory.ipamWorkspace.planning.status.${result.status}`, { defaultValue: t("inventory.ipamWorkspace.planning.failed") })}
+      {!candidate && result.reason && <span className="mt-1 block font-normal text-muted-foreground">
+        {t(`inventory.ipamWorkspace.planning.reason.${result.reason}`, { defaultValue: "" })}
+      </span>}
+    </output>}
+    {candidate && onCreate && <Button type="button" variant="outline" onClick={() => onCreate(candidate)}>
+      {t("inventory.ipamWorkspace.planning.createCandidate")}
+    </Button>}
+  </form>;
 }
 
 function prefixCreateInitialValues(
@@ -161,15 +207,6 @@ function prefixCreateInitialValues(
   return values;
 }
 
-function resourceStatusTone(status?: string): "positive" | "warning" | "negative" | "neutral" {
-  if (status === "active") return "positive";
-  if (status === "reserved" || status === "planned" || status === "staged") return "warning";
-  if (status === "deprecated" || status === "offline" || status === "decommissioning") {
-    return "negative";
-  }
-  return "neutral";
-}
-
 const IpamWorkspace = () => {
   const { t } = useTranslation();
   const { can } = usePermissions();
@@ -182,15 +219,20 @@ const IpamWorkspace = () => {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("prefixes");
   const [mobilePane, setMobilePane] = useState<MobilePane>("browse");
+  const selectionSource = useRef<HTMLElement | null>(null);
+  const inspectorTitle = useRef<HTMLHeadingElement>(null);
+  useLayoutEffect(() => {
+    const source = selectionSource.current;
+    if (!source) return;
+    selectionSource.current = null;
+    if (!source.isConnected || source.getClientRects().length === 0) inspectorTitle.current?.focus();
+  }, [mobilePane, selectedId]);
   const [ipAddressPage, setIpAddressPage] = useState(0);
   const [ipAddressPageSize, setIpAddressPageSize] = useState(DEFAULT_WORKSPACE_PAGE_SIZE);
   const [ipRangePage, setIpRangePage] = useState(0);
   const [ipRangePageSize, setIpRangePageSize] = useState(DEFAULT_WORKSPACE_PAGE_SIZE);
-  const [previewDraft, setPreviewDraft] = useState<{ prefixId: string | null; length: number }>(() => ({
-    prefixId: null,
-    length: 24,
-  }));
-  const [previewRequest, setPreviewRequest] = useState<{ id: string; length: number } | null>(null);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const filtered = !!search || !!rootPrefix || status !== "all" || family !== "all";
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [createInitialValues, setCreateInitialValues] = useState<Partial<EntityFormValues>>({});
   const [createRelatedEntities, setCreateRelatedEntities] = useState<InventoryEntityKey[]>(() =>
@@ -226,14 +268,10 @@ const IpamWorkspace = () => {
   const nodes = treeQuery.data?.nodes ?? EMPTY_PREFIX_TREE_NODES;
   const explicitSelectedNode = selectedId ? nodes.find((node) => node.id === selectedId) ?? null : null;
   const selectedNode = explicitSelectedNode ?? (selectedId === null ? nodes[0] ?? null : null);
-  const selectionOutsideFilter = selectedId !== null && !explicitSelectedNode;
+  const selectionOutsideFilter = treeQuery.isSuccess && selectedId !== null && !explicitSelectedNode;
   const nodeById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
 
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
-  const activePreviewLength =
-    selectedNode && previewDraft.prefixId === selectedNode.id
-      ? previewDraft.length
-      : selectedPrefixLength(selectedNode?.prefix);
 
   const visibleNodes = useMemo(
     () =>
@@ -305,15 +343,6 @@ const IpamWorkspace = () => {
   const ipAddresses = ipAddressesQuery.data?.items ?? EMPTY_RESOURCE_ROWS;
   const ipRanges = ipRangesQuery.data?.items ?? EMPTY_RESOURCE_ROWS;
 
-  const previewQuery = useQuery<PrefixPlanningPreview>({
-    queryKey: ["inventory", "ipam-workspace", "planning-preview", previewRequest],
-    enabled: previewRequest !== null,
-    queryFn: async () => {
-      if (!previewRequest) throw new Error("missing preview request");
-      return previewNextAvailablePrefix(previewRequest.id, previewRequest.length);
-    },
-  });
-
   const createOptionQueries = useQueries({
     queries: createRelatedEntities.map((entity) => ({
       ...inventoryResourceOptionsQuery(entity),
@@ -359,9 +388,9 @@ const IpamWorkspace = () => {
         key: "prefix",
         label: t("inventory.ipamWorkspace.columns.prefix"),
         render: (node) => (
-          <div className="min-w-0">
-            <div className="truncate font-medium">{node.prefix}</div>
-            <div className="truncate text-xs text-muted-foreground">
+          <div className="min-w-[10rem]">
+            <div className="whitespace-normal font-medium [overflow-wrap:anywhere]">{node.prefix}</div>
+            <div className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
               {node.vrf_name ?? t("inventory.ipamWorkspace.labels.globalVrf")}
             </div>
           </div>
@@ -370,13 +399,13 @@ const IpamWorkspace = () => {
       {
         key: "status",
         label: t("status"),
-        render: (node) => <StatusChip status={prefixStatusTone(node.status)} label={node.status} />,
+        render: (node) => <StatusChip status={inventoryResourceStatusTone(node.status)} label={inventoryResourceStatusLabel(t, node.status)} />,
       },
       {
         key: "scope",
         label: t("inventory.ipamWorkspace.columns.scope"),
         render: (node) => (
-          <span className="block max-w-52 truncate text-xs text-muted-foreground">
+          <span className="block min-w-28 max-w-52 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {[node.site_name, node.tenant_name].filter(Boolean).join(" / ") ||
               t("inventory.ipamWorkspace.labels.unscoped")}
           </span>
@@ -394,10 +423,10 @@ const IpamWorkspace = () => {
           const label = utilizationLabel(node, t("inventory.ipamWorkspace.labels.notCalculated"));
           return (
             <div className="min-w-28">
-              <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs">
                 <span className={cn("tabular-nums", tone.chipClassName)}>{label}</span>
                 {node.mark_utilized ? (
-                  <span className="text-xs uppercase text-status-negative">
+                  <span className="min-w-0 whitespace-normal text-xs text-status-negative">
                     {t("inventory.ipamWorkspace.labels.markUtilized")}
                   </span>
                 ) : null}
@@ -435,9 +464,9 @@ const IpamWorkspace = () => {
         label: t("inventory.ipamWorkspace.ipAddresses.columns.address"),
         render: (row) => (
           <div className="min-w-0">
-            <div className="truncate font-medium">{row.prefix ?? row.name}</div>
+            <div className="whitespace-normal [overflow-wrap:anywhere] font-medium">{row.prefix ?? row.name}</div>
             {row.dnsName ? (
-              <div className="truncate text-xs text-muted-foreground">{row.dnsName}</div>
+              <div className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">{row.dnsName}</div>
             ) : null}
           </div>
         ),
@@ -446,13 +475,13 @@ const IpamWorkspace = () => {
         key: "status",
         label: t("status"),
         render: (row) =>
-          row.status ? <StatusChip status={resourceStatusTone(row.status)} label={row.status} /> : null,
+          row.status ? <StatusChip status={inventoryResourceStatusTone(row.status)} label={inventoryResourceStatusLabel(t, row.status)} /> : null,
       },
       {
         key: "assignment",
         label: t("inventory.ipamWorkspace.ipAddresses.columns.assignment"),
         render: (row) => (
-          <span className="block max-w-48 truncate text-xs text-muted-foreground">
+          <span className="block max-w-48 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {row.assignedObject?.label ?? row.assignedObject?.objectId ?? t("inventory.ipamWorkspace.labels.unassigned")}
           </span>
         ),
@@ -461,7 +490,7 @@ const IpamWorkspace = () => {
         key: "role",
         label: t("inventory.ipamWorkspace.ipAddresses.columns.role"),
         render: (row) => (
-          <span className="block max-w-40 truncate text-xs text-muted-foreground">
+          <span className="block max-w-40 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {row.ipamRole || t("inventory.ipamWorkspace.labels.none")}
           </span>
         ),
@@ -470,7 +499,7 @@ const IpamWorkspace = () => {
         key: "vrf",
         label: t("inventory.ipamWorkspace.ipAddresses.columns.vrf"),
         render: (row) => (
-          <span className="block max-w-40 truncate text-xs text-muted-foreground">
+          <span className="block max-w-40 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {row.vrfName ?? t("inventory.ipamWorkspace.labels.globalVrf")}
           </span>
         ),
@@ -486,11 +515,11 @@ const IpamWorkspace = () => {
         label: t("inventory.ipamWorkspace.ipRanges.columns.range"),
         render: (row) => (
           <div className="min-w-0">
-            <div className="truncate font-medium">
+            <div className="whitespace-normal [overflow-wrap:anywhere] font-medium">
               {row.startAddress} - {row.endAddress}
             </div>
             {row.description ? (
-              <div className="truncate text-xs text-muted-foreground">{row.description}</div>
+              <div className="whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">{row.description}</div>
             ) : null}
           </div>
         ),
@@ -499,7 +528,7 @@ const IpamWorkspace = () => {
         key: "status",
         label: t("status"),
         render: (row) =>
-          row.status ? <StatusChip status={resourceStatusTone(row.status)} label={row.status} /> : null,
+          row.status ? <StatusChip status={inventoryResourceStatusTone(row.status)} label={inventoryResourceStatusLabel(t, row.status)} /> : null,
       },
       {
         key: "size",
@@ -510,7 +539,7 @@ const IpamWorkspace = () => {
         key: "vrf",
         label: t("inventory.ipamWorkspace.ipRanges.columns.vrf"),
         render: (row) => (
-          <span className="block max-w-40 truncate text-xs text-muted-foreground">
+          <span className="block max-w-40 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {row.vrfName ?? t("inventory.ipamWorkspace.labels.globalVrf")}
           </span>
         ),
@@ -519,7 +548,7 @@ const IpamWorkspace = () => {
         key: "tenant",
         label: t("inventory.ipamWorkspace.ipRanges.columns.tenant"),
         render: (row) => (
-          <span className="block max-w-40 truncate text-xs text-muted-foreground">
+          <span className="block max-w-40 whitespace-normal [overflow-wrap:anywhere] text-xs text-muted-foreground">
             {row.tenant ?? t("inventory.ipamWorkspace.labels.unscoped")}
           </span>
         ),
@@ -539,6 +568,7 @@ const IpamWorkspace = () => {
     setFamily("all");
     setStatus("all");
     resetScopedPages();
+    searchInput.current?.focus();
   };
 
   const openCreatePrefix = (candidatePrefix?: string) => {
@@ -569,12 +599,12 @@ const IpamWorkspace = () => {
     setWorkspaceTab("prefixes");
     setMobilePane("list");
     resetScopedPages();
-    setPreviewRequest(null);
     notify("success", t("inventory.resources.created", { name: created.name }));
     void treeQuery.refetch();
   };
 
   const selectNode = (node: PrefixTreeNode) => {
+    selectionSource.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const ancestorIds: string[] = [];
     let parentId = node.parent_id;
     while (parentId) {
@@ -593,7 +623,6 @@ const IpamWorkspace = () => {
       });
     }
     setSelectedId(node.id);
-    setPreviewDraft({ prefixId: node.id, length: selectedPrefixLength(node.prefix) });
     setMobilePane("inspect");
     resetScopedPages();
   };
@@ -611,26 +640,24 @@ const IpamWorkspace = () => {
     });
   };
 
-  const activePlanning =
-    selectedNode && previewQuery.data?.parent_id === selectedNode.id ? previewQuery.data : null;
-  const planningStatusTone = activePlanning ? planningTone(activePlanning.status) : "muted";
   const selectedOccupancy = selectedNode ? nodeOccupancy(selectedNode) : null;
   const selectedPercent = selectedOccupancy?.percent ?? null;
 
   return (
     <>
-      <div className="flex min-w-0 flex-col gap-4">
+      <div className="@container/ipam flex min-w-0 flex-col gap-4">
         <PageActions>
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <span className="text-xs text-muted-foreground">{nodes.length < (treeQuery.data?.total ?? 0)
-                ? t("inventory.ipamWorkspace.nodeCountTruncated", { shown: nodes.length, total: treeQuery.data?.total ?? 0 })
-                : t("inventory.ipamWorkspace.nodeCount", { count: treeQuery.data?.total ?? 0 })}</span>
+              {treeQuery.isSuccess && <span className="text-xs text-muted-foreground">{nodes.length < treeQuery.data.total
+                ? t("inventory.ipamWorkspace.nodeCountTruncated", { shown: nodes.length, total: treeQuery.data.total })
+                : t("inventory.ipamWorkspace.nodeCount", { count: treeQuery.data.total })}</span>}
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-9 gap-1.5"
-                onClick={() => treeQuery.refetch()}
+                aria-disabled={treeQuery.isFetching}
+                aria-busy={treeQuery.isFetching}
+                onClick={() => { if (!treeQuery.isFetching) void treeQuery.refetch(); }}
               >
                 <RefreshCw className={cn("h-3.5 w-3.5", treeQuery.isFetching && "animate-spin")} />
                 {t("refresh")}
@@ -639,7 +666,6 @@ const IpamWorkspace = () => {
                 <Button
                   type="button"
                   size="sm"
-                  className="h-9 gap-1.5"
                   onClick={() => openCreatePrefix()}
                 >
                   <Plus className="h-3.5 w-3.5" />
@@ -649,15 +675,16 @@ const IpamWorkspace = () => {
             </div>
         </PageActions>
 
-      <div className="grid grid-cols-2 gap-2 lg:flex lg:flex-row lg:items-center">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SearchInput
+            ref={searchInput}
             value={search}
             onValueChange={(value) => {
               setSearch(value);
               resetScopedPages();
             }}
             placeholder={t("inventory.ipamWorkspace.filters.search")}
-            containerClassName="col-span-2 lg:col-span-1"
+            containerClassName="basis-56 grow"
           />
         <Input
           value={rootPrefix}
@@ -666,48 +693,41 @@ const IpamWorkspace = () => {
             resetScopedPages();
           }}
           placeholder={t("inventory.ipamWorkspace.filters.rootPrefix")}
-          className="col-span-2 h-9 lg:col-span-1 lg:w-48"
+          aria-label={t("inventory.ipamWorkspace.filters.rootPrefix")}
+          className="min-w-0 basis-48 grow sm:max-w-56"
         />
-        <FormSelect
+        <FilterSelect compact
           value={family === "all" ? ALL_FAMILIES : family}
-          onValueChange={(value) => {
+          onChange={(value) => {
             setFamily(value === ALL_FAMILIES ? "all" : value === "4" ? "4" : "6");
             resetScopedPages();
           }}
-          className="lg:w-32"
-          aria-label={t("inventory.ipamWorkspace.filters.allFamilies")}
+          label={t("inventory.ipamWorkspace.filters.allFamilies")}
           options={[
             { value: ALL_FAMILIES, label: t("inventory.ipamWorkspace.filters.allFamilies") },
             { value: "4", label: "IPv4" }, { value: "6", label: "IPv6" },
           ]}
         />
-        <FormSelect
+        <FilterSelect compact
           value={status === "all" ? ALL_STATUSES : status}
-          onValueChange={(value) => {
+          onChange={(value) => {
             setStatus(value === ALL_STATUSES ? "all" : value);
             resetScopedPages();
           }}
-          className="lg:w-40"
-          aria-label={t("inventory.ipamWorkspace.filters.allStatuses")}
+          label={t("inventory.ipamWorkspace.filters.allStatuses")}
           options={[
             { value: ALL_STATUSES, label: t("inventory.ipamWorkspace.filters.allStatuses") },
-            ...["container", "active", "reserved", "deprecated"].map((value) => ({ value, label: value })),
+            ...["container", "active", "reserved", "deprecated"].map((value) => ({ value, label: inventoryResourceStatusLabel(t, value) })),
           ]}
         />
-        <Button type="button" variant="ghost" size="sm" className="col-span-2 h-9 lg:col-span-1" onClick={resetFilters}>
+        {filtered && <Button type="button" variant="ghost" size="sm" onClick={resetFilters}>
           {t("inventory.ipamWorkspace.filters.reset")}
-        </Button>
+        </Button>}
       </div>
 
-      {/* `contents`: the mobile pane tabs own their real mounted `tabpanel`s
-          below, but this wrapper adds no box so the outer grid/flex chain keeps
-          the exact geometry it had when the panes were plain grid children. An
-          inactive wrapper is hidden below the same `lg` threshold: a
-          force-mounted tabpanel whose child is only CSS-hidden would still be
-          exposed as an empty tabpanel in the accessibility tree. At `lg` every
-          pane is visible again, so the wrappers return to `contents`. */}
+      {/* Keep the mounted panes and their table state when switching to tabs. */}
       <Tabs value={mobilePane} onValueChange={(value) => setMobilePane(value as MobilePane)} className="contents">
-        <SectionTabs aria-label={t("inventory.ipamWorkspace.navLabel")} wrapperClassName="lg:hidden" items={(["browse", "list", "inspect"] as const).map((pane) => ({
+        <SectionTabs aria-label={t("inventory.ipamWorkspace.navLabel")} wrapperClassName="@min-[64rem]/ipam:hidden" items={(["browse", "list", "inspect"] as const).map((pane) => ({
           value: pane, label: t(`inventory.ipamWorkspace.mobile.${pane}`),
         }))} />
 
@@ -717,14 +737,9 @@ const IpamWorkspace = () => {
         </div>
       ) : null}
 
-      <div className="grid min-w-0 grid-cols-1 gap-4 lg:grid-cols-[minmax(220px,280px)_minmax(0,1fr)_minmax(220px,260px)]">
-        <TabsContent value="browse" forceMount tabIndex={-1} className={mobilePane === "browse" ? "contents" : "hidden lg:contents"}>
-        <section
-          className={cn(
-            "min-w-0 flex-col gap-4",
-            mobilePane !== "browse" ? "hidden lg:flex" : "flex",
-          )}
-        >
+      <div className="grid min-w-0 grid-cols-1 gap-4 @min-[64rem]/ipam:grid-cols-[16rem_minmax(0,1fr)] @min-[84rem]/ipam:grid-cols-[18rem_minmax(0,1fr)_16rem]">
+        <TabsContent value="browse" forceMount tabIndex={-1} className={mobilePane === "browse" ? "contents" : "hidden @min-[64rem]/ipam:contents"}>
+        <section className="@container flex min-w-0 flex-col gap-2 @min-[64rem]/ipam:row-span-2 @min-[84rem]/ipam:row-span-1">
           <div className="mb-2 flex items-center justify-between px-1">
             <h2 className="text-sm font-semibold">{t("inventory.ipamWorkspace.tree.title")}</h2>
             {treeQuery.isFetching ? <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" /> : null}
@@ -739,17 +754,15 @@ const IpamWorkspace = () => {
             <EmptyState
               icon={AlertTriangle}
               title={t("inventory.ipamWorkspace.errorTitle")}
-              description={treeQuery.error instanceof Error ? treeQuery.error.message : undefined}
+              actionIcon={RefreshCw}
               actionLabel={t("retry")}
               onAction={() => treeQuery.refetch()}
             />
           ) : nodes.length === 0 ? (
             <EmptyState
               icon={ListTree}
-              title={search || rootPrefix || status !== "all" || family !== "all" ? t("inventory.ipamWorkspace.noMatchTitle") : t("inventory.ipamWorkspace.emptyTitle")}
+              title={filtered ? t("inventory.ipamWorkspace.noMatchTitle") : t("inventory.ipamWorkspace.emptyTitle")}
               description={t("inventory.ipamWorkspace.emptyDescription")}
-              actionLabel={t("inventory.ipamWorkspace.filters.reset")}
-              onAction={resetFilters}
             />
           ) : (
             <div
@@ -767,10 +780,11 @@ const IpamWorkspace = () => {
                   <div
                     key={node.node_id}
                     role="treeitem"
+                    aria-selected={selectedNode?.id === node.id}
                     aria-expanded={hasChildren ? expanded : undefined}
                     className={cn(
-                      "relative flex min-h-[58px] w-full items-center rounded-lg px-2 py-1.5 text-left text-sm hover:bg-accent/50",
-                      selectedNode?.id === node.id && "bg-primary/10 text-primary",
+                      "relative flex min-h-[58px] w-full items-center rounded-md pr-[8px] py-1.5 text-left text-sm hover:bg-accent/50",
+                      selectedNode?.id === node.id && "bg-accent text-accent-foreground",
                     )}
                     style={treeRowStyle(node.depth)}
                   >
@@ -778,7 +792,7 @@ const IpamWorkspace = () => {
                     {hasChildren ? (
                       <Button variant="ghost" size="icon"
                         type="button"
-                        className="relative size-6 shrink-0 text-muted-foreground hover:bg-background hover:text-foreground"
+                        className={cn(TREE_DISCLOSURE_CLASS, "-my-1.5 h-auto min-h-[44px] p-0 text-muted-foreground hover:bg-background hover:text-foreground focus-visible:-outline-offset-2")}
                         aria-label={t(
                           expanded
                             ? "inventory.ipamWorkspace.tree.collapse"
@@ -795,27 +809,27 @@ const IpamWorkspace = () => {
                       </Button>
                     ) : (
                       <span
-                        className={cn("relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-border bg-background", tone.chipClassName)}
+                        className={TREE_DISCLOSURE_CLASS}
                         aria-hidden="true"
                       >
                         <span className={cn("h-2 w-2 rounded-full", tone.dotClassName)} />
                       </span>
                     )}
                     <Button variant="ghost" type="button" className="h-auto min-h-9 min-w-0 flex-1 flex-col items-stretch gap-1 whitespace-normal px-0 text-left" onClick={() => selectNode(node)}>
-                      <div className="flex min-w-0 items-center justify-between gap-2">
-                        <span className="truncate font-medium">{node.prefix}</span>
-                        <span className={cn("shrink-0 text-xs font-medium tabular-nums", tone.chipClassName)}>
+                      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                        <span className="min-w-0 break-all font-medium">{node.prefix}</span>
+                        <span className={cn("min-w-0 break-words text-xs font-medium tabular-nums", tone.chipClassName)}>
                           {label}
                         </span>
                       </div>
-                      <div className="mt-0.5 flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
-                        <span className="truncate">
+                      <div className="mt-0.5 flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+                        <span className="min-w-0 break-words">
                           {t("inventory.ipamWorkspace.tree.children", {
                             count: node.child_count,
                           })}
                         </span>
                         {node.mark_utilized ? (
-                          <span className="shrink-0 text-xs uppercase text-status-negative">
+                          <span className="min-w-0 break-words text-xs text-status-negative">
                             {t("inventory.ipamWorkspace.labels.markUtilized")}
                           </span>
                         ) : null}
@@ -842,13 +856,8 @@ const IpamWorkspace = () => {
         </section>
         </TabsContent>
 
-        <TabsContent value="list" forceMount tabIndex={-1} className={mobilePane === "list" ? "contents" : "hidden lg:contents"}>
-        <section
-          className={cn(
-            "min-h-0 flex-col overflow-hidden",
-            mobilePane !== "list" ? "hidden lg:flex" : "flex",
-          )}
-        >
+        <TabsContent value="list" forceMount tabIndex={-1} className={mobilePane === "list" ? "contents" : "hidden @min-[64rem]/ipam:contents"}>
+        <section className="flex min-h-0 min-w-0 flex-col">
           <Tabs value={workspaceTab} onValueChange={(value) => {
             setWorkspaceTab(value as WorkspaceTab);
             resetScopedPages();
@@ -859,6 +868,7 @@ const IpamWorkspace = () => {
             <TabsContent value="prefixes" tabIndex={-1} className="contents">
             <DataTable
               tableId="inventory.ipamWorkspace.prefixes"
+              scrollLabel={t("inventory.ipamWorkspace.tabs.prefixes")}
               className="min-h-0 flex-1"
               columns={prefixColumns}
               data={childPrefixes}
@@ -881,6 +891,7 @@ const IpamWorkspace = () => {
             </TabsContent>
             <TabsContent value="ip-addresses" tabIndex={-1} className="contents">
             <DataTable
+              scrollLabel={t("inventory.ipamWorkspace.tabs.ip-addresses")}
               className="min-h-0 flex-1"
               columns={ipAddressColumns}
               data={ipAddresses}
@@ -913,6 +924,7 @@ const IpamWorkspace = () => {
             </TabsContent>
             <TabsContent value="ip-ranges" tabIndex={-1} className="contents">
             <DataTable
+              scrollLabel={t("inventory.ipamWorkspace.tabs.ip-ranges")}
               className="min-h-0 flex-1"
               columns={ipRangeColumns}
               data={ipRanges}
@@ -947,30 +959,26 @@ const IpamWorkspace = () => {
         </section>
         </TabsContent>
 
-        <TabsContent value="inspect" forceMount tabIndex={-1} className={mobilePane === "inspect" ? "contents" : "hidden lg:contents"}>
-        <aside
-          className={cn(
-            "min-w-0 flex-col",
-            mobilePane !== "inspect" ? "hidden lg:flex" : "flex",
-          )}
-        >
+        <TabsContent value="inspect" forceMount tabIndex={-1} className={mobilePane === "inspect" ? "contents" : "hidden @min-[64rem]/ipam:contents"}>
+        <aside className="@container/inspector min-w-0">
           {selectedNode ? (
-            <div className="space-y-4">
+            <div className="grid grid-cols-1 content-start items-start gap-4 [overflow-wrap:anywhere] @min-[38rem]/inspector:grid-cols-[1fr_1fr]">
               <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="truncate font-mono text-sm font-semibold">{selectedNode.prefix}</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 ref={inspectorTitle} tabIndex={-1} className="min-w-0 rounded-sm font-mono text-sm font-semibold outline-offset-4">{selectedNode.prefix}</h2>
                   <StatusChip
-                    status={prefixStatusTone(selectedNode.status)}
-                    label={selectedNode.status}
+                    status={inventoryResourceStatusTone(selectedNode.status)}
+                    label={inventoryResourceStatusLabel(t, selectedNode.status)}
+                    className="max-w-full whitespace-normal"
                   />
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  {selectedNode.breadcrumbs.join(" / ")}
-                </p>
+                {selectedNode.breadcrumbs.length > 1 && <p className="text-xs text-muted-foreground">
+                  {selectedNode.breadcrumbs.slice(0, -1).join(" / ")}
+                </p>}
               </div>
 
-              <div className="rounded-lg border border-border bg-background p-3">
-                <div className="mb-2 flex items-center justify-between gap-2 text-xs">
+              <div>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-muted-foreground">{t("inventory.ipamWorkspace.columns.utilization")}</span>
                   <span className={cn("font-medium tabular-nums", utilizationTone(selectedNode).chipClassName)}>
                     {utilizationLabel(selectedNode, t("inventory.ipamWorkspace.labels.notCalculated"))}
@@ -991,86 +999,22 @@ const IpamWorkspace = () => {
                 ) : null}
               </div>
 
-              <dl className="grid grid-cols-2 gap-3 text-xs">
-                <div>
-                  <dt className="text-muted-foreground">{t("inventory.ipamWorkspace.inspector.family")}</dt>
+              <dl className="grid grid-cols-1 gap-3 text-xs @min-[14rem]/inspector:grid-cols-2">
+                <div className="min-w-0">
+                  <dt className="break-words text-muted-foreground">{t("inventory.ipamWorkspace.inspector.family")}</dt>
                   <dd className="font-medium">IPv{selectedNode.family}</dd>
                 </div>
-                <div>
-                  <dt className="text-muted-foreground">{t("inventory.ipamWorkspace.columns.children")}</dt>
+                <div className="min-w-0">
+                  <dt className="break-words text-muted-foreground">{t("inventory.ipamWorkspace.columns.children")}</dt>
                   <dd className="font-medium tabular-nums">{selectedNode.child_count}</dd>
                 </div>
-                <div>
-                  <dt className="text-muted-foreground">{t("inventory.ipamWorkspace.labels.markUtilized")}</dt>
+                <div className="col-span-full min-w-0">
+                  <dt className="break-words text-muted-foreground">{t("inventory.ipamWorkspace.labels.markUtilized")}</dt>
                   <dd className="font-medium">{selectedNode.mark_utilized ? t("yes") : t("no")}</dd>
                 </div>
               </dl>
 
-              <div className="rounded-lg border border-border bg-background p-3">
-                <h3 className="mb-2 text-sm font-semibold">{t("inventory.ipamWorkspace.planning.title")}</h3>
-                <div className="flex gap-2">
-                  <Input
-                    type="number"
-                    min={selectedNode.family === 4 ? selectedPrefixLength(selectedNode.prefix) : 1}
-                    max={selectedNode.family === 4 ? 32 : 128}
-                    value={activePreviewLength}
-                    onChange={(event) => {
-                      const parsed = Number.parseInt(event.target.value, 10);
-                      setPreviewDraft({
-                        prefixId: selectedNode.id,
-                        length: Number.isFinite(parsed) ? parsed : selectedPrefixLength(selectedNode.prefix),
-                      });
-                    }}
-                    className="h-9"
-                    aria-label={t("inventory.ipamWorkspace.planning.prefixLength")}
-                  />
-                  <Button
-                    type="button"
-                    size="sm"
-                    className="h-9 shrink-0 gap-1.5"
-                    onClick={() => setPreviewRequest({ id: selectedNode.id, length: activePreviewLength })}
-                  >
-                    {previewQuery.isFetching ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
-                    {t("inventory.ipamWorkspace.planning.preview")}
-                  </Button>
-                </div>
-                {activePlanning ? (
-                  <div
-                    className={cn(
-                      "mt-3 rounded-md border px-2.5 py-2 text-xs",
-                      planningStatusTone === "ok" && "border-success/30 bg-success/10",
-                      planningStatusTone === "warn" && "border-warning/30 bg-warning/10",
-                      planningStatusTone === "muted" && "border-border bg-muted",
-                    )}
-                  >
-                    <div className="font-medium">
-                      {activePlanning.candidate_prefix ??
-                        t(`inventory.ipamWorkspace.planning.status.${activePlanning.status}`, {
-                          defaultValue: activePlanning.status,
-                        })}
-                    </div>
-                    {activePlanning.reason ? (
-                      <div className="mt-1 text-muted-foreground">
-                        {t(`inventory.ipamWorkspace.planning.reason.${activePlanning.reason}`, {
-                          defaultValue: activePlanning.reason,
-                        })}
-                      </div>
-                    ) : null}
-                    {activePlanning.candidate_prefix && canCreatePrefix ? (
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className="mt-2 h-9 w-full gap-1.5"
-                        onClick={() => openCreatePrefix(activePlanning.candidate_prefix ?? undefined)}
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                        {t("inventory.ipamWorkspace.planning.createCandidate")}
-                      </Button>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
+              <PrefixPlanning key={selectedNode.id} node={selectedNode} onCreate={canCreatePrefix ? openCreatePrefix : undefined} />
             </div>
           ) : (
             <EmptyState

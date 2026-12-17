@@ -123,7 +123,7 @@ pub fn automation_lifecycle_event(
 mod tests {
     use super::*;
     use crate::contexts::playbooks::domain::{
-        InventorySelection, LaunchOptions, LaunchSpec, PlaybookRunTriggerKind,
+        LaunchInventory, LaunchOptions, LaunchSpec, PlaybookRunTriggerKind,
     };
     use piping_inventory_domain::audit::domain::{AuditDecision, AuditDisplaySnapshot};
 
@@ -132,10 +132,12 @@ mod tests {
         let now = Utc::now();
         PlaybookRunGroup {
             id,
-            template_id: id,
+            template_id: Some(id),
+            template_name: None,
+            project_id: None,
             launch_spec: LaunchSpec {
                 catalog_capability: None,
-                template_id: id,
+                template_id: Some(id),
                 project_id: id,
                 revision_id: id,
                 tree_sha256: String::new(),
@@ -144,7 +146,7 @@ mod tests {
                 image_digest: String::new(),
                 workdir: ".".into(),
                 playbook_paths: vec![],
-                inventory: InventorySelection::Native {
+                inventory: LaunchInventory::Native {
                     sources: vec![],
                     ssh_record_id: None,
                 },
@@ -158,6 +160,7 @@ mod tests {
                     timeout_seconds: 60,
                 },
                 targets: vec![],
+                outbound_recipient: None,
             },
             target_set_id: None,
             schedule_id: None,

@@ -1,7 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { Link, useLocation } from "react-router";
 import { Button } from "@/shared/ui-primitives/button";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/shared/ui-primitives/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/shared/ui-primitives/sheet";
+import { DialogHeader } from "@/shared/ui-primitives/dialog";
 import type { DataflowAddressMode, DataflowEndpointResponse, DataflowEndpointResolution } from "./dataflows-api";
 import { dataflowEndpointInput, endpointDisplayName, endpointTypeLabel } from "./dataflowEndpoints";
 import DataflowEndpointMembers from "./DataflowEndpointMembers";
@@ -66,10 +67,10 @@ export default function DataflowEndpointPreview({ endpoint, open, onClose, onClo
   return <Sheet open={open} onOpenChange={next => { if (!next) onClose(); }}>
     <SheetContent className="flex w-full flex-col gap-6 overflow-y-auto text-foreground sm:max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
       {open && <>
-        <SheetHeader>
+        <DialogHeader>
           <SheetTitle className="break-words">{label}</SheetTitle>
           <SheetDescription>{t("dataflows.endpointPreviewHint")}</SheetDescription>
-        </SheetHeader>
+        </DialogHeader>
         {aggregate && <>
           <p className="text-xs text-muted-foreground">{t("dataflows.aggregateEndpointNoMemberLink")}</p>
           <EndpointSelector endpoint={endpoint} label={endpointDisplayName(endpoint, t)} />

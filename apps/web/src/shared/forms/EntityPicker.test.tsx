@@ -13,17 +13,15 @@ const options = Array.from({ length: 12 }, (_, index) => ({
 }));
 
 describe("EntityPicker", () => {
-  it("exposes a truncated selection and preserves the create action", () => {
+  it("describes the selection without exposing search keywords and preserves the create action", () => {
     const create = vi.fn();
     render(<EntityPicker entity="Interfaces" value="iface-1" onChange={() => {}} options={options} label="Interface" onRequestCreate={create} />);
     const combobox = screen.getByRole("combobox", { name: "Interface" });
     expect(combobox).not.toHaveAttribute("title");
-    const selected = screen.getByText("mgmt0");
-    Object.defineProperty(selected, "scrollWidth", { value: 200 });
-    Object.defineProperty(selected, "clientWidth", { value: 50 });
+    expect(combobox).toHaveTextContent("mgmt0");
     expect(combobox.querySelector('[tabindex="0"]')).toBeNull();
     fireEvent.focus(combobox);
-    expect(screen.getByRole("tooltip")).toHaveTextContent("mgmt0");
+    expect(screen.getByRole("tooltip").textContent).toBe(options[0]!.subtitle);
     fireEvent.click(screen.getByRole("button", { name: /create new interface/i }));
     expect(create).toHaveBeenCalledWith("Interfaces");
   });

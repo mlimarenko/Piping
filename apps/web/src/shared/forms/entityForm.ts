@@ -16,6 +16,11 @@ import { parseRearPortMappings } from "@/features/inventory/rearPortMappings";
 
 /** Form values are keyed on the FK-UUID column (`idKey`) for related fields. */
 export type EntityFormValues = Record<string, string>;
+
+export function ipAddressDraftFamily(draft: EntityFormValues): 4 | 6 | null {
+  const address = (draft.prefix || draft.address)?.trim();
+  return address ? (address.includes(":") ? 6 : 4) : null;
+}
 export type EntityResourceUpdate = Pick<Resource, "id"> & Partial<Resource>;
 
 /** Suffix for the companion draft key that holds an `objectRef` field's chosen
@@ -226,6 +231,13 @@ export const draftToResourceUpdate = (
   initialDraft: EntityFormValues,
 ): EntityResourceUpdate => {
   const resource = draftToResource(entity, draft, singular, editing);
+  if (entity === "Devices" || entity === "Virtual Machines") {
+    if (draft.tags === initialDraft.tags) delete resource.tags;
+    // A GET may hide an unreadable primary IP. The editable text value is not a
+    // write command: the nested primary toggle sends primary_ip4_id/6_id, so an
+    // ordinary host edit must never re-set or clear primary_ip implicitly.
+    delete resource.primaryIp;
+  }
   // Imported dates are opaque until edited; unrelated saves must not rewrite them.
   if (["Devices", "Device Types", "Module Types", "Racks", "Rack Types"].includes(entity)) {
     for (const key of ["coolingMethod", "endOfLife", "coolingCapability", "coolingCapacity"] as const) {

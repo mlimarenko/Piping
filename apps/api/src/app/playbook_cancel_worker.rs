@@ -46,7 +46,8 @@ pub(super) async fn run_playbook_cancel_worker(
             _ = ticker.tick() => {
                 metrics::record_worker_heartbeat(metrics::Worker::PlaybookCancel);
                 let mut tick = metrics::start_worker_tick(metrics::Worker::PlaybookCancel);
-                let ok = run_cancel_worker_tick(&state, runner_client.as_ref().ok()).await;
+                let client = runner_client.as_ref().ok().filter(|client| client.is_enabled());
+                let ok = run_cancel_worker_tick(&state, client).await;
                 tick.record(ok);
             }
         }
@@ -109,6 +110,9 @@ async fn runner_confirmed_stop(
     group: &PlaybookRunGroup,
     dispatch_id: uuid::Uuid,
 ) -> bool {
+    if group.launch_spec.outbound_recipient.is_some() {
+        return false;
+    }
     let Some(client) = runner_client else {
         return false;
     };
@@ -244,14 +248,14 @@ mod tests {
 
     use super::*;
     use crate::contexts::playbooks::domain::{
-        InventorySelection, LaunchOptions, LaunchSpec, PlaybookRunTriggerKind,
+        LaunchInventory, LaunchOptions, LaunchSpec, PlaybookRunTriggerKind,
     };
     use crate::contexts::playbooks::infrastructure::AnsibleDispatchReceipt;
 
     fn launch_spec() -> LaunchSpec {
         LaunchSpec {
             catalog_capability: None,
-            template_id: uuid::Uuid::from_u128(0x100),
+            template_id: Some(uuid::Uuid::from_u128(0x100)),
             project_id: uuid::Uuid::from_u128(0x101),
             revision_id: uuid::Uuid::from_u128(0x102),
             tree_sha256: "0".repeat(64),
@@ -260,7 +264,7 @@ mod tests {
             image_digest: format!("sha256:{}", "0".repeat(64)),
             workdir: ".".to_string(),
             playbook_paths: vec!["site.yml".to_string()],
-            inventory: InventorySelection::Native {
+            inventory: LaunchInventory::Native {
                 sources: vec!["inventory.yml".to_string()],
                 ssh_record_id: None,
             },
@@ -274,6 +278,7 @@ mod tests {
                 timeout_seconds: 60,
             },
             targets: Vec::new(),
+            outbound_recipient: None,
         }
     }
 
@@ -285,7 +290,9 @@ mod tests {
         let now = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
         PlaybookRunGroup {
             id,
-            template_id: uuid::Uuid::from_u128(0x100),
+            template_id: Some(uuid::Uuid::from_u128(0x100)),
+            template_name: None,
+            project_id: None,
             launch_spec: launch_spec(),
             target_set_id: None,
             schedule_id: None,

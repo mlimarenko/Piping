@@ -170,12 +170,20 @@ describe("CameraControl", () => {
     expect(screen.getByRole("button", { name: "Single", pressed: true })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Grid", pressed: false }));
     expect(screen.getByRole("button", { name: "Grid", pressed: true })).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("combobox", { name: "Grid size" }), { target: { value: "3" } });
-    expect(screen.getAllByRole("combobox", { name: "Cell channel" })).toHaveLength(9);
+    const gridSize = screen.getByRole("combobox", { name: "Grid size" });
+    fireEvent.focus(gridSize);
+    fireEvent.keyDown(gridSize, { key: "ArrowDown" });
+    const grid3 = await screen.findByRole("option", { name: "3×3" });
+    fireEvent.keyDown(grid3, { key: "Enter" });
+    expect(screen.getAllByRole("combobox", { name: /^Cell channel \d+$/ })).toHaveLength(9);
     await waitFor(() => expect(vi.mocked(fetch).mock.calls.filter(([input]) => requestUrl(input).includes("/stream")).length).toBeGreaterThanOrEqual(5));
     const requested = vi.mocked(fetch).mock.calls.map(([input]) => requestUrl(input)).filter((url) => url.includes("/stream"));
     expect(requested.every((url) => !/[?&]channel=(?:[5-9]|\d{2,})\b/.test(url))).toBe(true);
-    expect(screen.getAllByRole("combobox", { name: "Cell channel" }).slice(4).every((el) => (el as HTMLSelectElement).value === "0")).toBe(true);
+    for (const cell of screen.getAllByRole("combobox", { name: /^Cell channel \d+$/ }).slice(4)) {
+      expect(cell).toHaveTextContent("Empty");
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Open this channel full-size: Ch 3" }));
+    expect(screen.getByRole("button", { name: "Ch 3", pressed: true })).toHaveFocus();
   });
 
   it("shows PTZ only for the selected channel with confirmed support", async () => {

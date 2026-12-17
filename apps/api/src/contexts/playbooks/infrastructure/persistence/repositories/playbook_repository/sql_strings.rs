@@ -70,7 +70,7 @@ pub(super) const ASSIGNMENT_COLUMNS_A: &str = r#"
 "#;
 
 pub(super) const SCHEDULE_COLUMNS: &str = r#"
-    id, template_id, targets, overrides, owner_user_id, service_principal_id, name,
+    id, template_id, targets, outbound_runner, overrides, owner_user_id, service_principal_id, name,
     cron_expression, timezone, misfire_policy, concurrency_policy, enabled,
     next_run_at, last_run_at, created_by_user_id, updated_by_user_id,
     created_at, updated_at, metadata
@@ -82,7 +82,7 @@ pub(super) const PLAYBOOK_PRINCIPAL_ROWS: &str = "(SELECT id, name, description,
 macro_rules! run_group_columns_sql {
     () => {
         r#"
-    id, template_id, launch_spec, target_set_id, schedule_id, scheduled_for,
+    id, template_id, project_id, launch_spec, target_set_id, schedule_id, scheduled_for,
     requested_by_user_id, service_principal_id, trigger_kind, status,
     total_runs, succeeded_runs, failed_runs, canceled_runs, timeout_runs,
     unreported_runs,

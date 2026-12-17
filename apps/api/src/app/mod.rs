@@ -5,6 +5,7 @@ pub(crate) mod playbook_secret_gate;
 mod pull_schedule_worker;
 mod worker_backoff;
 mod workers;
+pub(crate) use workers::{claim_outbound_run, redeem_outbound_run, report_outbound_dispatch};
 
 use std::error::Error;
 use std::sync::Arc;
@@ -65,7 +66,7 @@ type SourceServiceType = SourceService<
 type WebhookServiceType = WebhookService<
     SqlxSourceRuntimeRepository,
     SqlxWebhookEventRepository,
-    crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog,
+    piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog,
     SqlxMappingConfigurationRepository,
     SourceServiceType,
     AuditService<SqlxAuditRepository>,
@@ -157,15 +158,6 @@ use crate::{
             application::WizardService,
             infrastructure::persistence::wizard_progress_repository::WizardProgressRepository,
         },
-        sync::application::outbound_service::{OutboundServiceDeps, OutboundWorkerConfig},
-        sync::application::source_service::SourceRuntimeConfig,
-        sync::application::{OutboundService, SourceService, SyncQueryService, WebhookService},
-        sync::infrastructure::persistence::{
-            SqlxMappingConfigurationRepository, SqlxOutboundEventRepository,
-            SqlxProviderRepository, SqlxProviderRequestJournalRepository,
-            SqlxSourceBootstrapStateRepository, SqlxSourceRuntimeRepository, SqlxSyncJobRepository,
-            SqlxWebhookEventRepository,
-        },
     },
     integrations::proxy::{
         HttpProxyClient, ProxySharedSecretProvider, StaticProxySharedSecretProvider,
@@ -239,6 +231,14 @@ use piping_inventory_domain::{
     observability::{EventFields, LogLevel, log_error_event, log_event},
     secrets::application::{SecretFieldIntentService, SecretFieldStateService},
     secrets::infrastructure::persistence::{DbSecretStore, SqlxSecretRepository},
+};
+use piping_sync::application::outbound_service::{OutboundServiceDeps, OutboundWorkerConfig};
+use piping_sync::application::source_service::SourceRuntimeConfig;
+use piping_sync::application::{OutboundService, SourceService, SyncQueryService, WebhookService};
+use piping_sync::infrastructure::persistence::{
+    SqlxMappingConfigurationRepository, SqlxOutboundEventRepository, SqlxProviderRepository,
+    SqlxProviderRequestJournalRepository, SqlxSourceBootstrapStateRepository,
+    SqlxSourceRuntimeRepository, SqlxSyncJobRepository, SqlxWebhookEventRepository,
 };
 
 const PROXY_DISABLED_MESSAGE: &str = "Proxy routes are disabled";
@@ -397,7 +397,8 @@ impl AppRepositories {
             user_api_tokens: SqlxUserApiTokenRepository::new(db_pool.clone()),
             settings: SqlxSettingsRepository::new(db_pool.clone()),
             assistant: SqlxAssistantRepository::new(db_pool.clone()),
-            playbooks: SqlxPlaybookRepository::new(db_pool.clone()),
+            playbooks: SqlxPlaybookRepository::new(db_pool.clone())
+                .with_outbound_fence_pool(settings.ansible_runner.outbound_origin.is_some()),
             oidc_settings: SqlxOidcSettingsRepository::new(db_pool.clone()),
             groups: SqlxGroupRepository::new(db_pool.clone()),
             roles: SqlxRoleRepository::new(db_pool.clone()),
@@ -542,7 +543,7 @@ impl AppRepositories {
 pub struct AppServices {
     pub access_control: Arc<AccessControlServiceType>,
     pub policy_evaluation: Arc<PolicyEvaluationServiceType>,
-    pub principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority>,
+    pub principal_authority: Arc<dyn piping_sync::application::PrincipalAuthority>,
     pub auth: Arc<AuthService>,
     pub user_api_tokens: Arc<UserApiTokenService>,
     pub settings: Arc<SettingsService>,
@@ -581,7 +582,7 @@ pub struct AppServices {
     pub inventory_templates: Arc<TemplateService>,
     pub inventory_layouts: Arc<LayoutService>,
     pub inventory_bulk_resources: Arc<BulkResourceService>,
-    pub webhook_subscriptions: Arc<crate::contexts::sync::application::WebhookSubscriptionService>,
+    pub webhook_subscriptions: Arc<piping_sync::application::WebhookSubscriptionService>,
 }
 
 mod boot {
@@ -698,7 +699,7 @@ mod boot {
         pub db_pool: &'a PgPool,
         pub audit: Arc<AuditService<SqlxAuditRepository>>,
         pub redis: ConnectionManager,
-        pub principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority>,
+        pub principal_authority: Arc<dyn piping_sync::application::PrincipalAuthority>,
     }
 
     pub(super) fn build_inventory_and_sync_services(
@@ -752,7 +753,7 @@ mod boot {
         let webhook_service = Arc::new(WebhookService::new(
             Arc::new(repositories.sync_source_runtime.clone()),
             Arc::new(repositories.sync_webhook_events.clone()),
-            Arc::new(crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog::new(db_pool.clone())),
+            Arc::new(piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog::new(db_pool.clone())),
             Arc::new(repositories.sync_mapping_configurations.clone()),
             source_service.clone(),
             audit,
@@ -764,8 +765,8 @@ mod boot {
                 outbox: Arc::new(repositories.sync_outbound_events.clone()),
                 runtime: Arc::new(repositories.sync_source_runtime.clone()),
                 secret_repository: Arc::new(repositories.secrets.clone()),
-                catalog: Arc::new(crate::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog::new(db_pool.clone())),
-                capture: Arc::new(crate::contexts::sync::infrastructure::persistence::SqlxCapturedChangeRepository::new()),
+                catalog: Arc::new(piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog::new(db_pool.clone())),
+                capture: Arc::new(piping_sync::infrastructure::persistence::SqlxCapturedChangeRepository::new()),
                 mappings: Arc::new(repositories.sync_mapping_configurations.clone()),
                 pool: db_pool.clone(),
                 redis,
@@ -828,10 +829,10 @@ impl AppServices {
         // recorded domain event is handed to the dispatcher on a best-effort
         // spawned task (failures never block or fail audit recording).
         let webhook_subscription_repository =
-            crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::SqlxWebhookSubscriptionRepository::new(db_pool.clone());
+            piping_sync::infrastructure::persistence::repositories::webhook_subscription_repository::SqlxWebhookSubscriptionRepository::new(db_pool.clone());
         let webhook_dispatcher: Arc<
             dyn piping_inventory_domain::audit::application::AuditEventFanout,
-        > = Arc::new(crate::contexts::sync::application::WebhookDispatcher::new(
+        > = Arc::new(piping_sync::application::WebhookDispatcher::new(
             webhook_subscription_repository.clone(),
         ));
         let audit = Arc::new(AuditService::with_fanout(
@@ -876,16 +877,14 @@ impl AppServices {
             redis.clone(),
             secret_field_intents.clone(),
         );
-        let principal_authority: Arc<dyn crate::contexts::sync::application::PrincipalAuthority> =
-            Arc::new(
-                crate::contexts::sync::application::PolicyPrincipalAuthority::new(
-                    Arc::new(repositories.users.clone()),
-                    repositories.roles.clone(),
-                    repositories.policies.clone(),
-                    user_api_tokens.clone(),
-                    Arc::new(repositories.playbooks.clone()),
-                ),
-            );
+        let principal_authority: Arc<dyn piping_sync::application::PrincipalAuthority> =
+            Arc::new(piping_sync::application::PolicyPrincipalAuthority::new(
+                Arc::new(repositories.users.clone()),
+                repositories.roles.clone(),
+                repositories.policies.clone(),
+                user_api_tokens.clone(),
+                Arc::new(repositories.playbooks.clone()),
+            ));
         let boot::InventoryAndSyncServices {
             inventory_admin,
             backup,
@@ -970,19 +969,52 @@ impl AppServices {
                 break;
             }
         }
-        let builtin_catalog = match crate::contexts::playbooks::application::catalog_loader::load_system_catalog(
-            &crate::contexts::playbooks::application::catalog_loader::catalog_root(
-                settings_ref.playbook_runtime.catalog_path.as_deref(),
-            ),
-            settings_ref
-                .playbook_runtime
-                .default_execution_environment_id,
-            &repositories.playbooks as &dyn crate::contexts::playbooks::infrastructure::persistence::PlaybookRepository,
-            catalog_owner,
-        )
-        .await
-        {
-            Ok(catalog) => {
+        let explicit_environment = settings_ref
+            .playbook_runtime
+            .default_execution_environment_id;
+        let loaded = async {
+            use crate::contexts::playbooks::application::catalog_loader;
+            use piping_contracts::execution_image::{ImageSelector, parse_image_reference};
+
+            let runner = &settings_ref.ansible_runner;
+            let mut environment = explicit_environment;
+            if environment.is_none()
+                && runner.local_replicas.is_some()
+                && let Some(image) = runner.bundled_image.as_deref()
+                && parse_image_reference(image)
+                    .is_ok_and(|reference| matches!(reference.selector, ImageSelector::Digest(_)))
+            {
+                match repositories
+                    .playbooks
+                    .seed_packaged_environment(image)
+                    .await
+                {
+                    Ok(id) => environment = Some(id),
+                    Err(error) => log_error_event(
+                        "playbooks.catalog.packaged_environment_unavailable",
+                        "packaged_environment_error",
+                        error.to_string(),
+                        EventFields::default()
+                            .with_operation("playbook_catalog_seed")
+                            .with_status("unavailable"),
+                    ),
+                }
+            }
+            let catalog = catalog_loader::load_system_catalog(
+                &catalog_loader::catalog_root(
+                    settings_ref.playbook_runtime.catalog_path.as_deref(),
+                ),
+                environment,
+                &repositories.playbooks,
+                catalog_owner,
+                runner.local_replicas.is_some(),
+            )
+            .await?;
+            Ok::<_, AppError>((catalog, environment))
+        }
+        .await;
+        let (builtin_catalog, builtin_environment) = match loaded {
+            Ok((catalog, environment)) => {
                 log_event(
                     LogLevel::Info,
                     "playbooks.catalog.seeded",
@@ -993,14 +1025,17 @@ impl AppServices {
                         .with_context(
                             "templates",
                             catalog
-                                .templates
+                                .entries
                                 .iter()
                                 .filter(|template| template.template_id.is_some())
                                 .count()
                                 .to_string(),
                         ),
                 );
-                crate::contexts::playbooks::domain::BuiltinCatalog::Loaded(catalog)
+                (
+                    crate::contexts::playbooks::domain::BuiltinCatalog::Loaded(catalog),
+                    environment,
+                )
             }
             Err(error) => {
                 // The catalog is a bundled asset, not an authority: an unreadable
@@ -1014,7 +1049,12 @@ impl AppServices {
                         .with_operation("playbook_catalog_seed")
                         .with_status("unavailable"),
                 );
-                crate::contexts::playbooks::domain::BuiltinCatalog::unavailable(error.to_string())
+                (
+                    crate::contexts::playbooks::domain::BuiltinCatalog::unavailable(
+                        error.to_string(),
+                    ),
+                    explicit_environment,
+                )
             }
         };
         let playbooks = Arc::new(
@@ -1032,12 +1072,14 @@ impl AppServices {
                     db_pool.clone(),
                 )))
                 .with_approved_launch(settings_ref.playbook_runtime.approved_launch.clone())
-                .with_builtin_catalog(
-                    builtin_catalog,
+                .with_outbound_max_targets(
                     settings_ref
-                        .playbook_runtime
-                        .default_execution_environment_id,
-                ),
+                        .ansible_runner
+                        .outbound_origin
+                        .as_ref()
+                        .map(|_| settings_ref.playbook_runtime.max_concurrent_runs_per_group),
+                )
+                .with_builtin_catalog(builtin_catalog, builtin_environment),
         );
 
         let inventory_templates = Arc::new(TemplateService::new(
@@ -1065,11 +1107,10 @@ impl AppServices {
         ));
         let custom_field_choice_sets = Arc::new(repositories.custom_field_choice_sets.clone());
 
-        let webhook_subscriptions = Arc::new(
-            crate::contexts::sync::application::WebhookSubscriptionService::new(
+        let webhook_subscriptions =
+            Arc::new(piping_sync::application::WebhookSubscriptionService::new(
                 webhook_subscription_repository,
-            ),
-        );
+            ));
 
         Ok(Self {
             access_control,

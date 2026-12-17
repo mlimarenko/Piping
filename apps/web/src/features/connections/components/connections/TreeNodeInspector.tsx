@@ -1,42 +1,38 @@
 import { Hint } from "@/shared/ui-shared/Hint";
-import { useMemo, useState } from "react";
+import { Children, Fragment, isValidElement, useMemo, useState, type ReactNode } from "react";
 import CollectedPresenceIndicator from "@/features/inventory/CollectedPresenceIndicator";
 import CollectedHostFields from "@/features/inventory/CollectedHostFields";
 import { useInspectorSections } from "./useInspectorSections";
 import { useTranslation } from "react-i18next";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useLocation, useNavigate } from "react-router";
+import { useQuery } from "@tanstack/react-query";
+import { useLocation, useNavigate } from "react-router";
 import InspectorFieldLabel from "@/shared/ui-shared/InspectorFieldLabel";
 import { Button } from "@/shared/ui-primitives/button";
-import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import RowActions from "@/shared/ui-shared/RowActions";
 import {
-  X, Building2, Server, Network, Map as MapIcon, Tag, Users, Cpu,
-  HardDrive, Terminal, Layers,
+  Building2, Server, Network, Map as MapIcon, Tag, Users, Cpu,
+  HardDrive, Layers,
   Gauge, Info, Contact as ContactIcon, Loader2,
-  Palette, Factory, FileText, AlertTriangle, ClipboardList,
+  Palette, Factory, FileText,
   Mail, Phone, MapPin, Link2, BriefcaseBusiness,
-  ChevronRight, ChevronDown, ExternalLink, Pencil,
-
+  ChevronRight, ChevronDown,
 } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
-import { notify } from "@/shared/lib/notifications";
-import { writeBrowserClipboardText } from "@/shared/lib/clipboard";
-import { connectionTargetFallbackIcon, treeGroupIconFor } from "@/shared/entity-icon-utils";
-import { EntityIcon } from "@/shared/entity-icons";
+import { treeGroupIconFor } from "@/shared/entity-icon-utils";
 import HostMetricsDialog from "@/features/observability/HostMetricsDialog";
 import HostMetricsPreviewSection from "@/features/observability/HostMetricsPreviewSection";
 import { HostAlertList } from "@/features/observability/HostAlertList";
 import type { HostLabelEntry } from "@/features/observability/api";
-import HostPlaybooksPreviewSection from "@/features/playbooks/HostPlaybooksPreviewSection";
-import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
+import HostPlaybookActionsSection from "./HostPlaybookActionsSection";
+import HostActivitySection from "./HostActivitySection";
+import type { PrepareHostPlaybook } from "@/features/playbooks/hostPlaybookActions";
 import type { ConnectionTarget, InventoryEntityKey, Resource } from "@/shared/api/types";
 import {
-  inventoryResourceHref,
+  inventoryResourceDetailHref,
   inventoryResourceEditPath,
   inventoryResourceNewPath,
 } from "@/features/inventory/resourceLinks";
-import { connectionsHostUrl } from "@/features/connections/workspaceLinks";
 import { inventoryResourceStatusLabel } from "@/features/inventory/resourceStatus";
 import {
   inventoryInspectorFields,
@@ -57,34 +53,34 @@ import {
   type CustomFieldEntityKind,
 } from "@/features/inventory/custom-fields-api";
 import type { TreeGroupKey } from "@/shared/settings/treeConfig";
-import ConnectButtons from "./ConnectButtons";
-import { prefetchConnectionLaunchOptions } from "@/features/connections/hooks";
+import { useSetting } from "@/shared/settings/hooks";
+import {
+  DEFAULT_HOST_CARD_LAYOUT, HOST_CARD_LAYOUT_KEYS, hostCardFieldsInSection,
+  isHostCardSectionId, normalizeHostCardLayout, type HostCardLayout, type HostCardFieldSection,
+} from "@/shared/settings/hostCardLayout";
+import InspectorHeader from "./InspectorHeader";
 import type { AdHocCredentialsContext } from "./AdHocCredentialsDialog";
 import {
   GROUP_ENTITY,
   entitySupportsContacts,
-  useClusterDevices,
-  useClusterVms,
   useEntityContacts,
   useEntityDetail,
   useHostNetworkInterfaces,
-  useRegionSites,
+  useInspectorRelation,
   useRelatedEntityNames,
   useResolvedGroupId,
-  useSiteDevices,
-  useSiteLocations,
-  useSiteRacks,
-  useTenantDevices,
-  useTenantVms,
   type InspectorContact,
 } from "./inspectorData";
 import type { OpenableProtocol } from "./launchPresentation";
 import InspectorSection from "./InspectorSection";
 import RenderedConfigContextPanel from "@/features/inventory/components/config-contexts/RenderedConfigContextPanel";
 import { usePermissions } from "@/shared/auth/permissionsContext";
-import RelatedEntitySection, { CopyableDetailRow, RelatedEntityRow } from "./RelatedEntitySection";
-import { InspectorAction, InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
+import RelatedEntitySection, { CopyableDetailRow, RelatedEntityRow, SectionAction } from "./RelatedEntitySection";
+import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import { InspectorFieldRow } from "./InspectorFieldRow";
+import { HOST_DETAIL_OMIT_KEYS, HOST_OVERVIEW_FIELDS, hostCardFieldDefinitions, hostCustomFieldId, hostDetailEntity } from "./hostCardFields";
+import HostCardLayoutDialog from "./HostCardLayoutDialog";
+import HostCardQuickActions from "./HostCardQuickActions";
 
 export type TreeNodeType = TreeGroupKey | "host";
 
@@ -112,7 +108,8 @@ interface Props {
    */
   width?: number;
   /** Called when the user selects a playbook from a host node. The workspace owns confirmation and launch. */
-  onPlaybookQuickAction?: (host: ConnectionTarget, item: PlaybookTargetAssignment) => void;
+  onPlaybookQuickAction?: PrepareHostPlaybook;
+  playbookPlacement?: "card" | "inspector";
 }
 
 /** Per-field icon for metadata-driven group detail rows; falls back per kind. */
@@ -199,45 +196,6 @@ const FIELD_HELP_KEY: Readonly<Record<string, string>> = {
   updated_at: "connections.inspector.fieldHelp.updated",
 };
 
-interface HostOverviewField {
-  key: keyof ConnectionTarget;
-  labelKey: string;
-  icon: React.ElementType;
-  idKey?: keyof ConnectionTarget;
-  relatedTab?: InventoryEntityKey;
-  mono?: boolean;
-}
-
-const HOST_OVERVIEW_FIELDS: Record<ConnectionTarget["targetKind"], HostOverviewField[]> = {
-  device: [
-    { key: "role", idKey: "roleId", relatedTab: "Device Roles", labelKey: "connections.columns.role", icon: Cpu },
-    { key: "platform", idKey: "platformId", relatedTab: "Platforms", labelKey: "connections.columns.platform", icon: Layers },
-    { key: "deviceType", idKey: "deviceTypeId", relatedTab: "Device Types", labelKey: "connections.columns.type", icon: HardDrive },
-    { key: "region", idKey: "regionId", relatedTab: "Regions", labelKey: "connections.columns.region", icon: MapIcon },
-    { key: "site", idKey: "siteId", relatedTab: "Sites", labelKey: "connections.columns.site", icon: Building2 },
-    { key: "tenant", idKey: "tenantId", relatedTab: "Tenants", labelKey: "connections.columns.tenant", icon: Users },
-  ],
-  virtual_machine: [
-    { key: "role", idKey: "roleId", relatedTab: "Device Roles", labelKey: "connections.columns.role", icon: Cpu },
-    { key: "platform", idKey: "platformId", relatedTab: "Platforms", labelKey: "connections.columns.platform", icon: Layers },
-    { key: "cluster", idKey: "clusterId", relatedTab: "Clusters", labelKey: "connections.filtersPanel.cluster", icon: Layers },
-    { key: "region", idKey: "regionId", relatedTab: "Regions", labelKey: "connections.columns.region", icon: MapIcon },
-    { key: "site", idKey: "siteId", relatedTab: "Sites", labelKey: "connections.columns.site", icon: Building2 },
-    { key: "tenant", idKey: "tenantId", relatedTab: "Tenants", labelKey: "connections.columns.tenant", icon: Users },
-  ],
-};
-
-const HOST_DETAIL_OMIT_KEYS: ReadonlySet<keyof Resource> = new Set<keyof Resource>([
-  "role",
-  "platform",
-  "deviceType",
-  "region",
-  "site",
-  "tenant",
-  "cluster",
-  "primaryIp",
-]);
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value != null && typeof value === "object" && !Array.isArray(value);
 }
@@ -309,23 +267,31 @@ const TreeNodeInspector = ({
   stacked = false,
   width,
   onPlaybookQuickAction,
+  playbookPlacement = "inspector",
 }: Props) => {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const queryClient = useQueryClient();
-  const { can } = usePermissions();
-  // Hide the whole Quick Connect section (header included) from a
-  // READ-without-CONNECT role so it never reads as an empty/orphaned section.
-  // CONNECT is held by every seed role; this only affects custom roles.
-  const canConnect = can("CONNECT", "CONNECTION_TARGET");
-  const { expandedSections, toggleSection: toggleExpandedSection } = useInspectorSections();
+  const { can, scopeKey } = usePermissions();
+  const canUpdateInventory = can("UPDATE", "INVENTORY");
+  const canReadInventory = can("READ", "INVENTORY");
+  const canCreateInventory = can("CREATE", "INVENTORY");
+  const { expandedSections, toggleSection } = useInspectorSections();
+  const isHost = node.type === "host" && !!node.host;
+  const hostTargetKind = node.host?.targetKind;
+  const cardKind = hostTargetKind ?? "device";
+  const preference = useSetting(HOST_CARD_LAYOUT_KEYS[cardKind], DEFAULT_HOST_CARD_LAYOUT, {
+    enabled: isHost, normalize: normalizeHostCardLayout,
+  });
+  const layout = isHost ? preference.value : undefined;
+  const enabled = (key: string) => !layout || layout.sections.some((section) => section.id === key && section.enabled);
+  const sectionOpen = (key: string) => enabled(key) && expandedSections.includes(key);
+  const openRules = layout?.sections.filter((section) => section.enabled && expandedSections.includes(section.id))
+    .flatMap((section) => section.fields.filter((field) => field.visibility !== "hidden")) ?? [];
+  const openPlacementFields = new Set<string>(HOST_OVERVIEW_FIELDS[cardKind].map((field) => field.key));
+  const [layoutEditorOpen, setLayoutEditorOpen] = useState(false);
   const [showMetrics, setShowMetrics] = useState(false);
   const [hasConfiguredMetrics, setHasConfiguredMetrics] = useState(false);
-
-  const toggleSection = (key: string) => {
-    toggleExpandedSection(key);
-  };
 
   // Reset the metrics panel when the inspected node changes. Done during render
   // via a key sentinel (React's recommended alternative to a setState-in-effect)
@@ -336,44 +302,31 @@ const TreeNodeInspector = ({
     setPrevNodeKey(nodeKey);
     setHasConfiguredMetrics(false);
     setShowMetrics(false);
+    setLayoutEditorOpen(false);
   }
-  const detailsSectionOpen = expandedSections.includes("details");
-  const customFieldsSectionOpen = expandedSections.includes("custom-fields");
-  // Entity detail feeds only the Details and Custom fields bodies. Keep the
-  // request idle while both are collapsed; useQuery still exposes a cached
-  // detail for the header name without issuing a new request.
-  const detailsFetchEnabled = detailsSectionOpen || customFieldsSectionOpen;
+  const detailsSectionOpen = sectionOpen("details");
+  const customFieldsSectionOpen = sectionOpen("custom-fields") || openRules.some((rule) => rule.id.startsWith("custom:"));
+  const detailsFetchEnabled = canReadInventory && (detailsSectionOpen || customFieldsSectionOpen ||
+    (isHost && (layoutEditorOpen || openRules.some((rule) => !openPlacementFields.has(rule.id)))));
 
   const hosts = node.hosts || (node.host ? [node.host] : []);
-  const isHost = node.type === "host";
-  const headerIconHost =
-    node.type === "host"
-      ? node.host
-      : node.type === "role"
-        ? hosts.find((host) => host.roleIconDataUrl || host.roleIconName)
-        : undefined;
-  const headerFallbackIcon =
-    node.type === "host" && node.host
-      ? connectionTargetFallbackIcon(node.host)
-      : treeGroupIconFor(node.type as TreeGroupKey);
+  const roleIconHost = node.type === "role" ? hosts.find(host => host.roleIconDataUrl || host.roleIconName) : undefined;
 
   // ── Detail/contacts data layer ──
   // ConnectionTarget nodes fetch their device/VM detail by UUID (targetKind-
   // aware); group nodes resolve an entity UUID first (FK from a host, else
   // name→id from the cached list).
   const groupType = isHost ? null : (node.type as Exclude<typeof node.type, "host">);
-  const hostTargetKind = node.host?.targetKind;
   // Host detail entity is targetKind-aware: device → Devices/deviceId,
   // virtual_machine → Virtual Machines/vmId; the bare host id is a fallback.
   const hostEntity: InventoryEntityKey | null = isHost
-    ? hostTargetKind === "virtual_machine" ? "Virtual Machines" : "Devices"
+    ? hostDetailEntity(hostTargetKind)
     : null;
   const hostEntityId = isHost
     ? (hostTargetKind === "virtual_machine" ? node.host?.vmId : node.host?.deviceId) ?? node.host?.id
     : undefined;
 
-  const contactsSectionOpen =
-    expandedSections.includes("contacts") && entitySupportsContacts(node.type);
+  const contactsSectionOpen = sectionOpen("contacts") && entitySupportsContacts(node.type);
   const relationSections: Partial<Record<Exclude<TreeNodeType, "host">, string[]>> = {
     site: ["site-devices", "site-racks", "site-locations"],
     region: ["region-sites"],
@@ -381,10 +334,10 @@ const TreeNodeInspector = ({
     cluster: ["cluster-devices", "cluster-vms"],
   };
   const relationSectionOpen = groupType != null && (relationSections[groupType] ?? []).some((key) => expandedSections.includes(key));
-  const groupResolutionEnabled = !isHost;
   const groupFkFromHost = groupType
     ? hostGroupFk(hosts[0], groupType)
     : undefined;
+  const groupResolutionEnabled = !isHost && (canReadInventory || Boolean(groupFkFromHost && (canUpdateInventory || canCreateInventory)));
   const groupResolved = useResolvedGroupId(
     groupType ?? "site",
     node.name,
@@ -397,16 +350,16 @@ const TreeNodeInspector = ({
     : null;
   const detailEntity = isHost ? hostEntity : groupType ? GROUP_ENTITY[groupType] : null;
   const detailQuery = useEntityDetail(detailEntity, entityUuid, detailsFetchEnabled);
-  const detail = detailQuery.data?.resource;
+  const detail = canReadInventory && !detailQuery.isError ? detailQuery.data?.resource : undefined;
   const displayName = detail?.name || node.name;
-  const detailRaw = detailQuery.data?.raw;
+  const detailRaw = detail ? detailQuery.data?.raw : undefined;
   const customFieldEntityKind = customFieldRevealKindForEntity(detailEntity);
   const detailCustomFields = (detail as { customFields?: Record<string, unknown> | null } | undefined)?.customFields;
   const revealedCustomFieldsQuery = useQuery({
-    queryKey: ["inspector", "customFieldsReveal", customFieldEntityKind, entityUuid],
+    queryKey: ["inspector", "customFieldsReveal", customFieldEntityKind, entityUuid, scopeKey],
     queryFn: ({ signal }) => revealEntityCustomFields(customFieldEntityKind as CustomFieldEntityKind, entityUuid as string, signal),
     enabled:
-      customFieldsSectionOpen &&
+      canReadInventory && customFieldsSectionOpen &&
       Boolean(customFieldEntityKind) &&
       Boolean(entityUuid) &&
       hasCustomFieldPayload(detailRaw, detailCustomFields),
@@ -419,8 +372,8 @@ const TreeNodeInspector = ({
   );
   const customFields = useMemo(() => {
     if (!detail) return [];
-    return customFieldRows(mergedCustomFields.raw, mergedCustomFields.fallback);
-  }, [detail, mergedCustomFields]);
+    return customFieldRows(mergedCustomFields.raw, mergedCustomFields.fallback, isHost);
+  }, [detail, isHost, mergedCustomFields]);
   const detailsLoading = detailsFetchEnabled && (detailQuery.isLoading || groupResolved.loading);
   const detailsUnavailable =
     detailsFetchEnabled &&
@@ -428,57 +381,39 @@ const TreeNodeInspector = ({
     !detail &&
     !detailQuery.isLoading &&
     !groupResolved.loading;
-  const detailsHasRows = Boolean(detail && detailEntity && (
-    (isHost && Array.isArray(detailRaw?.collected_host_fields) && detailRaw.collected_host_fields.length > 0) ||
+  const detailsHasRows = !isHost && Boolean(detail && detailEntity && (
     (inventoryInspectorHasStatus(detailEntity) && detail.status) ||
     inventoryInspectorFields(detailEntity).some((field) =>
       !formatInventoryValue(detail[field.key]).isEmpty ||
       (field.idKey && !formatInventoryValue(detail[field.idKey]).isEmpty)) ||
-    (detailRaw && genericInspectorRows(detailRaw, curatedSnakeKeys(detailEntity, isHost)).some((row) => !row.isEmpty))
+    (detailRaw && genericInspectorRows(detailRaw, curatedSnakeKeys(detailEntity, false)).some((row) => !row.isEmpty))
   ));
   // While the body is unresolved show the expander so the lazy fetch can start.
   // Once a loaded detail proves it empty, the collapsed expander disappears
   // instead of remaining as a permanent empty section; an open body stays
   // visible so the user sees the result.
   const showDetailsSection =
-    Boolean(detailEntity && entityUuid) &&
-    (detailsSectionOpen || !detail || detailsHasRows);
+    canReadInventory && Boolean(detailEntity && entityUuid) &&
+    (isHost || detailsSectionOpen || !detail || detailsHasRows);
 
-  // The node's own inventory edit deep-link (secondary affordance on the header).
-  const selfHref = inventoryResourceHref(detailEntity ?? undefined, entityUuid);
   // Editing opens the canonical full-page inventory editor and returns to this
   // exact workspace URL; the inspector has no in-workspace edit overlay.
+  const returnTo = `${location.pathname}${location.search}${location.hash}`;
+  const detailRows = useDetailRows({
+    entity: detailEntity, detail, raw: detailRaw, host: isHost, omitKeys: isHost ? HOST_DETAIL_OMIT_KEYS : undefined,
+    enabled: detailsFetchEnabled && Boolean(detail), canRead: canReadInventory, returnTo, t,
+  });
   const openEdit = (entity: InventoryEntityKey, id: string) => {
-    const returnTo = `${location.pathname}${location.search}`;
     void navigate(inventoryResourceEditPath(entity, id, returnTo));
   };
-  const canUpdateInventory = can("UPDATE", "INVENTORY");
-  const canEditNode = Boolean(detailEntity) && Boolean(entityUuid) && canUpdateInventory;
   // Clicking a related-entity row navigates to that entity's canonical editor;
   // without UPDATE the rows keep their inventory deep-link.
   const onEditRelated = canUpdateInventory
     ? (entity: InventoryEntityKey, id: string) => openEdit(entity, id)
     : undefined;
-  // Shareable deep-link to this host in the connections workspace (selects +
-  // opens its inspector). Host nodes only; keyed on the ConnectionTarget id.
-  const hostLinkId = node.type === "host" ? node.host?.id : undefined;
-  const copyHostLink = hostLinkId
-    ? () => {
-        void writeBrowserClipboardText(connectionsHostUrl(hostLinkId)).then(
-          () => notify("success", t("connections.inspector.linkCopied")),
-          () => notifyClipboardWriteUnavailable(t),
-        );
-      }
-    : undefined;
-  const nodeTypeLabel =
-    node.type === "host"
-      ? t(`connections.filtersPanel.targetKinds.${hostTargetKind}`, { defaultValue: t("connections.filtersPanel.targetKind") })
-      : detailEntity
-        ? t(`inventory.resources.entities.${detailEntity}.one`, { defaultValue: node.type })
-        : node.type;
-  const subtitle = node.type === "host"
-    ? nodeTypeLabel
-    : `${nodeTypeLabel} · ${t("connections.hostsCount", { count: hosts.length })}`;
+  const groupLabel = groupType && detailEntity
+    ? t(`inventory.resources.entities.${detailEntity}.one`, { defaultValue: groupType })
+    : groupType;
 
   // Assignments and Contact records use distinct canonical editors.
   const contactTarget = attachTarget(node);
@@ -490,23 +425,24 @@ const TreeNodeInspector = ({
     count: contactsCount,
     countLoading: contactsCountLoading,
     error: contactsError,
-  } = useEntityContacts(contactObjectId, contactsSectionOpen, entitySupportsContacts(node.type));
-  const canAssignContact = can("CREATE", "INVENTORY") && Boolean(contactTarget?.objectType) && Boolean(contactObjectId);
-  const assignContact = () => {
-    if (!canAssignContact || !contactTarget || !contactObjectId) return;
-    const path = inventoryResourceNewPath("Contact Assignments", `${location.pathname}${location.search}`);
+  } = useEntityContacts(contactTarget?.objectType, canReadInventory && (enabled("contacts") || layout?.actions.includes("contacts")) ? contactObjectId : undefined,
+    canReadInventory && (contactsSectionOpen || Boolean(layout?.actions.includes("contacts"))));
+  const canAssignContact = canCreateInventory && Boolean(contactTarget?.objectType) && Boolean(contactObjectId);
+  const contactAssignmentPath = (back: string) => {
+    if (!canAssignContact || !contactTarget || !contactObjectId) return undefined;
+    const path = inventoryResourceNewPath("Contact Assignments", back);
     const params = new URLSearchParams({ object_type: contactTarget.objectType, object_id: contactObjectId });
-    void navigate(`${path}&${params}`);
+    return `${path}&${params}`;
   };
+  const contactAssignmentHref = contactAssignmentPath(returnTo);
 
   // ── Relations registry data layer ──
   // A fixed superset of relation hooks is called UNCONDITIONALLY (rules-of-hooks)
   // — each is `enabled`-gated on its section being expanded AND the parent UUID
   // being resolved, so a hook only fetches for the node type that renders it.
-  const sectionOpen = (key: string) => expandedSections.includes(key);
   // Interfaces and their addresses share the expanded interfaces section.
-  const networkEager = isHost && sectionOpen("interfaces");
-  const network = useHostNetworkInterfaces(hostTargetKind, hostEntityId, networkEager);
+  const networkEager = canReadInventory && isHost && (sectionOpen("interfaces") || sectionOpen("ip-addresses-other"));
+  const network = useHostNetworkInterfaces(hostTargetKind, canReadInventory ? hostEntityId : undefined, networkEager);
   // Orphan IP addresses: grouped under an interface id that is NOT in the host's
   // interface list (e.g. an interface filtered out or not yet loaded). The nested
   // Interfaces section renders each interface's own IPs inline; these leftovers get
@@ -522,25 +458,58 @@ const TreeNodeInspector = ({
     return orphans;
   }, [network.interfaces, network.addressesByInterfaceId]);
 
-  const siteId = groupType === "site" ? entityUuid : undefined;
-  const regionId = groupType === "region" ? entityUuid : undefined;
-  const tenantId = groupType === "tenant" ? entityUuid : undefined;
-  const clusterId = groupType === "cluster" ? entityUuid : undefined;
+  const siteId = canReadInventory && groupType === "site" ? entityUuid : undefined;
+  const regionId = canReadInventory && groupType === "region" ? entityUuid : undefined;
+  const tenantId = canReadInventory && groupType === "tenant" ? entityUuid : undefined;
+  const clusterId = canReadInventory && groupType === "cluster" ? entityUuid : undefined;
 
   // Relation rows are loaded only when their section is expanded.
-  const siteDevices = useSiteDevices(siteId, sectionOpen("site-devices"), Boolean(siteId));
-  const siteRacks = useSiteRacks(siteId, sectionOpen("site-racks"), Boolean(siteId));
-  const siteLocations = useSiteLocations(siteId, sectionOpen("site-locations"), Boolean(siteId));
-  const regionSites = useRegionSites(regionId, sectionOpen("region-sites"), Boolean(regionId));
-  const tenantDevices = useTenantDevices(tenantId, sectionOpen("tenant-devices"), Boolean(tenantId));
-  const tenantVms = useTenantVms(tenantId, sectionOpen("tenant-vms"), Boolean(tenantId));
-  const clusterDevices = useClusterDevices(clusterId, sectionOpen("cluster-devices"), Boolean(clusterId));
-  const clusterVms = useClusterVms(clusterId, sectionOpen("cluster-vms"), Boolean(clusterId));
+  const siteDevices = useInspectorRelation("site-devices", siteId, sectionOpen("site-devices"));
+  const siteRacks = useInspectorRelation("site-racks", siteId, sectionOpen("site-racks"));
+  const siteLocations = useInspectorRelation("site-locations", siteId, sectionOpen("site-locations"));
+  const regionSites = useInspectorRelation("region-sites", regionId, sectionOpen("region-sites"));
+  const tenantDevices = useInspectorRelation("tenant-devices", tenantId, sectionOpen("tenant-devices"));
+  const tenantVms = useInspectorRelation("tenant-vms", tenantId, sectionOpen("tenant-vms"));
+  const clusterDevices = useInspectorRelation("cluster-devices", clusterId, sectionOpen("cluster-devices"));
+  const clusterVms = useInspectorRelation("cluster-vms", clusterId, sectionOpen("cluster-vms"));
 
-  const groupMetaEntries = node.type === "host" ? [] : Object.entries(node.meta ?? {});
-  const showOverviewSection = (node.type === "host" && Boolean(node.host)) || groupMetaEntries.length > 0;
+  const groupMetaEntries = isHost ? [] : Object.entries(node.meta ?? {}).filter(([, value]) => value.trim());
+  const showOverviewSection = isHost || groupMetaEntries.length > 0;
+  const hostFields = node.host ? [
+    ...hostOverviewRows(node.host, canReadInventory, returnTo, t),
+    ...(detail ? [hostPrimaryIpRow(detail, returnTo, t), ...detailRows] : []),
+    ...customFields.map((row): DisplayRow => ({
+      id: hostCustomFieldId(row.key), section: "custom-fields", label: row.label, value: row.value, kind: "scalar", isEmpty: !row.value.trim(),
+    })),
+  ] : [];
+  const fieldsForEditor = layoutEditorOpen
+    ? [...new Map([...hostFields, ...hostCardFieldDefinitions(cardKind, t)].map(({ id, label, section }) =>
+      [id, { id, label, section }] as const)).values()]
+    : [];
+  const hostSectionFields = (key: string) => {
+    const section = layout?.sections.find((item) => item.id === key);
+    if (!layout || !section?.enabled || !sectionOpen(key)) return null;
+    const rows = hostCardFieldsInSection(layout, section, hostFields).filter(({ field, visibility }) => visibility === "always" || !field.isEmpty);
+    const needsDetails = canReadInventory && (key === "details" || key === "custom-fields" ||
+      section.fields.some((rule) => rule.visibility !== "hidden" && !openPlacementFields.has(rule.id)));
+    if (needsDetails && detailsLoading) return <LoadingRow t={t} />;
+    if (needsDetails && detailsUnavailable) return (
+      <div role="alert" className="flex flex-wrap items-center gap-2">
+        <MutedRow text={t("hostCardLayout.detailsLoadFailed")} />
+        <Button type="button" size="sm" variant="outline" onClick={() => void detailQuery.refetch()}>{t("retry")}</Button>
+      </div>
+    );
+    const collected = key === "details" && Array.isArray(detailRaw?.collected_host_fields) && detailRaw.collected_host_fields.length > 0;
+    return (
+      <>
+        {rows.map(({ field, visibility }) => renderDisplayRow(field, t, visibility === "always"))}
+        {collected && <CollectedHostFields value={detailRaw?.collected_host_fields} />}
+        {rows.length === 0 && !collected && <MutedRow text={t("hostCardLayout.noFields")} />}
+      </>
+    );
+  };
 
-  // Interface entity for the host interfaces section + add dialog.
+  // Interface entity for the host interfaces section.
   const interfaceEntity: InventoryEntityKey =
     hostTargetKind === "virtual_machine" ? "VM Interfaces" : "Interfaces";
   const interfacesTitle =
@@ -561,114 +530,40 @@ const TreeNodeInspector = ({
       >
       {/* Identity shares the scroll viewport so long names cannot displace details. */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-      <div className="shrink-0 border-b border-border bg-muted/40 p-3">
-        <div className="group/inspector-row flex items-center justify-between">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="h-9 w-9 rounded-md surface-inset flex items-center justify-center shrink-0">
-              <EntityIcon
-                fallback={headerFallbackIcon}
-                iconName={headerIconHost?.roleIconName}
-                customDataUrl={headerIconHost?.roleIconDataUrl}
-                className="h-3.5 w-3.5 text-primary"
-                iconClassName="h-3.5 w-3.5"
-              />
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1 min-w-0">
-                {canEditNode ? (
-                  // Primary header action: navigate to the canonical full-page
-                  // inventory editor for this node.
-                  <Hint content={t("connections.inspector.openEdit")}><button
-                    type="button"
-                    onClick={() => detailEntity && entityUuid && openEdit(detailEntity, entityUuid)}
-                    className="group/edit flex min-w-0 items-center gap-1 text-left text-sm font-semibold text-foreground hover:text-primary"
-                  >
-                    <span className="[overflow-wrap:anywhere] group-hover/edit:underline">{displayName}</span>
-                    <Pencil className="size-4 shrink-0 [@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/inspector-row:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/inspector-row:opacity-100" aria-hidden="true" />
-                  </button></Hint>
-                ) : selfHref ? (
-                  <Hint content={t("connections.inspector.openInInventory")}><Link
-                    to={selfHref}
-                    className="block text-sm font-semibold text-foreground [overflow-wrap:anywhere] hover:text-primary hover:underline"
-                  >
-                    {displayName}
-                  </Link></Hint>
-                ) : (
-                  <h2 className="text-sm font-semibold text-foreground [overflow-wrap:anywhere]">{displayName}</h2>
-                )}
-                {/* Secondary affordance: keep the inventory deep-link available as
-                    a small icon when the primary click edits in-workspace. */}
-                {canEditNode && selfHref && (
-                  <InspectorAction asChild label={t("connections.inspector.openInInventory")}>
-                    <Link to={selfHref}><ExternalLink aria-hidden="true" /></Link>
-                  </InspectorAction>
-                )}
-                {/* Shareable workspace deep-link to this host. */}
-                {copyHostLink && (
-                  <InspectorAction onClick={copyHostLink} label={t("connections.inspector.copyLink")}>
-                    <Link2 aria-hidden="true" />
-                  </InspectorAction>
-                )}
-              </div>
-              <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{subtitle}</p>
-            </div>
-          </div>
-          {canAssignContact && (
-            <RowActions label={t("actions")}>
-              <DropdownMenuItem onSelect={assignContact}>{t("connections.inspector.assignContact")}</DropdownMenuItem>
-            </RowActions>
-          )}
-          <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={onClose} aria-label={t("close")}>
-            <X className="h-4 w-4" />
-          </Button>
-        </div>
-      </div>
+      <InspectorHeader
+        name={displayName}
+        host={isHost ? node.host : undefined}
+        group={groupType ? {
+          label: `${groupLabel} · ${t("connections.hostsCount", { count: hosts.length })}`,
+          icon: { fallback: treeGroupIconFor(groupType), iconName: roleIconHost?.roleIconName, customDataUrl: roleIconHost?.roleIconDataUrl },
+        } : undefined}
+        entity={detailEntity}
+        entityId={entityUuid}
+        onClose={onClose}
+        onConnect={onConnect}
+        onOpenAdHoc={onOpenAdHoc}
+        connectExpanded={expandedSections.includes("connect")}
+        onToggleConnect={() => toggleSection("connect")}
+        settingsAction={isHost ? <HostCardLayoutDialog
+          key={nodeKey} kind={cardKind} fields={fieldsForEditor} open={layoutEditorOpen}
+          onOpenChange={setLayoutEditorOpen} preference={preference}
+        /> : undefined}
+      />
 
-      <div>
-        {/* ConnectionTarget-specific: anti-SSRF binding warning — surfaced prominently
-            because connect will be rejected by the backend for these hosts. */}
-        {node.type === "host" && node.host?.addressBound === false && (
-          <div className="m-3 flex items-start gap-2 rounded-md border border-status-warning/30 bg-status-warning/10 px-2.5 py-2 text-xs leading-snug text-status-warning">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-px" />
-            <span>{t("connections.noBoundAddress")}</span>
-          </div>
-        )}
+      {layout && hostEntity && entityUuid && <HostCardQuickActions
+        key={nodeKey} actions={layout.actions} entity={hostDetailEntity(cardKind)} entityId={entityUuid} name={displayName}
+        contacts={{ contacts, loading: contactsLoading, count: contactsCount, countLoading: contactsCountLoading, error: contactsError }}
+        canRead={canReadInventory} canUpdate={canUpdateInventory} assignContact={contactAssignmentPath}
+      />}
 
-        {/* ConnectionTarget-specific: Quick Connect */}
-        {node.type === "host" && node.host && onConnect && canConnect && (
-          <Section
-            title={t("connections.inspector.openConnection")}
-            icon={Terminal}
-            sectionKey="connect"
-            expanded={expandedSections}
-            onToggle={toggleSection}
-            // Warm only the host whose Connect header the user is targeting;
-            // ConnectButtons then reuses this shared cache entry.
-            onIntent={() => {
-              if (node.host) void prefetchConnectionLaunchOptions(queryClient, node.host.id);
-            }}
-          >
-            <ConnectButtons host={node.host} onConnect={onConnect} onOpenAdHoc={onOpenAdHoc} />
-          </Section>
-        )}
-
-        {node.type === "host" && node.host && onPlaybookQuickAction && (
-          <Section title={t("playbooks.inspector.title")} icon={ClipboardList} sectionKey="playbooks" expanded={expandedSections} onToggle={toggleSection}>
-            <HostPlaybooksPreviewSection
-              host={node.host}
-              layout="buttons"
-              onLaunch={onPlaybookQuickAction ? (item) => { if (node.host) onPlaybookQuickAction(node.host, item); } : undefined}
-            />
-          </Section>
-        )}
-
+      <InspectorSections layout={layout}>
         {/* Overview: synchronous host data only. Group nodes no longer render
             self/aggregate rows; entity facts live in the metadata-driven
             Details section. */}
         {showOverviewSection && (
-          <Section title={t("connections.inspector.info")} icon={Cpu} sectionKey="overview" expanded={expandedSections} onToggle={toggleSection}>
+          <Section title={isHost ? t("connections.inspector.placementAndRole", { defaultValue: "Placement and role" }) : t("connections.inspector.info")} icon={Cpu} sectionKey="overview" expanded={expandedSections} onToggle={toggleSection}>
             {node.type === "host" && node.host ? (
-              <HostOverview host={node.host} onEdit={onEditRelated} t={t} />
+              hostSectionFields("overview")
             ) : (
               <>
                 {groupMetaEntries.map(([k, v]) => (
@@ -681,24 +576,18 @@ const TreeNodeInspector = ({
 
         {/* Details: the entity's own fields, fetched lazily by UUID. */}
         {showDetailsSection && (
-          <Section title={t("connections.inspector.details")} icon={Info} sectionKey="details" expanded={expandedSections} onToggle={toggleSection}>
+          <Section title={isHost ? t("connections.inspector.properties", { defaultValue: "Properties" }) : t("connections.inspector.details")} icon={Info} sectionKey="details" expanded={expandedSections} onToggle={toggleSection}>
             {detailsLoading ? (
               <LoadingRow t={t} />
-            ) : isHost ? (
-              detail ? (
-                <><HostDetailFields targetKind={hostTargetKind} detail={detail} raw={detailRaw} onEdit={onEditRelated} t={t} /><CollectedHostFields value={detailRaw?.collected_host_fields} /></>
-              ) : (
-                <MutedRow text={t("connections.inspector.detailsUnavailable")} />
-              )
-            ) : detail ? (
-              <GroupDetailFields entity={detailEntity as InventoryEntityKey} detail={detail} raw={detailRaw} onEdit={onEditRelated} t={t} />
+            ) : isHost ? hostSectionFields("details") : detail ? (
+              detailRows.filter((row) => !row.isEmpty).map((row) => renderDisplayRow(row, t))
             ) : (
               <MutedRow text={t("connections.inspector.detailsUnavailable")} />
             )}
           </Section>
         )}
 
-        {(customFields.length > 0 || !detail) && detailEntity && (
+        {canReadInventory && (isHost || customFields.length > 0 || !detail) && detailEntity && (
           <Section
             title={t("customFields.entity.section")}
             icon={Tag}
@@ -706,7 +595,7 @@ const TreeNodeInspector = ({
             expanded={expandedSections}
             onToggle={toggleSection}
           >
-            {detailsLoading ? <LoadingRow t={t} /> : detailsUnavailable ? (
+            {isHost ? hostSectionFields("custom-fields") : detailsLoading ? <LoadingRow t={t} /> : detailsUnavailable ? (
               <MutedRow text={t("connections.inspector.detailsUnavailable")} />
             ) : <CustomFieldRows rows={customFields} />}
           </Section>
@@ -714,31 +603,31 @@ const TreeNodeInspector = ({
 
         {/* Config context — rendered, inheritance-resolved (devices/VMs only).
             Collapsed by default so it only fetches when opened. */}
-        {(detailEntity === "Devices" || detailEntity === "Virtual Machines") && entityUuid && (
+        {(canReadInventory || canUpdateInventory) && (detailEntity === "Devices" || detailEntity === "Virtual Machines") && entityUuid && (
           <Section
             title={t("configContexts.rendered.section")}
             icon={Layers}
             sectionKey="config-context"
             expanded={expandedSections}
             onToggle={toggleSection}
-          >
-            <RenderedConfigContextPanel
+           >
+            {canUpdateInventory && (
+              <SectionAction href={inventoryResourceEditPath(detailEntity, entityUuid, returnTo, "local-context")} label={t("connections.inspector.editLocalContext")} />
+            )}
+            {canReadInventory && <RenderedConfigContextPanel
               kind={detailEntity === "Virtual Machines" ? "virtual-machine" : "device"}
               entityId={entityUuid}
               showHeader={false}
-            />
+            />}
           </Section>
         )}
 
-        {/* Relations registry — standardised RelatedEntitySection per node type,
-            rendered below the node's own full fields. Contacts (all contactable
-            nodes) and host Interfaces have a working "+"; every parent-scoped
-            list is read-only (no quick-create dialog). */}
+        {/* Related collections are shown below the object's own fields. */}
 
         {/* Host (device/VM): nested Interfaces (each expands to its own IP
             addresses, mirroring the edit form) → optional orphan IP group →
             Contacts. */}
-        {isHost && (
+        {isHost && (canReadInventory || canUpdateInventory) && (
           <>
             <RelatedEntitySection
               title={interfacesTitle}
@@ -746,17 +635,20 @@ const TreeNodeInspector = ({
               sectionKey="interfaces"
               expandedSections={expandedSections}
               onToggle={toggleSection}
-              items={network.interfaces}
+              items={canReadInventory ? network.interfaces : []}
               loading={network.loading}
+              error={network.error}
               count={network.interfacesLoaded ? network.interfaces.length : undefined}
               countLoading={networkEager && !network.interfacesLoaded}
-              renderRow={interfaceRow(interfaceEntity, network.addressesByInterfaceId, onEditRelated, t)}
+              renderRow={interfaceRow(interfaceEntity, network.addressesByInterfaceId, onEditRelated, returnTo, t)}
+              sectionAction={canUpdateInventory && hostEntity && hostEntityId ? { href: inventoryResourceEditPath(hostEntity, hostEntityId, returnTo, "interfaces"), label: t("connections.inspector.manageInterfaces") } : undefined}
               emptyText={t("connections.inspector.relations.noInterfaces")}
+              keepEmpty
               t={t}
             />
             {/* Orphan IPs (interface id not in the interface list) keep a small
                 fallback group so they are never silently dropped. */}
-            {orphanIpAddresses.length > 0 && (
+            {canReadInventory && (orphanIpAddresses.length > 0 || (!enabled("interfaces") && enabled("ip-addresses-other"))) && (
               <RelatedEntitySection
                 title={t("connections.inspector.relations.otherIpAddresses")}
                 icon={Network}
@@ -765,10 +657,12 @@ const TreeNodeInspector = ({
                 onToggle={toggleSection}
                 items={orphanIpAddresses}
                 loading={network.loading}
+                error={network.error}
                 count={orphanIpAddresses.length}
                 countLoading={networkEager && !network.addressesLoaded}
-                renderRow={ipAddressRow(onEditRelated, t)}
+                renderRow={ipAddressRow(onEditRelated, returnTo, t)}
                 emptyText={t("connections.inspector.relations.noIpAddresses")}
+                keepEmpty={!enabled("interfaces")}
                 t={t}
               />
             )}
@@ -776,7 +670,7 @@ const TreeNodeInspector = ({
         )}
 
         {/* Site: Devices → Racks → Locations (read-only lists). */}
-        {groupType === "site" && (
+        {canReadInventory && groupType === "site" && (
           <>
             <RelatedEntitySection
               title={t("connections.inspector.relations.devices")}
@@ -789,7 +683,7 @@ const TreeNodeInspector = ({
               error={siteDevices.error ?? relationIdentityError}
               count={siteDevices.count}
               countLoading={siteDevices.countLoading}
-              renderRow={deviceRow(onEditRelated, t)}
+              renderRow={deviceRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noDevices")}
               t={t}
             />
@@ -804,7 +698,7 @@ const TreeNodeInspector = ({
               error={siteRacks.error ?? relationIdentityError}
               count={siteRacks.count}
               countLoading={siteRacks.countLoading}
-              renderRow={rackRow(onEditRelated, t)}
+              renderRow={rackRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noRacks")}
               t={t}
             />
@@ -819,7 +713,7 @@ const TreeNodeInspector = ({
               error={siteLocations.error ?? relationIdentityError}
               count={siteLocations.count}
               countLoading={siteLocations.countLoading}
-              renderRow={locationRow(onEditRelated, t)}
+              renderRow={locationRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noLocations")}
               t={t}
             />
@@ -827,7 +721,7 @@ const TreeNodeInspector = ({
         )}
 
         {/* Region: Sites (read-only list). */}
-        {groupType === "region" && (
+        {canReadInventory && groupType === "region" && (
           <RelatedEntitySection
             title={t("connections.inspector.relations.sites")}
             icon={Building2}
@@ -839,14 +733,14 @@ const TreeNodeInspector = ({
             error={regionSites.error ?? relationIdentityError}
             count={regionSites.count}
             countLoading={regionSites.countLoading}
-            renderRow={siteRow(onEditRelated, t)}
+            renderRow={siteRow(onEditRelated, returnTo, t)}
             emptyText={t("connections.inspector.relations.noSites")}
             t={t}
           />
         )}
 
         {/* Tenant: Devices → Virtual Machines (read-only lists). */}
-        {groupType === "tenant" && (
+        {canReadInventory && groupType === "tenant" && (
           <>
             <RelatedEntitySection
               title={t("connections.inspector.relations.devices")}
@@ -859,7 +753,7 @@ const TreeNodeInspector = ({
               error={tenantDevices.error ?? relationIdentityError}
               count={tenantDevices.count}
               countLoading={tenantDevices.countLoading}
-              renderRow={deviceRow(onEditRelated, t)}
+              renderRow={deviceRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noDevices")}
               t={t}
             />
@@ -874,7 +768,7 @@ const TreeNodeInspector = ({
               error={tenantVms.error ?? relationIdentityError}
               count={tenantVms.count}
               countLoading={tenantVms.countLoading}
-              renderRow={vmRow(onEditRelated, t)}
+              renderRow={vmRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noVirtualMachines")}
               t={t}
             />
@@ -882,7 +776,7 @@ const TreeNodeInspector = ({
         )}
 
         {/* Cluster: Devices → Virtual Machines (read-only lists). */}
-        {groupType === "cluster" && (
+        {canReadInventory && groupType === "cluster" && (
           <>
             <RelatedEntitySection
               title={t("connections.inspector.relations.devices")}
@@ -895,7 +789,7 @@ const TreeNodeInspector = ({
               error={clusterDevices.error ?? relationIdentityError}
               count={clusterDevices.count}
               countLoading={clusterDevices.countLoading}
-              renderRow={deviceRow(onEditRelated, t)}
+              renderRow={deviceRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noDevices")}
               t={t}
             />
@@ -910,7 +804,7 @@ const TreeNodeInspector = ({
               error={clusterVms.error ?? relationIdentityError}
               count={clusterVms.count}
               countLoading={clusterVms.countLoading}
-              renderRow={vmRow(onEditRelated, t)}
+              renderRow={vmRow(onEditRelated, returnTo, t)}
               emptyText={t("connections.inspector.relations.noVirtualMachines")}
               t={t}
             />
@@ -918,24 +812,30 @@ const TreeNodeInspector = ({
         )}
 
         {/* The row opens Contact; its menu also opens the assignment editor. */}
-        {entitySupportsContacts(node.type) && (
+        {(canReadInventory || canAssignContact) && entitySupportsContacts(node.type) && (
           <RelatedEntitySection
             title={t("connections.inspector.relations.contacts")}
             icon={ContactIcon}
             sectionKey="contacts"
             expandedSections={expandedSections}
             onToggle={toggleSection}
-            items={contacts}
+            items={canReadInventory ? contacts : []}
             count={contactsCount}
             countLoading={contactsCountLoading}
             loading={contactsLoading || (!entityUuid && groupResolved.loading)}
             error={contactsError}
-            renderRow={contactRow(onEditRelated, t)}
+            renderRow={contactRow(onEditRelated, returnTo, t)}
+            sectionAction={contactAssignmentHref ? { href: contactAssignmentHref, label: t("connections.inspector.assignContact") } : undefined}
             emptyText={t("connections.inspector.relations.noContacts")}
+            keepEmpty={isHost}
             t={t}
           />
         )}
 
+        {node.type === "host" && node.host && onPlaybookQuickAction && (
+          <HostPlaybookActionsSection key="playbooks" targetId={node.host.id} placement={playbookPlacement} expanded={expandedSections} onToggle={toggleSection}
+            onLaunch={(item, opener) => { if (node.host) onPlaybookQuickAction(node.host, item, () => opener); }} />
+        )}
         {node.type === "host" && node.host && (
           <Section title={t("observability.selectedMetrics")} icon={Gauge} sectionKey="metrics" expanded={expandedSections} onToggle={toggleSection}>
             <HostAlertList entry={monitoringEntry} />
@@ -943,28 +843,26 @@ const TreeNodeInspector = ({
               host={node.host}
               kind={node.host.targetKind === "virtual_machine" ? "vm" : "device"}
               onConfiguredMetricsChange={setHasConfiguredMetrics}
+              emptyLabel={t("hostCardLayout.noMetrics")}
             />
+            {hasConfiguredMetrics && (
+              <Button type="button" size="sm" variant="outline" onClick={() => setShowMetrics(true)}>
+                {t("connections.inspector.viewMetrics")}
+              </Button>
+            )}
           </Section>
         )}
-      </div>
+        {node.type === "host" && node.host && (
+          <HostActivitySection key="activity" hostId={node.host.id} expanded={expandedSections} onToggle={toggleSection} />
+        )}
+        {layout?.sections.map(({ id, title }) => title && !isHostCardSectionId(id) && (
+          <Section key={id} title={title} icon={Info} sectionKey={id} expanded={expandedSections} onToggle={toggleSection}>
+            {hostSectionFields(id)}
+          </Section>
+        ))}
+      </InspectorSections>
 
       </div>
-      {/* CCTV devices open their console from the connect panel (the `CCTV`
-          launch button), like SSH/RDP/VNC — no separate footer entry, so the
-          device has one consistent open flow. */}
-      {node.type === "host" && node.host && hasConfiguredMetrics && (
-        <div className="flex gap-1 border-t border-border/30 p-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-9 flex-1 gap-2 text-sm"
-            onClick={() => setShowMetrics(true)}
-          >
-            <Gauge className="h-3 w-3" />
-            {t("observability.metrics")}
-          </Button>
-        </div>
-      )}
       </section>
 
       {node.type === "host" && node.host && hasConfiguredMetrics && (
@@ -988,9 +886,21 @@ function inspectorFieldHelp(t: Translate, key: string): string | undefined {
  * `<Section …>`. */
 const Section = InspectorSection;
 
+function InspectorSections({ layout, children }: { layout?: HostCardLayout; children: ReactNode }) {
+  if (!layout) return <div>{children}</div>;
+  const sections = new Map<string, ReactNode>();
+  const collect = (nodes: ReactNode) => Children.forEach(nodes, (node) => {
+    if (!isValidElement<{ sectionKey?: string; children?: ReactNode }>(node)) return;
+    if (node.type === Fragment) collect(node.props.children);
+    else if (node.props.sectionKey || node.key) sections.set(node.props.sectionKey ?? String(node.key), node);
+  });
+  collect(children);
+  return <div>{layout.sections.map(({ id, enabled }) => enabled && <Fragment key={id}>{sections.get(id)}</Fragment>)}</div>;
+}
+
 /** Multiline long-text row (textarea fields) with a show all / hide toggle. */
 const ExpandableTextRow = ({ icon: Icon, label, help, value, t }: {
-  icon: React.ElementType; label: string; help?: string; value: string; t: Translate;
+  icon?: React.ElementType; label: string; help?: string; value: string; t: Translate;
 }) => {
   const [expanded, setExpanded] = useState(false);
   const isLong = value.length > 120 || value.includes("\n");
@@ -1029,13 +939,6 @@ const MutedRow = ({ text }: { text: string }) => (
   <p className="text-xs text-muted-foreground py-0.5">{text}</p>
 );
 
-function notifyClipboardWriteUnavailable(t: Translate) {
-  notify("warning", t("connections.clipboard.receiveUnavailable"), {
-    description: t("connections.clipboard.receiveFailedDescription"),
-    source: "connections",
-  });
-}
-
 const CustomFieldRows = ({ rows }: { rows: CustomFieldRow[] }) => (
   <div className="space-y-0.5">
     {rows.map((row) => (
@@ -1069,7 +972,7 @@ const statusLabel = (t: Translate, status?: string): string | undefined =>
 /** Without an edit handler, rows retain their read-only inventory links. */
 type OnEditRow = ((entity: InventoryEntityKey, id: string) => void) | undefined;
 
-const contactRow = (onEdit: OnEditRow, t: Translate) => (c: InspectorContact) => {
+const contactRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (c: InspectorContact) => {
   const contactId = c.contactId;
   return (
     <div key={c.id} className="flex items-start gap-1">
@@ -1079,7 +982,7 @@ const contactRow = (onEdit: OnEditRow, t: Translate) => (c: InspectorContact) =>
           label={c.name}
           secondary1={c.role}
           secondary2={c.priority ? `P${c.priority}` : undefined}
-          href={inventoryResourceHref("Contacts", contactId)}
+          href={inventoryResourceDetailHref("Contacts", contactId, returnTo)}
           onActivate={onEdit && contactId ? () => onEdit("Contacts", contactId) : undefined}
           linkScope="label"
           ariaLabel={`${t("connections.inspector.relations.contacts")}: ${c.name}`}
@@ -1151,6 +1054,7 @@ const interfaceRow = (
   entity: InventoryEntityKey,
   addressesByInterfaceId: Map<string, Resource[]>,
   onEdit: OnEditRow,
+  returnTo: string,
   t: Translate,
 ) => (iface: Resource) => (
   <InterfaceRow
@@ -1159,6 +1063,7 @@ const interfaceRow = (
     iface={iface}
     addresses={addressesByInterfaceId.get(iface.id) ?? []}
     onEdit={onEdit}
+    returnTo={returnTo}
     t={t}
   />
 );
@@ -1169,11 +1074,12 @@ const interfaceRow = (
  * own IP addresses indented beneath it — mirroring the edit form's nested layout.
  * An interface with no IPs renders no chevron (nothing to expand).
  */
-const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
+const InterfaceRow = ({ entity, iface, addresses, onEdit, returnTo, t }: {
   entity: InventoryEntityKey;
   iface: Resource;
   addresses: Resource[];
   onEdit: OnEditRow;
+  returnTo: string;
   t: Translate;
 }) => {
   const [expanded, setExpanded] = useState(false);
@@ -1190,7 +1096,7 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
     .join(" · ");
 
   return (
-    <div className="border-b border-border/10 last:border-0">
+    <div className="border-b border-border/10 py-1 last:border-0">
       <div className="flex min-w-0 items-center gap-1">
         {hasAddresses ? (
           <Hint content={
@@ -1200,7 +1106,7 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
             }><button
             type="button"
             onClick={() => setExpanded((v) => !v)}
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring pointer-coarse:size-11"
             aria-expanded={expanded}
             aria-label={
               expanded
@@ -1218,7 +1124,7 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
             icon={Network}
             label={iface.name}
             secondary1={secondary || undefined}
-            href={inventoryResourceHref(entity, iface.id)}
+            href={inventoryResourceDetailHref(entity, iface.id, returnTo)}
             onActivate={onEdit ? () => onEdit(entity, iface.id) : undefined}
             linkScope="label"
             ariaLabel={`${iface.name}`}
@@ -1227,196 +1133,136 @@ const InterfaceRow = ({ entity, iface, addresses, onEdit, t }: {
         <CollectedPresenceIndicator presence={iface.collectedPresence} />
       </div>
       {hasAddresses && expanded && (
-        <div className="ml-6 border-l border-border/20 pl-2">
-          {addresses.map((addr) => ipAddressRow(onEdit, t)(addr))}
+        <div className="ml-6 border-l border-border/20 pl-2 pointer-coarse:ml-11">
+          {addresses.map((addr) => ipAddressRow(onEdit, returnTo, t)(addr))}
         </div>
       )}
     </div>
   );
 };
 
-const ipAddressRow = (onEdit: OnEditRow, t: Translate) => (addr: Resource) => (
+const ipAddressRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (addr: Resource) => (
   <RelatedEntityRow
     key={addr.id}
     icon={Network}
     label={addr.prefix ?? addr.primaryIp ?? addr.name}
     secondary1={statusLabel(t, addr.status)}
-    href={inventoryResourceHref("IP Addresses", addr.id)}
+    href={inventoryResourceDetailHref("IP Addresses", addr.id, returnTo)}
     onActivate={onEdit ? () => onEdit("IP Addresses", addr.id) : undefined}
   />
 );
 
-const deviceRow = (onEdit: OnEditRow, t: Translate) => (d: Resource) => (
+const deviceRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (d: Resource) => (
   <RelatedEntityRow
     key={d.id}
     icon={Server}
     label={d.name}
     secondary1={d.role ?? d.deviceType ?? undefined}
     secondary2={statusLabel(t, d.status)}
-    href={inventoryResourceHref("Devices", d.id)}
+    href={inventoryResourceDetailHref("Devices", d.id, returnTo)}
     onActivate={onEdit ? () => onEdit("Devices", d.id) : undefined}
   />
 );
 
-const vmRow = (onEdit: OnEditRow, t: Translate) => (vm: Resource) => (
+const vmRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (vm: Resource) => (
   <RelatedEntityRow
     key={vm.id}
     icon={Cpu}
     label={vm.name}
     secondary1={vm.role ?? undefined}
     secondary2={statusLabel(t, vm.status)}
-    href={inventoryResourceHref("Virtual Machines", vm.id)}
+    href={inventoryResourceDetailHref("Virtual Machines", vm.id, returnTo)}
     onActivate={onEdit ? () => onEdit("Virtual Machines", vm.id) : undefined}
   />
 );
 
-const rackRow = (onEdit: OnEditRow, t: Translate) => (rack: Resource) => (
+const rackRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (rack: Resource) => (
   <RelatedEntityRow
     key={rack.id}
     icon={HardDrive}
     label={rack.name}
     secondary1={rack.role ?? undefined}
     secondary2={statusLabel(t, rack.status)}
-    href={inventoryResourceHref("Racks", rack.id)}
+    href={inventoryResourceDetailHref("Racks", rack.id, returnTo)}
     onActivate={onEdit ? () => onEdit("Racks", rack.id) : undefined}
   />
 );
 
-const locationRow = (onEdit: OnEditRow, t: Translate) => (loc: Resource) => (
+const locationRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (loc: Resource) => (
   <RelatedEntityRow
     key={loc.id}
     icon={MapIcon}
     label={loc.name}
     secondary1={statusLabel(t, loc.status)}
-    href={inventoryResourceHref("Locations", loc.id)}
+    href={inventoryResourceDetailHref("Locations", loc.id, returnTo)}
     onActivate={onEdit ? () => onEdit("Locations", loc.id) : undefined}
   />
 );
 
-const siteRow = (onEdit: OnEditRow, t: Translate) => (site: Resource) => (
+const siteRow = (onEdit: OnEditRow, returnTo: string, t: Translate) => (site: Resource) => (
   <RelatedEntityRow
     key={site.id}
     icon={Building2}
     label={site.name}
     secondary1={site.region ?? undefined}
     secondary2={statusLabel(t, site.status)}
-    href={inventoryResourceHref("Sites", site.id)}
+    href={inventoryResourceDetailHref("Sites", site.id, returnTo)}
     onActivate={onEdit ? () => onEdit("Sites", site.id) : undefined}
   />
 );
 
-function hostDetailEntity(
-  targetKind: ConnectionTarget["targetKind"] | undefined,
-): InventoryEntityKey {
-  return targetKind === "virtual_machine" ? "Virtual Machines" : "Devices";
+function hostOverviewRows(host: ConnectionTarget, canRead: boolean, returnTo: string, t: Translate): DisplayRow[] {
+  return HOST_OVERVIEW_FIELDS[host.targetKind].map((field) => {
+    const raw = host[field.key];
+    const value = typeof raw === "string" ? raw : "";
+    const idRaw = field.idKey ? host[field.idKey] : undefined;
+    const id = typeof idRaw === "string" ? idRaw : undefined;
+    return {
+      id: field.key, section: "overview", label: t(field.labelKey), help: inspectorFieldHelp(t, field.key),
+      value, kind: "scalar", isEmpty: !value.trim(),
+      href: canRead && field.relatedTab ? inventoryResourceDetailHref(field.relatedTab, id, returnTo) : null,
+    };
+  });
 }
 
-/** Synchronous host overview from the ConnectionTarget. The field set is
- * targetKind-specific, so device-only and VM-only rows cannot leak across. */
-const HostOverview = ({ host, onEdit, t }: { host: ConnectionTarget; onEdit?: OnEditRow; t: Translate }) => {
-  const fields = HOST_OVERVIEW_FIELDS[host.targetKind] ?? HOST_OVERVIEW_FIELDS.device;
-  return (
-    <>
-      {fields.map((field) => {
-        const raw = host[field.key];
-        const value = typeof raw === "string" ? raw : undefined;
-        if (!value) return null;
-        const idRaw = field.idKey ? host[field.idKey] : undefined;
-        const id = typeof idRaw === "string" ? idRaw : undefined;
-        const href = field.relatedTab ? inventoryResourceHref(field.relatedTab, id) : null;
-        const onActivate =
-          onEdit && field.relatedTab && id ? () => onEdit(field.relatedTab as InventoryEntityKey, id) : undefined;
-        return (
-          <InspectorFieldRow
-            key={field.key}
-            icon={field.icon}
-            label={t(field.labelKey)}
-            help={inspectorFieldHelp(t, String(field.key))}
-            value={value}
-            mono={field.mono}
-            href={href}
-            onActivate={onActivate}
-            t={t}
-          />
-        );
-      })}
-    </>
-  );
-};
-
-const HostDetailFields = ({ targetKind, detail, raw, onEdit, t }: {
-  targetKind: ConnectionTarget["targetKind"] | undefined;
-  detail: Resource;
-  raw?: Record<string, unknown>;
-  onEdit?: OnEditRow;
-  t: Translate;
-}) => {
-  const entity = hostDetailEntity(targetKind);
-  const rows: React.ReactNode[] = [];
-  if (detail.primaryIp) {
-    const ipId = detail.primaryIp4Id ?? detail.primaryIp6Id;
-    rows.push(
-      <InspectorFieldRow
-        key="primaryIp"
-        icon={Network}
-        label={t("inventory.resources.fields.primaryIp")}
-        help={inspectorFieldHelp(t, "primaryIp")}
-        value={detail.primaryIp}
-        mono
-        href={inventoryResourceHref("IP Addresses", ipId)}
-        onActivate={onEdit && ipId ? () => onEdit("IP Addresses", ipId) : undefined}
-        t={t}
-      />,
-    );
-  }
-  return (
-    <>
-      {rows}
-      <GroupDetailFields
-        entity={entity}
-        detail={detail}
-        raw={raw}
-        host
-        omitKeys={HOST_DETAIL_OMIT_KEYS}
-        emptyFallback={false}
-        onEdit={onEdit}
-        t={t}
-      />
-    </>
-  );
-};
+function hostPrimaryIpRow(detail: Resource, returnTo: string, t: Translate): DisplayRow {
+  return {
+    id: "primaryIp", section: "details", label: t("inventory.resources.fields.primaryIp"),
+    help: inspectorFieldHelp(t, "primaryIp"), value: detail.primaryIp ?? "",
+    mono: true, kind: "scalar", isEmpty: !detail.primaryIp,
+    href: inventoryResourceDetailHref("IP Addresses", detail.primaryIp4Id ?? detail.primaryIp6Id, returnTo),
+  };
+}
 
 /** One normalized inspector row (curated or generic), pre-split by emptiness. */
 interface DisplayRow {
-  key: string;
-  icon: React.ElementType;
+  id: string;
+  section: HostCardFieldSection;
+  icon?: React.ElementType;
   label: string;
   help?: string;
   value: string;
   /** "scalar" → single line (optionally linked); "textarea" → expandable text. */
   kind: "scalar" | "textarea";
+  mono?: boolean;
   href?: string | null;
-  /** Canonical related editor target; `href` remains the read-only link. */
-  editEntity?: InventoryEntityKey;
-  editId?: string;
   isEmpty: boolean;
 }
 
-function renderDisplayRow(row: DisplayRow, onEdit: OnEditRow, t: Translate): React.ReactNode {
-  if (row.kind === "textarea") {
-    return <ExpandableTextRow key={row.key} icon={row.icon} label={row.label} help={row.help} value={row.value} t={t} />;
+function renderDisplayRow(row: DisplayRow, t: Translate, showEmpty = false): React.ReactNode {
+  if (row.kind === "textarea" && !row.isEmpty) {
+    return <ExpandableTextRow key={row.id} icon={row.icon} label={row.label} help={row.help} value={row.value} t={t} />;
   }
-  const onActivate =
-    onEdit && row.editEntity && row.editId ? () => onEdit(row.editEntity as InventoryEntityKey, row.editId as string) : undefined;
   return (
     <InspectorFieldRow
-      key={row.key}
+      key={row.id}
       icon={row.icon}
       label={row.label}
       help={row.help}
       value={row.value}
+      showEmpty={showEmpty}
+      mono={row.mono}
       href={row.href}
-      onActivate={onActivate}
       t={t}
     />
   );
@@ -1431,22 +1277,23 @@ function renderDisplayRow(row: DisplayRow, onEdit: OnEditRow, t: Translate): Rea
  * curated keys via {@link curatedSnakeKeys}. Empty values are omitted; editing
  * the full field set remains the canonical inventory editor's responsibility.
  */
-const GroupDetailFields = ({ entity, detail, raw, host = false, omitKeys, emptyFallback = true, onEdit, t }: {
-  entity: InventoryEntityKey;
-  detail: Resource;
+function useDetailRows({ entity, detail, raw, host, omitKeys, enabled, canRead, returnTo, t }: {
+  entity: InventoryEntityKey | null;
+  detail?: Resource;
   raw?: Record<string, unknown>;
-  host?: boolean;
+  host: boolean;
   omitKeys?: ReadonlySet<keyof Resource>;
-  emptyFallback?: boolean;
-  onEdit?: OnEditRow;
+  enabled: boolean;
+  canRead: boolean;
+  returnTo: string;
   t: Translate;
-}) => {
+}): DisplayRow[] {
   // Detail endpoints (`GET /:id`) return only FK ids for related fields, so the
   // curated `related` rows below resolve their display name from the cached
   // related-entity lists (shared cache, omits host-overview fields).
-  const relatedNameById = useRelatedEntityNames(entity, omitKeys, true);
+  const relatedNameById = useRelatedEntityNames(entity, omitKeys, enabled);
   const rawRelationRefs = useMemo(() => {
-    if (!raw) return [];
+    if (!enabled || !raw) return [];
     const refs: { entity: InventoryEntityKey; id: string }[] = [];
     for (const [key, value] of Object.entries(raw)) {
       if (!key.endsWith("_id") || typeof value !== "string" || !UUID_RE.test(value)) continue;
@@ -1454,13 +1301,15 @@ const GroupDetailFields = ({ entity, detail, raw, host = false, omitKeys, emptyF
       if (related) refs.push({ entity: related, id: value });
     }
     return refs;
-  }, [raw]);
+  }, [enabled, raw]);
   const rawRelationLabels = useInventoryRelationLabels(rawRelationRefs);
+  if (!enabled || !entity || !detail) return [];
   const rows: DisplayRow[] = [];
 
-  if (inventoryInspectorHasStatus(entity) && detail.status) {
+  if (!host && inventoryInspectorHasStatus(entity) && detail.status) {
     rows.push({
-      key: "status",
+      id: "status",
+      section: "details",
       icon: Info,
       label: t("connections.columns.status"),
       help: inspectorFieldHelp(t, "status"),
@@ -1491,15 +1340,14 @@ const GroupDetailFields = ({ entity, detail, raw, host = false, omitKeys, emptyF
       value = relatedNameById.get(idStr) ?? t("connections.inspector.relatedNameUnavailable");
     }
     rows.push({
-      key: field.key,
-      icon: FIELD_ICONS[field.key] ?? (field.kind === "textarea" ? FileText : Info),
+      id: field.key,
+      section: "details",
+      icon: host ? undefined : FIELD_ICONS[field.key] ?? (field.kind === "textarea" ? FileText : Info),
       label: t(field.label, { defaultValue: field.label }),
       help: inspectorFieldHelp(t, String(field.key)),
       value,
       kind: field.kind === "textarea" ? "textarea" : "scalar",
-      href: field.kind === "related" ? inventoryResourceHref(field.relatedTab, idStr) : null,
-      editEntity: field.kind === "related" ? field.relatedTab : undefined,
-      editId: field.kind === "related" ? idStr : undefined,
+      href: canRead && field.kind === "related" ? inventoryResourceDetailHref(field.relatedTab, idStr, returnTo) : null,
        isEmpty: value.trim() === "" && !idStr,
     });
   }
@@ -1509,32 +1357,21 @@ const GroupDetailFields = ({ entity, detail, raw, host = false, omitKeys, emptyF
     const rendered = curatedSnakeKeys(entity, host);
     for (const row of genericInspectorRows(raw, rendered, (entity, id) => rawRelationLabels.get(inventoryRelationKey(entity, id)))) {
       rows.push({
-        key: `raw:${row.key}`,
-        icon: FIELD_ICONS[row.key as keyof Resource] ?? (row.kind === "longtext" ? FileText : Info),
+        id: `raw:${row.key}`,
+        section: "details",
+        icon: host ? undefined : FIELD_ICONS[row.key as keyof Resource] ?? (row.kind === "longtext" ? FileText : Info),
         label: row.i18nKey ? t(row.i18nKey, { defaultValue: row.label }) : row.label,
         help: inspectorFieldHelp(t, row.key),
         value: row.value,
         kind: row.kind === "longtext" ? "textarea" : "scalar",
-        href: row.kind === "link" ? inventoryResourceHref(row.relatedTab, row.linkId) : null,
-        editEntity: row.kind === "link" ? row.relatedTab : undefined,
-        editId: row.kind === "link" ? row.linkId : undefined,
+        href: canRead && row.kind === "link" ? inventoryResourceDetailHref(row.relatedTab, row.linkId, returnTo) : null,
         isEmpty: row.isEmpty,
       });
     }
   }
 
-  if (rows.length === 0) {
-    return emptyFallback ? <MutedRow text={t("connections.inspector.detailsUnavailable")} /> : null;
-  }
-
-  const populated = rows.filter((row) => !row.isEmpty);
-
-  return (
-    <>
-      {populated.map((row) => renderDisplayRow(row, onEdit, t))}
-    </>
-  );
-};
+  return rows;
+}
 
 /**
  * Canonical NetBox `app_label.model` token for a contactable node, paired with

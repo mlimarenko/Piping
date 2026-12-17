@@ -3,16 +3,16 @@ import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import { useApiMutation } from "@/shared/api/hooks";
 import { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
-import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageState from "@/shared/ui-shared/PageState";
 import {
@@ -265,12 +265,9 @@ const AlertSourceForm = ({ item }: { item: AlertSourceItem | null }) => {
           />
         </FormField>
 
-        <label className="flex items-center justify-between gap-4 py-2">
-          <span className="text-sm font-medium">
-            {t("observability.alertSource.enabled", { defaultValue: "Enabled" })}
-          </span>
-          <Switch checked={draft.enabled} onCheckedChange={(v) => set("enabled", v)} />
-        </label>
+        <FormField>
+          <SwitchRow label={t("observability.alertSource.enabled")} checked={draft.enabled} onCheckedChange={v => set("enabled", v)} />
+        </FormField>
         </FormGrid>
       </fieldset>
     </EntityEditorPage>

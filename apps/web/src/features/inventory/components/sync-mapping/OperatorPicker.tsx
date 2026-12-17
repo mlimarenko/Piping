@@ -249,7 +249,7 @@ const OperatorPicker = ({
       panelClassName="w-80 surface border-border"
       trigger={(
         <Button
-          variant="field"
+          variant="outline"
           role="combobox"
           aria-expanded={open && !disabled}
           aria-haspopup="listbox"

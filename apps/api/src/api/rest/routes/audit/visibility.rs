@@ -26,7 +26,6 @@ use crate::api::rest::routes::inventory::association_access::{
 };
 use crate::api::rest::routes::sources::source_policy_target;
 use crate::app::AppState;
-use crate::contexts::sync::domain::sync_job::SYNC_JOB_AUDIT_TARGET_TYPE;
 use piping_inventory_domain::access_control::application::PolicyEvaluationServiceType;
 use piping_inventory_domain::access_control::domain::{
     Action, ResourceType, VisibilityPredicate, validate_constraints,
@@ -39,6 +38,7 @@ use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::inventory::domain::content_type::{self, ContentTypeDef};
 use piping_inventory_domain::secrets::application::consumer_type::INVENTORY_FHRP_GROUP_CONSUMER_TYPE;
 use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_sync::domain::sync_job::SYNC_JOB_AUDIT_TARGET_TYPE;
 
 /// Recorded target types that name one inventory row by a semantic name instead
 /// of the generic `inventory:<token>` form. Every entry is a spelling a public

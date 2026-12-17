@@ -1,8 +1,5 @@
-import { useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, Eye } from "lucide-react";
-import RowActions from "@/shared/ui-shared/RowActions";
-import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { ChevronDown } from "lucide-react";
 
 import {
   Collapsible,
@@ -11,40 +8,6 @@ import {
 } from "@/shared/ui-primitives/collapsible";
 import SelectorChips from "@/features/playbooks/SelectorChips";
 import type { PlaybookTargetSetPreview } from "@/features/playbooks/api";
-
-export function PlaybookTabPanel({
-  active,
-  children,
-}: Readonly<{
-  active: boolean;
-  children: React.ReactNode;
-}>) {
-  if (!active) return null;
-  return <div className="mt-0 min-h-0 flex-1">{children}</div>;
-}
-
-export function PreviewActions({ name, onOpen, children }: Readonly<{
-  name: string;
-  onOpen: (trigger: HTMLButtonElement) => void;
-  children?: ReactNode;
-}>) {
-  const { t } = useTranslation();
-  const trigger = useRef<HTMLButtonElement>(null);
-  const pending = useRef(false);
-  return <RowActions ref={trigger} label={`${t("actions")}: ${name}`} contentProps={{
-    onCloseAutoFocus: event => {
-      if (!pending.current) return;
-      pending.current = false;
-      event.preventDefault();
-      if (trigger.current?.isConnected) onOpen(trigger.current);
-    },
-  }}>
-    {children}
-    <DropdownMenuItem onSelect={() => { pending.current = true; }}>
-      <Eye className="size-4" />{t("playbooks.page.actions.details")}
-    </DropdownMenuItem>
-  </RowActions>;
-}
 
 export function TargetPreview({ preview }: Readonly<{ preview: PlaybookTargetSetPreview }>) {
   const { t } = useTranslation();

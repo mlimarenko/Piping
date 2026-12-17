@@ -1,8 +1,8 @@
 import { useTranslation } from "react-i18next";
 import { useId } from "react";
 
-import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";

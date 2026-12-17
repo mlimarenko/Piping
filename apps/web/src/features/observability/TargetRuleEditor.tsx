@@ -11,7 +11,7 @@ import FormField from "@/shared/ui-shared/FormField";
 import FormSection from "@/shared/ui-shared/FormSection";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import PageState from "@/shared/ui-shared/PageState";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { Button } from "@/shared/ui-primitives/button";
 import {
   createTargetRule,
@@ -175,15 +175,8 @@ function RuleForm({ editing }: { editing: TargetRule | null }) {
     >
       <fieldset disabled={!allowed || mutation.isPending} className="grid min-w-0 gap-4">
         <FormSection title={t("observability.targetRules.detailsTitle")}>
-          <FormField label={t("enabled")}>
-            <Switch
-              checked={draft.enabled}
-              onCheckedChange={(checked) =>
-                updateDraft((current) => ({ ...current, enabled: checked }))
-              }
-              aria-label={t("enabled")}
-            />
-          </FormField>
+          <SwitchRow label={t("enabled")} checked={draft.enabled}
+            onCheckedChange={enabled => updateDraft(current => ({ ...current, enabled }))} />
         </FormSection>
 
         <TargetRuleMatchFields

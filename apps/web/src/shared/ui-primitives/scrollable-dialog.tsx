@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { cn } from "@/shared/lib/utils";
 import {
   Dialog,
@@ -19,21 +19,29 @@ interface ScrollableDialogProps {
   className?: string;
 }
 
-/**
- * Dialog wrapper for long forms. The header and footer are sticky (do not
- * scroll); the body is the single scroll region. The `min-h-0` on the body is
- * mandatory — without it the flex child refuses to shrink and the overflow
- * never engages.
- *
- * Positioning override (`top-[7dvh] translate-y-0 transform-none`): the base
- * shadcn `DialogContent` centers with `top-50% translate-y-[-50%]`. Under
- * Tailwind v4 the `translate-*` utilities emit the CSS `translate` property
- * while `tailwindcss-animate` still drives a `-50%` via the `transform`
- * property — the two stack to `-100%`, riding a dialog taller than ~half the
- * viewport off the top edge (header/title clipped). We pin the dialog a fixed
- * `7dvh` from the top and zero BOTH vertical contributors, so a long form is
- * always anchored on-screen and the body scrolls within `max-h`.
- */
+export function ScrollableDialogContent({ className, ...props }: ComponentProps<typeof DialogContent>) {
+  return <DialogContent className={cn("@container/dialog flex flex-col gap-0 p-0 sm:p-0", className)} {...props} />;
+}
+
+export function ScrollableDialogHeader({ className, ...props }: ComponentProps<typeof DialogHeader>) {
+  return <DialogHeader className={cn("min-h-[56px] shrink-0 border-b border-border py-[12px] pl-[16px] pr-[56px] max-md:pr-[60px] pointer-coarse:pr-[60px] sm:pl-6", className)} {...props} />;
+}
+
+export function ScrollableDialogBody({ className, ...props }: ComponentProps<"div">) {
+  // Keep absolutely positioned labels in the body scrollport, not in the frame.
+  return <div data-slot="scrollable-dialog-body"
+    className={cn("relative min-h-0 min-w-0 flex-1 overflow-y-auto scroll-py-3 px-[16px] py-[12px] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring sm:px-6 @max-[16rem]/dialog:flex-none @max-[16rem]/dialog:overflow-visible", className)}
+    {...props} />;
+}
+
+export function ScrollableDialogFooter({ className, ...props }: ComponentProps<typeof DialogFooter>) {
+  return <DialogFooter className={cn(
+    "shrink-0 border-t border-border px-[16px] py-[12px] sm:px-6",
+    "max-sm:[&>:is(button,a)]:min-h-11 max-sm:[&>:is(button,a)]:flex-auto max-sm:[&>:is(button,a)]:px-[8px]",
+    className,
+  )} {...props} />;
+}
+
 const ScrollableDialog = ({
   open,
   onOpenChange,
@@ -44,24 +52,16 @@ const ScrollableDialog = ({
   className,
 }: ScrollableDialogProps) => (
   <Dialog open={open} onOpenChange={onOpenChange}>
-    <DialogContent
-      className={cn(
-        "flex max-h-[86dvh] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg",
-        "top-[7dvh] translate-y-0 transform-none",
-        className,
-      )}
-    >
-      <DialogHeader className="shrink-0 border-b border-border px-4 py-4 pr-10 sm:px-6 sm:pr-10">
+    <ScrollableDialogContent className={className}>
+      <ScrollableDialogHeader>
         <DialogTitle>{title}</DialogTitle>
         {description ? <DialogDescription>{description}</DialogDescription> : null}
-      </DialogHeader>
+      </ScrollableDialogHeader>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">{children}</div>
+      <ScrollableDialogBody>{children}</ScrollableDialogBody>
 
-      <DialogFooter className="shrink-0 border-t border-border px-4 py-4 sm:px-6">
-        {footer}
-      </DialogFooter>
-    </DialogContent>
+      <ScrollableDialogFooter>{footer}</ScrollableDialogFooter>
+    </ScrollableDialogContent>
   </Dialog>
 );
 

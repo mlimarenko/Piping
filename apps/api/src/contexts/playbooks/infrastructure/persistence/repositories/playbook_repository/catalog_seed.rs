@@ -18,6 +18,57 @@ use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 
 use super::SeedSystemCatalogRecord;
 
+pub(super) async fn seed_packaged_environment(
+    pool: &PgPool,
+    image: &str,
+) -> Result<Uuid, AppError> {
+    let id = crate::contexts::playbooks::domain::catalog::packaged_environment_id();
+    let owner = serde_json::json!({"system": true, "owner": "packaged_runner"});
+    let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    // Reserve a free display name without adopting any installation row by name.
+    sqlx::query("LOCK TABLE playbook_execution_environment IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    sqlx::query(
+        "INSERT INTO playbook_execution_environment (id,name,image,pull_policy,metadata)
+         SELECT $1, proposed.name, $2, 'never', $3
+         FROM generate_series(1, (SELECT count(*) + 1 FROM playbook_execution_environment)) AS ordinal(n)
+         CROSS JOIN LATERAL (VALUES (
+             CASE WHEN ordinal.n = 1 THEN 'Packaged Ansible'
+                  ELSE 'Packaged Ansible (' || ordinal.n || ')' END
+         )) AS proposed(name)
+         WHERE NOT EXISTS (
+             SELECT 1 FROM playbook_execution_environment e WHERE lower(e.name) = lower(proposed.name)
+         )
+         ORDER BY ordinal.n LIMIT 1
+         ON CONFLICT (id) DO UPDATE SET image = EXCLUDED.image, updated_at = now()
+         WHERE playbook_execution_environment.metadata @> EXCLUDED.metadata
+           AND playbook_execution_environment.image IS DISTINCT FROM EXCLUDED.image",
+    )
+    .bind(id)
+    .bind(image)
+    .bind(&owner)
+    .execute(&mut *tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    let owned: bool = sqlx::query_scalar(
+        "SELECT metadata @> $2 FROM playbook_execution_environment WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&owner)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    if !owned {
+        return Err(AppError::Conflict(
+            "Packaged execution environment identity collision".into(),
+        ));
+    }
+    tx.commit().await.map_err(classify_sqlx_error_owned)?;
+    Ok(id)
+}
+
 pub(super) async fn seed_system_catalog(
     pool: &PgPool,
     record: SeedSystemCatalogRecord,
@@ -127,11 +178,21 @@ async fn ensure_inventory_target_set_tx(
         sqlx::query("INSERT INTO playbook_catalog_instance_seed (slug, target_set_id, schedule_id) VALUES ($1,$2,$3)")
             .bind(INVENTORY_SLUG).bind(target_id).bind(schedule_id).execute(&mut **tx).await.map_err(classify_sqlx_error_owned)?;
     }
+    insert_catalog_target_set(tx, target_id, "Auto-update inventory", owner).await?;
+    Ok(true)
+}
+
+async fn insert_catalog_target_set(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    id: Uuid,
+    name: &str,
+    owner: Uuid,
+) -> Result<(), AppError> {
     sqlx::query("INSERT INTO playbook_target_set (id,name,mode,selector,created_by_user_id,updated_by_user_id) VALUES ($1,$2,'dynamic',$3,$4,$4) ON CONFLICT (id) DO NOTHING")
-        .bind(target_id).bind("Auto-update inventory")
+        .bind(id).bind(name)
         .bind(serde_json::json!({"runtime": ["ansible"], "connection_protocol": ["ssh", "winrm", "psrp"], "address_bound": true}))
         .bind(owner).execute(&mut **tx).await.map_err(classify_sqlx_error_owned)?;
-    Ok(true)
+    Ok(())
 }
 
 async fn ensure_inventory_schedule_tx(
@@ -296,6 +357,10 @@ async fn ensure_templates_tx(
     outcome: &mut super::SeededSystemCatalog,
     inventory_seed: bool,
 ) -> Result<(), AppError> {
+    use crate::contexts::playbooks::domain::catalog::{
+        EXPORTER_DISCOVERY_SLUG, INVENTORY_SLUG, exporter_target_set_id, inventory_target_set_id,
+        job_id,
+    };
     for template in &record.templates {
         let existing = sqlx::query(
             "SELECT enabled, project_id, name, workdir, playbook_paths, revision_selection, inventory, vars_schema, options, execution_environment_id FROM playbook_job_template WHERE id = $1",
@@ -308,13 +373,29 @@ async fn ensure_templates_tx(
         .transpose()?;
         match existing {
             None => {
-                let is_inventory = template.id
-                    == crate::contexts::playbooks::domain::catalog::job_id(
-                        crate::contexts::playbooks::domain::catalog::INVENTORY_SLUG,
-                    );
-                if is_inventory && !inventory_seed {
+                let is_inventory = template.id == job_id(INVENTORY_SLUG);
+                let is_packaged_exporter = record.seed_exporter_inventory
+                    && template.id == job_id(EXPORTER_DISCOVERY_SLUG);
+                if (is_inventory || is_packaged_exporter) && !inventory_seed {
                     continue;
                 }
+                let inventory = if is_packaged_exporter {
+                    let owner = record.inventory_owner_user_id.ok_or_else(|| {
+                        AppError::Validation("builtin target set requires an owner".into())
+                    })?;
+                    let id = exporter_target_set_id();
+                    insert_catalog_target_set(tx, id, "Exporter discovery targets", owner).await?;
+                    InventorySelection::Managed { target_set_id: id }
+                } else if is_inventory {
+                    InventorySelection::Managed {
+                        target_set_id: inventory_target_set_id(),
+                    }
+                } else {
+                    InventorySelection::Native {
+                        sources: Vec::new(),
+                        ssh_record_id: None,
+                    }
+                };
                 sqlx::query(
                     "INSERT INTO playbook_job_template (id,name,project_id,workdir,playbook_paths,revision_selection,inventory,vars_schema,options,execution_environment_id,enabled,created_by_user_id,updated_by_user_id) VALUES ($1,$2,$3,'.',$4,$5,$6,$7,$8,$9,$10,$11,$11)",
                 )
@@ -323,13 +404,7 @@ async fn ensure_templates_tx(
                 .bind(record.project_id)
                 .bind(&template.definition.playbook_paths)
                 .bind(serde_json::to_value(RevisionSelection::Current)?)
-                // Only the inventory instance gets the seeded dynamic set;
-                // other new catalog jobs start without instance targets.
-                .bind(serde_json::to_value(if inventory_seed && template.id == crate::contexts::playbooks::domain::catalog::job_id(crate::contexts::playbooks::domain::catalog::INVENTORY_SLUG) {
-                    InventorySelection::Managed { target_set_id: crate::contexts::playbooks::domain::catalog::inventory_target_set_id() }
-                } else {
-                    InventorySelection::Native { sources: Vec::new(), ssh_record_id: None }
-                })?)
+                .bind(serde_json::to_value(inventory)?)
                 .bind(serde_json::to_value(&template.definition.vars_schema)?)
                 .bind(serde_json::to_value(&template.definition.options)?)
                 // The configured default is only the seed value of a new row.

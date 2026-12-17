@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router";
+import { useMemo, useRef, useState } from "react";
+import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -17,7 +17,8 @@ import { boolFilterOptions } from "@/shared/ui-shared/dataTableLocal";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EntityRef from "@/shared/ui-shared/EntityRef";
-import EmptyState from "@/shared/ui-shared/EmptyState";
+import CatalogEmptyState from "@/shared/ui-shared/CatalogEmptyState";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import {
   mapDataTableSortKey,
   sanitizeDataTableColumnFilters,
@@ -42,9 +43,9 @@ function formatDateTime(value?: string | null): string {
 
 const ConnectionConfig = () => {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const { can } = usePermissions();
   const canCreate = can("CREATE", "CONFIG_CONTEXT");
+  const search = useRef<HTMLInputElement>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
   const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>({});
@@ -150,20 +151,14 @@ const ConnectionConfig = () => {
         key: "name",
         label: t("connectionConfig.records.columns.name"),
         width: "32%",
+        className: "min-w-[min(12rem,240px)]",
         sortable: true,
         render: (record) => (
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <Link to={connectionConfigRecordHref(record.id)} className="truncate font-medium text-primary hover:underline">{record.name}</Link>
-              {record.base_record_id ? (
-                <GitBranch className="h-3 w-3 shrink-0 text-muted-foreground/60" />
-              ) : null}
-            </div>
-            {record.description ? (
-              <span className="block truncate text-xs text-muted-foreground">
-                {record.description}
-              </span>
-            ) : null}
+          <div className="flex items-center gap-1.5">
+            <CatalogNameButton asChild className="min-w-0">
+              <Link to={connectionConfigRecordHref(record.id)}>{record.name}</Link>
+            </CatalogNameButton>
+            {record.base_record_id && <GitBranch aria-hidden className="size-3 shrink-0 text-muted-foreground" />}
           </div>
         ),
       },
@@ -247,31 +242,30 @@ const ConnectionConfig = () => {
     [allRecords, filterOptionsByKey, t, users],
   );
 
-  const listCount = filtered.length;
+  const ready = recordsQuery.isSuccess && allRecordsQuery.isSuccess && usersQuery.isSuccess;
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <PageChrome
         title={t("connectionConfig.title")}
         description={t("connectionConfig.description")}
         icon={Network}
-        badge={recordsQuery.isSuccess ? String(records.length) : undefined}
+        badge={ready ? filtered.length : null}
         actions={
           canCreate ? (
             <Button asChild><Link to={`${CONNECTION_CONFIG_ROUTE}/new`}>
-              <Plus className="size-4" /> {t("connectionConfig.newRecord")}
+              <Plus /> {t("connectionConfig.newRecord")}
             </Link>
             </Button>
           ) : undefined
         }
       />
 
-       <div className="min-w-0">
+      <div className="min-w-0">
         <DataTable
           tableId="connection-config.records"
           data={filtered}
           columns={columns}
           getRowKey={(record) => record.id}
-           onRowClick={(record) => { void navigate(connectionConfigRecordHref(record.id)); }}
           sortState={sanitizedSortState}
           onSortChange={setSortState}
           columnFilters={sanitizedColumnFilters}
@@ -279,40 +273,25 @@ const ConnectionConfig = () => {
             setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
           }}
           loading={recordsQuery.isPending || allRecordsQuery.isPending || usersQuery.isPending}
-          error={recordsQuery.isError || allRecordsQuery.isError || usersQuery.isError ? t("connectionConfig.loadFailed") : undefined}
+          error={recordsQuery.isError || allRecordsQuery.isError || usersQuery.isError}
+          errorDescription={t("connectionConfig.loadFailed")}
           onRetry={() => {
             void recordsQuery.refetch();
             void allRecordsQuery.refetch();
             void usersQuery.refetch();
           }}
           toolbar={
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-              <SearchInput
-                value={searchQuery}
-                onValueChange={setSearchQuery}
-                placeholder={t("connectionConfig.searchRecords")}
-              />
-              {recordsQuery.isSuccess && (
-                <span className="shrink-0 surface-chip rounded-full px-2 py-0.5 text-xs text-muted-foreground tabular-nums">
-                  {t("connectionConfig.records.count", {
-                    count: listCount,
-                    defaultValue: "{{count}} records",
-                  })}
-                </span>
-              )}
-            </div>
+            <SearchInput ref={search} value={searchQuery} onValueChange={setSearchQuery}
+              placeholder={t("connectionConfig.searchRecords")} />
           }
           emptyState={
-            <EmptyState
-              icon={Network}
-              title={
-                searchQuery
-                  ? t("connectionConfig.noResults")
-                  : t("connectionConfig.noRecords")
-              }
-              actionLabel={searchQuery || !canCreate ? undefined : t("connectionConfig.newRecord")}
-               onAction={searchQuery || !canCreate ? undefined : () => { void navigate(`${CONNECTION_CONFIG_ROUTE}/new`); }}
-              className="py-12"
+            <CatalogEmptyState emptyTitle={t("connectionConfig.noRecords")}
+              filtered={!!searchQuery.trim() || Object.keys(sanitizedColumnFilters).length > 0}
+              onReset={() => {
+                setColumnFilters({});
+                setSearchQuery("");
+                search.current?.focus();
+              }}
             />
           }
         />

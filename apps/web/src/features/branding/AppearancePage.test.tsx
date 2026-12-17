@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildPermissions, PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
 import type { Capability, CurrentUser } from "@/features/auth/api";
-import { BRANDING_QUERY_KEY } from "@/shared/api/branding-api";
+import { BRANDING_QUERY_KEY, type Branding, type BrandingTheme } from "@/shared/api/branding-api";
 import { derivePalette, hexToHsl } from "@/shared/theme/palette";
 import AppearancePage from "./AppearancePage";
 import type * as BrandingApi from "@/shared/api/branding-api";
@@ -21,8 +21,12 @@ vi.mock("react-i18next", async (original) => ({
 }));
 vi.mock("@/shared/lib/notifications", () => ({ notify: vi.fn() }));
 
-const saved = {
+/** Backend branding with the frontend-owned theme contract it stores opaquely. */
+type BrandingFixture = Omit<Branding, "theme"> & { theme: BrandingTheme };
+
+const saved: BrandingFixture = {
   app_name: "Saved console", logo_data_url: null, favicon_data_url: null,
+  updated_at: "2026-01-01T00:00:00Z",
   theme: { mode: "custom", base: { h: 211, s: 90, l: 54 } },
 };
 
@@ -38,13 +42,13 @@ function permissions(capabilities: Capability[], entry: Capability[]): Permissio
   return buildPermissions(user);
 }
 
-function renderWith(branding: typeof saved, perms: PermissionsValue) {
+function renderWith(branding: BrandingFixture, perms: PermissionsValue) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
   client.setQueryData(BRANDING_QUERY_KEY, branding);
   return render(<QueryClientProvider client={client}><PermissionsContext.Provider value={perms}><AppearancePage /></PermissionsContext.Provider></QueryClientProvider>);
 }
 
-function renderPage(branding = saved, update = true) {
+function renderPage(branding: BrandingFixture = saved, update = true) {
   const grants = update ? [readBranding, updateBrandingCapability] : [readBranding];
   return renderWith(branding, permissions(grants, grants));
 }
@@ -89,11 +93,14 @@ describe("AppearancePage local previews", () => {
     const base = hexToHsl("#c026d3")!;
     for (const [preview, mode] of [[light, "light"], [dark, "dark"]] as const) {
       expect(within(preview).getByText("Draft console")).toBeInTheDocument();
+      expect(preview).toHaveAttribute("data-piping-theme");
+      expect(preview).toHaveClass(mode);
       expect(preview.style.getPropertyValue("--primary")).toBe(derivePalette(base)[mode]["--primary"]);
       expect(preview.style.getPropertyValue("--primary-fill")).toBe(derivePalette(base)[mode]["--primary-fill"]);
       expect(preview.style.getPropertyValue("--background")).toBe("");
-      expect(within(preview).getByRole("button", { name: "Unavailable" })).toBeDisabled();
-      fireEvent.click(within(preview).getByRole("button", { name: "Add resource" }));
+      expect(within(preview).queryByRole("button")).not.toBeInTheDocument();
+      expect(within(preview).getByText("Add resource").closest("[inert]")).not.toBeNull();
+      expect(within(preview).queryByRole("textbox")).not.toBeInTheDocument();
     }
     expect(api.updateBranding).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "appearance.resetToDefault" }));
@@ -101,6 +108,32 @@ describe("AppearancePage local previews", () => {
     expect(dark.style.getPropertyValue("--primary")).toBe("");
     expect(screen.getByRole("button", { name: "appearance.presets.amber" })).toHaveAttribute("aria-pressed", "false");
     expect(within(light).getByText("Draft console")).toBeInTheDocument();
+  });
+
+  it("clears the unsaved flag when the palette returns to the saved default and keeps other drafts", () => {
+    renderPage({ ...saved, theme: { mode: "default" } });
+    const banner = () => screen.queryByText("editor.unsavedChanges");
+    const name = screen.getByRole("textbox", { name: "appearance.appName" });
+    expect(banner()).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "appearance.presets.violet" }));
+    expect(banner()).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "appearance.resetToDefault" }));
+    expect(banner()).not.toBeInTheDocument();
+    fireEvent.change(name, { target: { value: "Draft console" } });
+    expect(banner()).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "appearance.resetToDefault" }));
+    expect(banner()).toBeInTheDocument();
+    expect(name).toHaveValue("Draft console");
+  });
+
+  it("saves a real name edit while the palette still matches the saved value", async () => {
+    renderPage({ ...saved, theme: { mode: "preset", presetId: "violet", base: { h: 262, s: 83, l: 62 } } });
+    fireEvent.change(screen.getByRole("textbox", { name: "appearance.appName" }), { target: { value: "Real rename" } });
+    expect(screen.queryByText("editor.unsavedChanges")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "save" }));
+    await waitFor(() => expect(api.updateBranding).toHaveBeenCalledWith(expect.objectContaining({
+      app_name: "Real rename",
+    }), expect.anything()));
   });
 
   it("shows an uploaded draft logo in both previews without saving", async () => {

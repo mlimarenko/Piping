@@ -175,7 +175,7 @@ async fn repository_custom_field_deltas_preserve_other_keys() -> TestResult {
         SqlxCableBundleRepository, SqlxRackGroupRepository, UpdateCableBundle, UpdateRackGroup,
     };
     let db = build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&db).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db).await?;
     let groups = SqlxRackGroupRepository::new(db.clone());
     let bundles = SqlxCableBundleRepository::new(db);
     let mut authorizer = PermitAuthorizer;
@@ -641,7 +641,7 @@ async fn http_relations_protect_set_null_and_existing_baseline_preservation() ->
     let group_path = format!("{GROUPS}/{}", group["id"].as_str().ok_or("group id")?);
     let bundle_path = format!("{BUNDLES}/{}", bundle["id"].as_str().ok_or("bundle id")?);
     // Reopening an existing 0001 installation must not re-seed or lose user data.
-    piping_backend::storage::database::migrations::run_migrations(&db).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db).await?;
     for (path, comments) in [
         (&group_path, "preserve group"),
         (&bundle_path, "preserve bundle"),

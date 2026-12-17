@@ -102,6 +102,13 @@ async function typeQuery(input: Locator, query: string): Promise<void> {
   await expect(input).toHaveValue(query);
 }
 
+async function chooseFilter(dialog: Locator, name: string, value: string) {
+  const trigger = dialog.getByRole("combobox", { name, exact: true });
+  await trigger.press("Enter");
+  await dialog.page().getByRole("option", { name: value, exact: true }).click();
+  await expect(trigger).toHaveText(value);
+}
+
 async function searchRequests(page: Page): Promise<URL[]> {
   const raw = await page.evaluate(() => (window as unknown as SearchProbeWindow).__searchRequests ?? []);
   return raw.map((url) => new URL(url));
@@ -166,9 +173,10 @@ test.describe("global search surface", () => {
     await expect(page.getByText("Search inventory", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("combobox", { name: "Search inventory" })).toHaveCount(0);
     // An unknown legacy type key is not echoed back into the single dialog:
-    await openSearch(page);
+    const { dialog } = await openSearch(page);
     await expect(page.getByRole("dialog")).toHaveCount(1);
-    await expect(page.getByRole("dialog").getByRole("combobox", { name: "Object type" })).toHaveValue("");
+    await dialog.getByRole("button", { name: "Filters" }).press("Enter");
+    await expect(dialog.getByRole("combobox", { name: "Object type" })).toHaveText("All types");
   });
 
   test("requests the canonical endpoint contract, with types only for one selected inventory type", async ({ appPage: page }) => {
@@ -187,14 +195,16 @@ test.describe("global search surface", () => {
       types: null,
     });
 
-    const typeSelect = dialog.getByRole("combobox", { name: "Object type" });
-    await typeSelect.selectOption("dcim.device");
+    await dialog.getByRole("button", { name: "Filters" }).press("Enter");
+    await chooseFilter(dialog, "Object type", "Devices");
     await expect.poll(async () => (await lastRequest(page))?.searchParams.get("types") ?? null, { timeout: 10_000 }).toBe("dcim.device");
     const typed = await lastRequest(page);
     expect(typed!.searchParams.get("q")).toBe("web");
     expect(typed!.searchParams.get("types")).toMatch(/^[a-z_]+\.[a-z_]+$/);
 
-    await typeSelect.selectOption("");
+    await dialog.getByRole("button", { name: "Reset filters" }).press("Enter");
+    await expect(input).toBeFocused();
+    await expect(dialog.getByRole("combobox", { name: "Object type" })).toHaveText("All types");
     await expect.poll(async () => (await lastRequest(page))?.searchParams.has("types") ?? true, { timeout: 10_000 }).toBe(false);
     expect((await lastRequest(page))!.searchParams.get("q")).toBe("web");
   });
@@ -230,7 +240,7 @@ test.describe("global search surface", () => {
     const link = dialog.getByRole("link", { name: "edge-router-01", exact: true });
     await expect(link).toBeVisible();
     await expect(dialog.getByText("Amsterdam Edge")).toBeVisible();
-    await expect(dialog.getByText("Name: edge-router-01")).toBeVisible();
+    await expect(dialog.getByRole("option", { name: /edge-router-01/ })).not.toContainText("Name: edge-router-01");
 
     const href = await link.getAttribute("href");
     expect(href).not.toBeNull();
@@ -304,19 +314,9 @@ test.describe("global search surface", () => {
     const params = urlParams(page);
     expect(params.get("section")).toBe("data");
     expect(params.get("setting")).toBe("table.page_size");
-    const title = page.getByText("Table page size", { exact: true });
-    await expect(title).toBeVisible();
-    const focusedInsideRow = await title.evaluate((node) => {
-      const active = document.activeElement;
-      if (!active || active === document.body) return false;
-      let candidate: HTMLElement | null = node.parentElement;
-      while (candidate && candidate !== document.body) {
-        if (candidate.contains(active)) return true;
-        candidate = candidate.parentElement;
-      }
-      return false;
-    });
-    expect(focusedInsideRow, "?setting= must focus the named setting row").toBe(true);
+    const control = page.getByRole("combobox", { name: "Table page size", exact: true });
+    await expect(control).toBeFocused();
+    await expect(control).toBeInViewport();
   });
 
   test("Ctrl+K opens, Escape closes and returns focus to the previous element", async ({ appPage: page }) => {
@@ -346,10 +346,12 @@ test.describe("global search surface", () => {
     await expect(page).toHaveURL(/\/administration\/webhooks\?search=Deploy\+notifier$/);
   });
 
-  test("Clear empties the query and drops the dialog filter keys", async ({ appPage: page }) => {
+  test("Clear empties the query without activating a result", async ({ appPage: page }) => {
     const { dialog, input } = await openSearch(page);
     await typeQuery(input, "Ada");
-    await dialog.getByRole("button", { name: "Clear" }).click();
+    await expect(dialog.getByRole("link", { name: "Ada Lovelace", exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Clear" }).press("Enter");
+    await expect(input).toBeFocused();
     await expect(input).toHaveValue("");
     const params = urlParams(page);
     for (const key of ["globalSearch", "globalSearchType", "globalSearchField", "globalSearchOperator", "globalSearchValue", "globalSearchOffset"]) {
@@ -424,12 +426,13 @@ test.describe("global search surface", () => {
     const { dialog, input } = await openSearch(page);
     await typeQuery(input, "Ada");
     const alert = dialog.getByRole("alert");
-    await expect(alert).toContainText("Search failed.");
+    await expect(alert).toContainText("Object search failed.");
     await expect(dialog.getByText("No results.", { exact: true })).toHaveCount(0);
     await expect(alert.getByText("Some categories could not be searched.")).toHaveCount(0);
 
     await page.evaluate(() => { (window as unknown as SearchProbeWindow).__failSearch = false; });
-    await alert.getByRole("button", { name: "Retry" }).click();
+    await alert.getByRole("button", { name: "Retry" }).press("Enter");
+    await expect(input).toBeFocused();
     await expect(dialog.getByRole("link", { name: "Ada Lovelace", exact: true })).toBeVisible();
     await expect(dialog.getByRole("alert")).toHaveCount(0);
   });
@@ -440,8 +443,20 @@ test.describe("global search surface", () => {
     const { dialog, input } = await openSearch(page);
     await typeQuery(input, "unknown");
     await expect(dialog.getByText("Unknown object", { exact: true })).toBeVisible();
-    await expect(dialog.getByText("No canonical destination for this result.")).toBeVisible();
+    await expect(dialog.getByText("This destination is unavailable.")).toBeVisible();
     await expect(dialog.getByRole("link", { name: "Unknown object", exact: true })).toHaveCount(0);
+  });
+
+  test("Enter follows the focused secondary link, not the first suggestion", async ({ appPage: page }) => {
+    const { dialog, input } = await openSearch(page);
+    await typeQuery(input, "web");
+    const link = dialog.getByRole("link", { name: "Show in connections" }).first();
+    await expect(link).toBeVisible();
+    const href = await link.getAttribute("href");
+    expect(href).toMatch(/^\/connections\?host=/);
+    await link.press("Enter");
+    await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(href!);
   });
 
   test("the narrow dialog fits the viewport and scrolls its list", async ({ appPage: page }) => {
@@ -473,16 +488,36 @@ test.describe("global search surface", () => {
     expect(inputBox!.x).toBeGreaterThanOrEqual(geometry.left);
     expect(inputBox!.x + inputBox!.width).toBeLessThanOrEqual(geometry.right + 1);
 
-    const scroll = await listbox.evaluate((element) => ({
-      client: element.clientHeight,
-      total: element.scrollHeight,
-      overflowY: getComputedStyle(element).overflowY,
-    }));
-    expect(scroll.total).toBeGreaterThan(scroll.client);
-    expect(["auto", "scroll"]).toContain(scroll.overflowY);
-    await listbox.evaluate((element) => { element.scrollTop = element.scrollHeight; });
-    expect(await listbox.evaluate((element) => element.scrollTop)).toBeGreaterThan(0);
+    const body = dialog.locator('[data-slot="scrollable-dialog-body"]');
+    await expect(dialog.getByText("Searching…")).toHaveCount(0);
+    await input.press("End");
+    await expect(listbox.getByRole("option").last()).toBeInViewport();
+    await expect.poll(() => body.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+    await expect(input).toBeInViewport();
+    await input.press("Home");
+    await expect(listbox.getByRole("option").first()).toBeInViewport();
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+    const textEnd = await input.evaluate(el => el.getBoundingClientRect().right - parseFloat(getComputedStyle(el).paddingRight));
+    const clear = dialog.getByRole("button", { name: "Clear", exact: true });
+    await expect(clear).toBeVisible();
+    expect(await clear.evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(textEnd);
+    await dialog.getByRole("button", { name: "Filters" }).press("Enter");
+    const type = dialog.getByRole("combobox", { name: "Object type" });
+    await chooseFilter(dialog, "Object type", "Devices");
+    await chooseFilter(dialog, "Filter field", "Name");
+    await chooseFilter(dialog, "Operator", "contains");
+    const value = dialog.getByRole("textbox", { name: "Value" });
+    await value.pressSequentially("web");
+    await expect(value).toHaveValue("web");
+    await expect(page).toHaveURL(url => url.searchParams.get("globalSearchValue") === "web");
+    await value.press("Enter");
+    await expect(value).toBeFocused();
+    await expect(value).toBeInViewport();
+    for (const container of [dialog, body, type]) {
+      expect(await container.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+    }
 
-    await capture(page, "global-search-narrow-390");
+    await capture(page, "global-search-filters-320");
   });
 });

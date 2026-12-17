@@ -23,10 +23,10 @@ pub use external::{ExternalCallGuard, ExternalTarget, start_external_call};
 pub use runtime::{
     CONNECTION_PROTOCOL_LABELS, SyncJobMetricsGuard, Worker, WorkerTickGuard, record_auth_login,
     record_connection_session_event, record_db_pool_acquire_failure, record_db_pool_state,
-    record_outbox_batch, record_outbox_queue_snapshot, record_playbook_dispatch_retries,
-    record_playbook_run_outcome, record_sync_job_finished, record_sync_job_started,
-    record_worker_heartbeat, set_connection_session_state, set_license_seat_state,
-    set_playbook_run_health, start_worker_tick,
+    record_monitoring_source_poll_outcome, record_outbox_batch, record_outbox_queue_snapshot,
+    record_playbook_dispatch_retries, record_playbook_run_outcome, record_sync_job_finished,
+    record_sync_job_started, record_worker_heartbeat, set_connection_session_state,
+    set_license_seat_state, set_playbook_run_health, start_worker_tick,
 };
 pub use web::{
     API_FAILURE_CLASSES, JS_ERROR_SOURCES, PRODUCT_EVENTS, UNKNOWN_RELEASE, VITAL_METRICS,

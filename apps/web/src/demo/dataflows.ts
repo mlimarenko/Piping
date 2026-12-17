@@ -1,5 +1,6 @@
 import type { Dataflow } from "@/features/inventory/dataflows-api";
 import type { AddressGroup, Application, ApplicationRole, DataflowGroup } from "@/features/inventory/dataflowCatalog-api";
+import { DEMO_ROLE_SERVER, DEMO_SITE_AMS } from "./inventory-identities";
 
 type DemoEndpoint = Dataflow["sources"][number];
 const endpoint = (object_type: DemoEndpoint["object_type"], object_id: string | null, label: string, address_mode: DemoEndpoint["address_mode"] = "default"): DemoEndpoint => ({
@@ -42,8 +43,8 @@ const web = endpoint("dcim.device", "00000000-0000-4000-8001-000000000001", "web
 const database = endpoint("dcim.device", "00000000-0000-4000-8001-000000000002", "db-primary-01");
 const application = endpoint("virtualization.virtualmachine", "00000000-0000-4000-8001-000000000003", "app-node-02");
 const router = endpoint("dcim.device", "00000000-0000-4000-8001-000000000005", "edge-router-01");
-const servers = endpoint("dcim.devicerole", "role-srv-0000-0000-0000-000000000001", "Linux Server");
-const site = endpoint("dcim.site", "site-ams-0000-0000-0000-000000000001", "Amsterdam Edge");
+const servers = endpoint("dcim.devicerole", DEMO_ROLE_SERVER.id, DEMO_ROLE_SERVER.name);
+const site = endpoint("dcim.site", DEMO_SITE_AMS.id, DEMO_SITE_AMS.name);
 const internet = endpoint("internet", null, "Internet");
 const taggedDevices = { ...endpoint("extras.tag", "00000000-0000-4000-8000-000000009401", "Core network"), tag_object_type: "dcim.device" as const };
 const databaseRange = endpoint("ipam.iprange", "ip-range-demo-0000-0000-000000000001", "198.51.100.0/24");

@@ -595,13 +595,14 @@ function asBackendInventoryRecord(raw: unknown): BackendInventoryRecord {
  *  route selection data-driven; this cast is only for the dynamic path. */
 async function listInventoryEnvelope(
   path: string,
-  query: InventoryListParams,
+  query: InventoryListParams | Record<string, string>,
+  options?: Pick<RequestInit, "signal" | "priority">,
 ): Promise<BackendInventoryEnvelope> {
   const raw = unwrap(
     await (apiClient.GET as unknown as (
       p: string,
-      init: { params: { query: InventoryListParams } },
-    ) => Promise<{ data?: unknown; error?: unknown }>)(path, { params: { query } }),
+      init: { params: { query: typeof query } } & Pick<RequestInit, "signal" | "priority">,
+    ) => Promise<{ data?: unknown; error?: unknown }>)(path, { ...options, params: { query } }),
   );
   return asBackendInventoryEnvelope(raw);
 }
@@ -3568,16 +3569,11 @@ export const INVENTORY_MAX_PAGE_SIZE = 1000;
 export async function listChildResourcesByRouteQuery(
   entity: InventoryEntityKey,
   path: keyof paths,
-  query: InventoryRouteQuery,
+  query: InventoryRouteQuery | Record<string, string>,
+  signal?: AbortSignal,
 ): Promise<InventoryChildPage> {
   await prepareContentTypeCatalogForRead(entity);
-  const raw = unwrap(
-    await (apiClient.GET as unknown as (
-      p: string,
-      init: { params: { query: InventoryRouteQuery } },
-    ) => Promise<{ data?: unknown; error?: unknown }>)(path, { params: { query } }),
-  );
-  const envelope = asBackendInventoryEnvelope(raw);
+  const envelope = await listInventoryEnvelope(path, query, { signal });
   return {
     rows: envelope.items.map((r) => toResource(entity, r)),
     total: envelope.total,
@@ -4116,126 +4112,29 @@ export function listIpAddressesForVirtualMachine(virtualMachineId: string, signa
   }, signal);
 }
 
-/* ── Parent-scoped relation lists (inspector RelatedEntitySection) ──
- * Each filters an inventory list endpoint by a single parent FK so the
- * connections inspector can render an entity's child collections (devices at a
- * site, VMs in a cluster, …). The route strings stay in this module (single
- * source of truth); `listResourcesByRouteQuery` threads the typed parent filter.
- * The `site_id`/`cluster_id`/… server-side filters are live on the backend. */
-export function listDevicesForSite(siteId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Devices", "/api/v1/inventory/devices", {
-    site_id: siteId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
+function inventoryCollectionPath(entity: InventoryEntityKey): keyof paths {
+  const path = inventoryTableListPathFor(entity);
+  if (!path) throw new Error(`Missing inventory collection route: ${entity}`);
+  return path;
 }
 
-export function listRacksForSite(siteId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Racks", "/api/v1/inventory/racks", {
-    site_id: siteId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
+export function listInventoryRelationPage(
+  entity: InventoryEntityKey,
+  filters: Record<string, string>,
+  signal: AbortSignal,
+): Promise<InventoryChildPage> {
+  // The contact roster uses the server's default page size.
+  const query = entity === "Contact Assignments" ? filters : { ...filters, limit: DEFAULT_PAGE_SIZE, offset: 0 };
+  return listChildResourcesByRouteQuery(entity, inventoryCollectionPath(entity), query, signal);
 }
 
-export function listLocationsForSite(siteId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Locations", "/api/v1/inventory/locations", {
-    site_id: siteId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-export function listSitesForRegion(regionId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Sites", "/api/v1/inventory/sites", {
-    region_id: regionId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-export function listDevicesForCluster(clusterId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Devices", "/api/v1/inventory/devices", {
-    cluster_id: clusterId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-export function listVmsForCluster(clusterId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Virtual Machines", "/api/v1/inventory/virtual_machines", {
-    cluster_id: clusterId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-export function listDevicesForTenant(tenantId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Devices", "/api/v1/inventory/devices", {
-    tenant_id: tenantId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-export function listVmsForTenant(tenantId: string): Promise<Resource[]> {
-  return listResourcesByRouteQuery("Virtual Machines", "/api/v1/inventory/virtual_machines", {
-    tenant_id: tenantId,
-    limit: DEFAULT_PAGE_SIZE,
-    offset: 0,
-  });
-}
-
-/* ── Parent-scoped relation COUNTS (inspector RelatedEntitySection badge) ──
- * A cheap eager count for a parent-FK relation: requests `limit=1` and returns
- * only the envelope `total`, not the rows. The inspector fires these on card-open
- * (independent of section expansion) so the count badge shows the real number
- * without a click, while the full LIST fetchers above stay lazy (on expand). */
-async function countResourcesByRouteQuery(
-  path: string,
-  query: Omit<InventoryRouteQuery, "limit" | "offset"> & { offset?: number },
+export async function countInventoryResources(
+  entity: InventoryEntityKey,
+  signal: AbortSignal,
+  filters: Record<string, string> = {},
 ): Promise<number> {
-  const raw = unwrap(
-    await (apiClient.GET as unknown as (
-      p: string,
-      init: { params: { query: InventoryRouteQuery } },
-    ) => Promise<{ data?: unknown; error?: unknown }>)(path, {
-      params: { query: { ...query, limit: 1, offset: query.offset ?? 0 } },
-    }),
-  );
-  return asBackendInventoryEnvelope(raw).total;
-}
-
-export function countDevicesForSite(siteId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/devices", { site_id: siteId });
-}
-
-export function countRacksForSite(siteId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/racks", { site_id: siteId });
-}
-
-export function countLocationsForSite(siteId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/locations", { site_id: siteId });
-}
-
-export function countSitesForRegion(regionId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/sites", { region_id: regionId });
-}
-
-export function countDevicesForCluster(clusterId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/devices", { cluster_id: clusterId });
-}
-
-export function countVmsForCluster(clusterId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/virtual_machines", { cluster_id: clusterId });
-}
-
-export function countDevicesForTenant(tenantId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/devices", { tenant_id: tenantId });
-}
-
-export function countVmsForTenant(tenantId: string): Promise<number> {
-  return countResourcesByRouteQuery("/api/v1/inventory/virtual_machines", { tenant_id: tenantId });
+  const query = { ...filters, limit: 1, offset: 0 };
+  return (await listInventoryEnvelope(inventoryCollectionPath(entity), query, { signal, priority: "low" })).total;
 }
 
 /** Drop empty/undefined keys so optional fields stay absent on the wire. */
@@ -4482,6 +4381,8 @@ function toVirtualizationPayload(
       virtual_machine_type_id: body.virtualMachineTypeId === undefined ? undefined : body.virtualMachineTypeId || null,
       status: body.status,
       primary_ip: body.primaryIp,
+      primary_ip4_id: body.primaryIp4Id,
+      primary_ip6_id: body.primaryIp6Id,
       vcpus: toVmComputeNumber(body.vcpus, "vcpus"),
       memory: toVmComputeNumber(body.memory, "memory"),
       disk: toNumberOrUndefined(body.disk),
@@ -5492,6 +5393,10 @@ function toGenericInventoryPayload(
   if (inventoryEntityHasStatus(entity)) {
     payload.status = body.status;
   }
+  if (entity === "Devices") {
+    payload.primary_ip4_id = body.primaryIp4Id;
+    payload.primary_ip6_id = body.primaryIp6Id;
+  }
   for (const k of Object.keys(payload)) if (payload[k] === undefined) delete payload[k];
   return withCustomFieldsPayload(entity, body, payload);
 }
@@ -5707,22 +5612,10 @@ function withCustomFieldsPayload(
 ): Record<string, unknown> {
   if (!CUSTOM_FIELD_ENTITY_KIND[entity]) return payload;
   if (body.customFields !== undefined) payload.custom_fields = body.customFields;
-  return withLocalContextDataPayload(entity, body, payload);
-}
-
-/**
- * Forward a Device/VM `local_context_data` JSON onto its create/update payload.
- * Only Devices and Virtual Machines carry a local config context override. An
- * omitted value (`undefined`) leaves the stored override untouched; an explicit
- * `null` clears it.
- */
-function withLocalContextDataPayload(
-  entity: InventoryEntityKey,
-  body: Partial<Resource>,
-  payload: Record<string, unknown>,
-): Record<string, unknown> {
-  if (entity !== "Devices" && entity !== "Virtual Machines") return payload;
-  if (body.localContextData !== undefined) payload.local_context_data = body.localContextData;
+  if (entity === "Devices" || entity === "Virtual Machines") {
+    if (body.tags !== undefined) payload.tags = body.tags;
+    if (body.localContextData !== undefined) payload.local_context_data = body.localContextData;
+  }
   return payload;
 }
 
@@ -5791,6 +5684,17 @@ export async function updateResource(
   return toResource(entity, raw);
 }
 
+export async function appendHostComments(
+  entity: "Devices" | "Virtual Machines",
+  id: string,
+  addition: string,
+): Promise<void> {
+  const options = { params: { path: { id } }, body: { append_comments: addition } };
+  unwrap(await (entity === "Virtual Machines"
+    ? apiClient.PATCH("/api/v1/inventory/virtual_machines/{id}", options)
+    : apiClient.PATCH("/api/v1/inventory/devices/{id}", options)));
+}
+
 /** Resolve the inventory item template's polymorphic component token into the
  *  native content-type UUID. A cleared reference emits both ids as null so the
  *  pair is cleared atomically; an untouched reference stays omitted. */
@@ -5816,21 +5720,6 @@ export async function deleteResource(
   await api.delete(id);
 }
 
-/**
- * Contact assignments scoped to a single target entity UUID, via the typed
- * `object_id` contract filter. Rows are normalized through the shared
- * `toResource` projection so callers read the camelCase
- * `contactId`/`roleId`/`objectId` shape like every other inventory record.
- */
-export async function listContactAssignmentsByObject(objectId: string, signal?: AbortSignal): Promise<Resource[]> {
-  const raw = unwrap(
-    await apiClient.GET("/api/v1/inventory/contact-assignments", {
-      params: { query: { object_id: objectId } },
-      signal,
-    }),
-  );
-  return asBackendInventoryEnvelope(raw).items.map((r) => toResource("Contact Assignments", r));
-}
 
 /**
  * Create a contact assignment against the typed contract. `object_type` is the

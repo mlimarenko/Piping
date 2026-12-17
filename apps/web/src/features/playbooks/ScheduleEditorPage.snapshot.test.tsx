@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes } from "react-router";
@@ -8,6 +8,9 @@ import "@/shared/i18n";
 import ScheduleEditorPage from "./ScheduleEditorPage";
 
 const api = vi.hoisted(() => ({ jobs: vi.fn(), list: vi.fn(), get: vi.fn(), update: vi.fn(), preview: vi.fn() }));
+vi.mock("@/shared/site-runners/selectableSiteRunners", () => ({
+  useSelectableSiteRunners: () => ({ data: [], isPending: false, isError: false, error: undefined, refetch: vi.fn() }),
+}));
 vi.mock("./api", () => ({ listJobTemplates: api.jobs, listPlaybookTargetSets: api.list, getSchedule: api.get, updatePlaybookSchedule: api.update, createPlaybookSchedule: vi.fn(), previewPlaybookTargetSet: api.preview }));
 vi.mock("@/features/connections/api", () => ({ CONNECTION_TARGETS_QUERY_KEY: ["test", "connection-targets"], listConnectionTargets: vi.fn().mockResolvedValue({ items: [] }) }));
 
@@ -92,13 +95,11 @@ describe("schedule snapshot refresh", () => {
     expect(screen.queryByRole("button", { name: /update snapshot from set/i })).not.toBeInTheDocument();
   });
 
-  it("reports invalid target JSON at the advanced field and blocks saving", async () => {
+  it("preserves the saved snapshot without a duplicate JSON editor", async () => {
     mount();
     await screen.findByRole("textbox", { name: /^name$/i });
-    const json = screen.getByLabelText(/resolved fixed targets/i);
-    fireEvent.change(json, { target: { value: "{" } });
-    expect(await screen.findByText(/the targets are not valid json/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/resolved fixed targets/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
-    expect(api.update).not.toHaveBeenCalled();
+    await waitFor(() => expect(api.update).toHaveBeenCalledWith("existing", expect.objectContaining({ targets: saved.targets })));
   });
 });

@@ -5,12 +5,7 @@ import { ExternalLink } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type { Resource } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import {
   listCustomLinks,
   renderCustomLinkClient,

@@ -302,7 +302,7 @@ describe("QuickStartWizard", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Cancel$/i }));
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
     expect(onOpenChange).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /^Discard$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 

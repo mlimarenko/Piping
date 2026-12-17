@@ -96,6 +96,29 @@ async function lastFeedQuery(page: Page) {
   });
 }
 
+test("leaving Channel by Tab lets the first Escape close the active state list", async ({ page }) => {
+  await installFixture(page, "en");
+  await page.goto("/audit-logs");
+  const toolbar = page.locator("[data-audit-toolbar]");
+  const filters = toolbar.getByRole("button", { name: "Filters", exact: true });
+  const channel = toolbar.getByRole("combobox", { name: "Channel", exact: true });
+  const domain = toolbar.getByRole("combobox", { name: "State domain" });
+  await filters.press("Enter");
+  await channel.press("Enter");
+  await expect(toolbar.locator("[data-picker-panel] input")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(filters).toBeFocused();
+  await expect(channel).toHaveAttribute("aria-expanded", "false");
+  await toolbar.getByRole("button", { name: "Session lifecycle" }).press("Tab");
+  await expect(domain).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("option", { name: "Automation" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(domain).toHaveAttribute("aria-expanded", "false");
+  await expect(domain).toBeFocused();
+  await expect(filters).toHaveAttribute("aria-expanded", "true");
+});
+
 for (const variant of [
   { width: 1440, height: 1000, language: "en", theme: "light" },
   { width: 1440, height: 1000, language: "en", theme: "dark" },

@@ -1,4 +1,4 @@
-import { cloneElement, forwardRef, isValidElement, useContext, useId, type AriaAttributes, type ComponentPropsWithoutRef, type ReactNode } from "react";
+import { cloneElement, forwardRef, isValidElement, useContext, useId, useLayoutEffect, useRef, type AriaAttributes, type ComponentPropsWithoutRef, type ReactNode } from "react";
 import { Slot } from "@radix-ui/react-slot";
 import { cn } from "@/shared/lib/utils";
 import FieldLabel from "@/shared/ui-shared/FieldLabel";
@@ -74,22 +74,30 @@ const FormField = ({
   const errorId = `${generatedId}-error`;
   const labelId = `${generatedId}-label`;
   const descriptionId = error ? errorId : help ? helpId : undefined;
+  const field = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (error && document.activeElement?.getAttribute("aria-describedby")?.split(" ").includes(errorId)) {
+      field.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }, [error, errorId]);
   return (
     <FormFieldContext.Provider value={{ descriptionId, invalid: !!error }}>
       <div
+        ref={field}
         id={id}
         data-slot="form-field"
         {...(group && label ? { role: "group", "aria-labelledby": labelId } : {})}
         className={cn(
           "min-w-0",
+          error && "scroll-mb-[8px]",
           // In a FormGrid the field adopts the band's label/control/help tracks,
           // so a wrapped label moves every control in the band, not just its own.
-          rowGrid ? "grid grid-rows-subgrid gap-y-2" : "flex flex-col gap-2",
+          rowGrid ? "grid grid-rows-subgrid gap-y-2 max-sm:flex max-sm:flex-col" : "flex flex-col gap-2",
           className,
         )}
       >
         {label ? (
-          <div className="flex min-w-0 flex-wrap items-start gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <FieldLabel
               id={labelId}
               htmlFor={htmlFor}
@@ -103,7 +111,7 @@ const FormField = ({
         ) : rowGrid ? (
           // Labels are optional, but a label-less field must still start in the
           // shared control track rather than the label track.
-          <div aria-hidden="true" />
+          <div aria-hidden="true" className="max-sm:hidden" />
         ) : null}
         <FormRowGridContext.Provider value={false}>
           {rowGrid ? <div data-slot="form-field-control" className="min-w-0 space-y-2">{children}</div> : children}
@@ -112,7 +120,7 @@ const FormField = ({
           <p id={errorId} role="alert" className="text-xs leading-snug text-status-negative">{error}</p>
         ) : help ? (
           <p id={helpId} className="text-xs leading-snug text-muted-foreground">{help}</p>
-        ) : rowGrid ? <div aria-hidden="true" /> : null}
+        ) : rowGrid ? <div aria-hidden="true" className="max-sm:hidden" /> : null}
       </div>
     </FormFieldContext.Provider>
   );

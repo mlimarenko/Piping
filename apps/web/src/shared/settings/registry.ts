@@ -1,6 +1,7 @@
 import { DEFAULT_UI_SCALE, sanitizeUiScale } from "@/shared/ui-scale";
 import { INVENTORY_ORDERING_SETTING, normalizeInventoryOrdering } from "./inventoryOrdering";
 import { DEFAULT_TREE_CONFIG, normalizeTreeConfig } from "./treeConfig";
+import { DEFAULT_HOST_CARD_LAYOUT, HOST_CARD_LAYOUT_KEYS, normalizeHostCardLayout } from "./hostCardLayout";
 
 export type ThemeMode = "light" | "dark" | "system";
 export type LanguageCode = "en" | "ru";
@@ -24,6 +25,9 @@ export type SettingCachePolicy = "none" | "bootstrap";
 export type SettingControl = "select" | "text" | "boolean" | "number" | "json";
 export type SettingVisibility = "all" | "admin";
 export type ConnectionOpenInNewTabProtocol = "ssh" | "rdp" | "vnc";
+export type HostPlaybookActionVisibility = "show" | "hide";
+export const HOST_PLAYBOOK_ACTIONS_SETTING = "connections.playbook_actions.host_card";
+export const DEFAULT_HOST_PLAYBOOK_ACTIONS: HostPlaybookActionVisibility = "show";
 
 /** How a compact Connections surface presents a target's monitoring. */
 export type MonitoringPresentation = "profile" | "availability";
@@ -125,6 +129,8 @@ export interface SettingDefinition<T = unknown> {
   internal?: boolean;
   options?: readonly { value: unknown; labelKey: string }[];
   placeholderKey?: string;
+  /** Offer deletion of the personal override as an option in a server select. */
+  inheritChoice?: boolean;
 }
 
 export const TABLE_PAGE_SIZE_OPTIONS = [50, 100, 250, 500, 1000] as const;
@@ -180,7 +186,12 @@ export function normalizeTablePageSize(value: unknown): number {
 
 export interface TableColumnVisibilityEntry {
   hidden: string[];
+  order?: string[];
+  widths?: Record<string, number>;
+  pinned?: string[];
 }
+export const MIN_TABLE_COLUMN_WIDTH = 80;
+export const MAX_TABLE_COLUMN_WIDTH = 800;
 export type TableColumnVisibilityValue = Record<string, TableColumnVisibilityEntry>;
 
 /**
@@ -269,7 +280,27 @@ export function normalizeTableColumnVisibility(value: unknown): TableColumnVisib
           ),
         )
       : [];
-    result[normalizedTableId] = { hidden };
+    const normalizeKeys = (keys: unknown) => Array.isArray(keys)
+      ? Array.from(new Set(keys.filter((key): key is string => typeof key === "string")
+          .map((key) => key.trim()).filter(Boolean)))
+      : undefined;
+    const order = normalizeKeys(entry.order);
+    const pinned = normalizeKeys(entry.pinned);
+    const widths: Record<string, number> = {};
+    if (isRecord(entry.widths)) {
+      for (const [key, width] of Object.entries(entry.widths)) {
+        const normalizedKey = key.trim();
+        if (normalizedKey && typeof width === "number" && Number.isFinite(width)) {
+          widths[normalizedKey] = Math.max(MIN_TABLE_COLUMN_WIDTH, Math.min(MAX_TABLE_COLUMN_WIDTH, Math.round(width)));
+        }
+      }
+    }
+    result[normalizedTableId] = {
+      hidden,
+      ...(order ? { order } : {}),
+      ...(pinned ? { pinned } : {}),
+      ...(Object.keys(widths).length ? { widths } : {}),
+    };
   }
   return result;
 }
@@ -548,6 +579,17 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     normalize: normalizeTreeConfig,
     control: "json",
   },
+  ...(["device", "virtual_machine"] as const).map((kind): SettingDefinition => ({
+    key: HOST_CARD_LAYOUT_KEYS[kind],
+    titleKey: `hostCardLayout.${kind}`,
+    descriptionKey: "hostCardLayout.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: DEFAULT_HOST_CARD_LAYOUT,
+    normalize: normalizeHostCardLayout,
+    control: "json",
+  })),
   {
     key: "connections.tree.collapsed",
     internal: true,
@@ -559,6 +601,22 @@ export const SERVER_SETTING_DEFINITIONS: readonly SettingDefinition[] = [
     defaultValue: { version: 1, byScope: {} },
     normalize: identityJson({ version: 1, byScope: {} }),
     control: "json",
+  },
+  {
+    key: HOST_PLAYBOOK_ACTIONS_SETTING,
+    titleKey: "settingsRegistry.hostPlaybookActions.title",
+    descriptionKey: "settingsRegistry.hostPlaybookActions.description",
+    category: "connections",
+    persistence: "server",
+    cachePolicy: "none",
+    defaultValue: DEFAULT_HOST_PLAYBOOK_ACTIONS,
+    normalize: (value): HostPlaybookActionVisibility => value === "show" ? "show" : "hide",
+    control: "select",
+    inheritChoice: true,
+    options: [
+      { value: "show", labelKey: "settingsRegistry.hostPlaybookActions.show" },
+      { value: "hide", labelKey: "settingsRegistry.hostPlaybookActions.hide" },
+    ],
   },
   {
     key: "connections.open_in_new_tab",

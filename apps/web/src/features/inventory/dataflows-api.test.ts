@@ -19,8 +19,9 @@ describe("dataflows typed API domain", () => {
     const body = { object_type: "dcim.region", object_id: "region", address_mode: "selected", ipaddresses: ["ip-1"] } as const;
     const resolution = { endpoint: { ...body, ipaddresses: ["ip-1"], label: "Region A" }, members: [{ host: { object_type: "dcim.device", object_id: "host", label: "Host" }, addresses: [{ cidr: "192.0.2.1/32", vrf_id: null }], diagnostics: [] }], addresses: [{ cidr: "192.0.2.1/32", vrf_id: null }], diagnostics: [], ipaddresses: [{ id: "ip-1", address: "192.0.2.1/24", vrf_id: null }], default_ipaddresses: ["ip-1"] } satisfies DataflowEndpointResolution;
     client.POST.mockResolvedValue({ data: resolution });
-    expect(await resolveDataflowEndpoint({ ...body, ipaddresses: ["ip-1"] })).toEqual(resolution);
-    expect(client.POST).toHaveBeenCalledWith("/api/v1/inventory/dataflows/endpoint-resolution", { body });
+    const { signal } = new AbortController();
+    expect(await resolveDataflowEndpoint({ ...body, ipaddresses: ["ip-1"] }, signal)).toEqual(resolution);
+    expect(client.POST).toHaveBeenCalledWith("/api/v1/inventory/dataflows/endpoint-resolution", { body, signal });
     expect(client.GET).not.toHaveBeenCalled();
   });
   it("collects the canonical list envelope across pages", async () => {

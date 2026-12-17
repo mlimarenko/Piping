@@ -17,19 +17,24 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 
+use crate::contexts::playbooks::domain::catalog::{
+    CatalogConfiguration, CatalogItemRevision, CatalogItemSource, CatalogSubset,
+    PlaybookCatalogItem, PlaybookCatalogPage, project_id as builtin_project_id,
+};
 use crate::contexts::playbooks::domain::{
     BuiltinCatalog, BuiltinJobLookup, BuiltinUnavailableReason, InventorySelection, JobTemplate,
-    JobTokenAudience, LaunchOptions, LaunchSpec, ParameterOverrides, PlaybookArtifact,
-    PlaybookAssignment, PlaybookAssignmentScopeKind, PlaybookCancelOutcome,
-    PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun, PlaybookRunEvent,
-    PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus, PlaybookRunTriggerKind,
-    PlaybookSchedule, PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy,
-    PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
-    PlaybookTargetSet, PlaybookTargetSetListItem, PlaybookTargetSetMode, PlaybookTargetSetPreview,
-    Project, ProjectAuth, ProjectEntry, ProjectEntryContent, ProjectRevision, ProjectSource,
-    ResolvedTarget, ResolvedVarsSchema, RevisionSelection, SCHEDULE_OWNER_ACCESS_REVOKED,
-    ScheduleTargets, VarsSchemaSource, builtin_definition_change, compile_vars_schema, job_id,
-    resolve_parameters, resolve_vars_schema, validate_parameter_declarations,
+    JobTokenAudience, LaunchInventory, LaunchOptions, LaunchSpec, OutboundRecipient,
+    ParameterOverrides, PlaybookArtifact, PlaybookAssignment, PlaybookAssignmentScopeKind,
+    PlaybookCancelOutcome, PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun,
+    PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
+    PlaybookRunTriggerKind, PlaybookSchedule, PlaybookScheduleConcurrencyPolicy,
+    PlaybookScheduleMisfirePolicy, PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem,
+    PlaybookTargetSelectorPreview, PlaybookTargetSet, PlaybookTargetSetListItem,
+    PlaybookTargetSetMode, PlaybookTargetSetPreview, Project, ProjectAuth, ProjectEntry,
+    ProjectEntryContent, ProjectRevision, ProjectSource, ResolvedTarget, ResolvedVarsSchema,
+    RevisionSelection, SCHEDULE_OWNER_ACCESS_REVOKED, ScheduleOutboundRunner, ScheduleTargets,
+    VarsSchemaSource, builtin_definition_change, compile_vars_schema, resolve_parameters,
+    resolve_vars_schema, validate_parameter_declarations,
 };
 use crate::contexts::playbooks::infrastructure::persistence::{
     AppendRunGroupEventBatchOutcome, CallbackTokenAuth, CompleteRunBatchItemRecord,
@@ -37,20 +42,20 @@ use crate::contexts::playbooks::infrastructure::persistence::{
     CreateExecutionEnvironmentRecord, CreateJobTemplateRecord, CreateJobTokenRecord,
     CreateProjectRecord, CreateRunEventRecord, CreateRunGroupCallbackTokenRecord,
     CreateRunGroupEventRecord, CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord,
-    DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
-    LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
-    PlaybookAssignmentListFilter, PlaybookIdentitySearch, PlaybookIdentitySearchItem,
-    PlaybookRepository, PlaybookRunListFilter, PlaybookScheduleListFilter,
-    PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
-    ScheduleOccurrenceAdvanceRecord, SetActiveRunTimeoutsRecord, SqlxPlaybookRepository,
-    StartLeasedRunsRecord, StaticTargetMemberRecord, TimeoutStuckRunsRecord,
-    UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
+    DueScheduleRecord, FencedOutboundRun, FinalizeRunGroupCancelRecord,
+    FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
+    LeasedScheduleOccurrenceRecord, OutboundRunCheck, PlaybookAssignmentListFilter,
+    PlaybookIdentitySearch, PlaybookIdentitySearchItem, PlaybookRepository, PlaybookRunListFilter,
+    PlaybookScheduleListFilter, PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord,
+    RunGroupWithRuns, RunLeaseQueue, ScheduleOccurrenceAdvanceRecord, SetActiveRunTimeoutsRecord,
+    SqlxPlaybookRepository, StartLeasedRunsRecord, StaticTargetMemberRecord,
+    TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
 };
 use piping_inventory_domain::access_control::application::OwnedStatusAuthority;
-use piping_inventory_domain::access_control::domain::Principal;
 use piping_inventory_domain::access_control::domain::principal::{
     ServicePrincipalScope, load_service_principal,
 };
+use piping_inventory_domain::access_control::domain::{Principal, ResourceType};
 use piping_inventory_domain::audit::domain::{AuditContext, AuditCorrelation, AuditDecision};
 use piping_inventory_domain::config::ApprovedPlaybookLaunchConfig;
 use piping_inventory_domain::config::constants::{
@@ -63,6 +68,57 @@ use piping_inventory_domain::shared::pagination::PageResult;
 use piping_inventory_domain::shared::request_context::{PlaybookJobBinding, RequestContext};
 
 use crate::contexts::playbooks::domain::parameters::canonical_json;
+
+mod managed_launch;
+pub use managed_launch::{
+    ManagedLaunchInput, ManagedLaunchPreview, ManagedLaunchSource, OutboundRunnerSelection,
+    RepeatManagedLaunchBlockedReason, RepeatManagedLaunchDraft, RepeatManagedLaunchTarget,
+};
+
+#[derive(Clone, Copy)]
+struct ManagedLaunchSelection<'a> {
+    target_ids: &'a [Uuid],
+    outbound_runner: Option<OutboundRunnerSelection>,
+}
+
+/// Request context that may scope a runner grant for this principal.
+///
+/// A service principal has no HTTP request identity; its grant is evaluated from
+/// policy. A user keeps the current request's token ceiling.
+fn runner_authorization_context<'a>(
+    principal: &Principal,
+    context: &'a RequestContext,
+) -> Option<&'a RequestContext> {
+    matches!(principal, Principal::User { .. }).then_some(context)
+}
+
+/// Authoritative recipient facts for one runner the caller may execute on.
+///
+/// All three values come from the stored control row after the explicit runner
+/// grant is checked; nothing here is taken from the request body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AuthorizedSiteRunner {
+    pub(crate) runner_id: Uuid,
+    pub(crate) site_id: Uuid,
+    pub(crate) generation: i64,
+}
+
+#[derive(Clone, Copy)]
+enum TemplateLaunchChecks<'a> {
+    Standard,
+    Direct {
+        require_enabled: bool,
+        target_ids: Option<&'a [Uuid]>,
+    },
+    ConfirmedSelection {
+        caller: &'a RequestContext,
+        revision_id: Uuid,
+        /// Explicit selection the guarded launch proof was issued for. Managed
+        /// inventory intersects it with the saved membership before resolving
+        /// any target rows.
+        selection: ManagedLaunchSelection<'a>,
+    },
+}
 
 const PLAYBOOK_NAME_MAX_CHARS: usize = 200;
 const PLAYBOOK_TEMPLATE_NAME_MAX_CHARS: usize = 200;
@@ -149,6 +205,34 @@ pub struct CreateProjectInput {
     pub name: String,
     pub description: Option<String>,
     pub source: ProjectSource,
+    pub initial_entries: Option<Vec<ProjectEntry>>,
+    /// Write-only HTTPS credential to create and bind in the project-create
+    /// transaction. The caller must submit an anonymous Git source; the stored
+    /// projection carries only the generated named-secret UUID.
+    pub new_credential: Option<NewProjectHttpsCredential>,
+}
+
+/// Write-only HTTPS credential material for a new Git project.
+///
+/// The type deliberately has no `Serialize` implementation and a redacted
+/// `Debug`, so request values cannot reach responses, logs or audit payloads
+/// through the shared input types.
+#[derive(Clone, Deserialize)]
+pub struct NewProjectHttpsCredential {
+    /// Basic-auth username. `None` selects a bearer token.
+    pub username: Option<String>,
+    /// Token or password. Never read back through any project route.
+    pub value: String,
+}
+
+impl std::fmt::Debug for NewProjectHttpsCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NewProjectHttpsCredential")
+            .field("username", &self.username)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -371,21 +455,10 @@ fn stamp_launch_audit_metadata(
     metadata
 }
 
-fn narrow_manual_targets(
-    spec: &mut LaunchSpec,
-    target_ids: Option<&[Uuid]>,
-) -> Result<(), AppError> {
-    let Some(target_ids) = target_ids else {
-        return Ok(());
-    };
-    if !matches!(spec.inventory, InventorySelection::Managed { .. }) {
+fn validate_explicit_target_ids(target_ids: &[Uuid]) -> Result<HashSet<Uuid>, AppError> {
+    if target_ids.is_empty() || target_ids.len() > PLAYBOOK_RUN_MAX_TARGET_LIMIT as usize {
         return Err(AppError::Validation(
-            "Manual target selection requires managed inventory".into(),
-        ));
-    }
-    if target_ids.is_empty() {
-        return Err(AppError::Validation(
-            "Manual target selection must not be empty".into(),
+            "The explicit target selection is empty or exceeds the launch limit".into(),
         ));
     }
     let selected: HashSet<_> = target_ids.iter().copied().collect();
@@ -394,6 +467,48 @@ fn narrow_manual_targets(
             "Manual target selection must contain unique, valid target IDs".into(),
         ));
     }
+    Ok(selected)
+}
+
+fn ensure_editable_environment(id: Uuid) -> Result<(), AppError> {
+    if id == crate::contexts::playbooks::domain::catalog::packaged_environment_id() {
+        return Err(AppError::Forbidden(
+            "The packaged execution environment is managed by the installation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_launch_options(
+    mut options: LaunchOptions,
+    source: &VarsSchemaSource,
+    entries: &[ProjectEntry],
+    overrides: &Value,
+) -> Result<(LaunchOptions, Option<ResolvedVarsSchema>), AppError> {
+    let vars_schema = resolve_vars_schema(source, entries)?;
+    let parameters = resolve_parameters(
+        vars_schema.as_ref(),
+        &options.extra_vars,
+        overrides,
+        &options.secret_refs,
+    )?;
+    options.extra_vars = parameters.effective;
+    Ok((options, parameters.schema))
+}
+
+fn narrow_manual_targets(
+    spec: &mut LaunchSpec,
+    target_ids: Option<&[Uuid]>,
+) -> Result<(), AppError> {
+    let Some(target_ids) = target_ids else {
+        return Ok(());
+    };
+    if !matches!(spec.inventory, LaunchInventory::Managed { .. }) {
+        return Err(AppError::Validation(
+            "Manual target selection requires managed inventory".into(),
+        ));
+    }
+    let selected = validate_explicit_target_ids(target_ids)?;
     let resolved: HashSet<_> = spec
         .targets
         .iter()
@@ -572,6 +687,9 @@ pub struct UpdateProjectInput {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub source: Option<ProjectSource>,
+    /// Write-only replacement credential. Requires an anonymous Git source and
+    /// creates the replacement secret in the update transaction.
+    pub new_credential: Option<NewProjectHttpsCredential>,
 }
 
 /// Partial update for a job template. Absent fields keep the stored value; the
@@ -669,13 +787,19 @@ pub struct LaunchJobTemplateInput {
 }
 
 /// Effective parameter declaration exposed to clients: the single provenance
-/// plus the resolved JSON Schema and its revision. `schema` is absent only when
+/// plus the resolved JSON Schema and its digest. `schema` is absent only when
 /// the template declares no parameters.
 #[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct JobTemplateVarsSchema {
     pub source: VarsSchemaSource,
     pub schema: Option<Value>,
+    /// Digest of the resolved schema document, not a project revision identity.
     pub revision: Option<String>,
+    /// The project revision this response proved and read, or null when an
+    /// inline/no-schema template was read without a revision expectation.
+    pub project_revision_id: Option<Uuid>,
+    /// The Git commit OID of the checked revision, when its snapshot records one.
+    pub source_commit_oid: Option<String>,
 }
 
 /// An explicit credential account / shared-credential-set referenced by a run
@@ -759,6 +883,7 @@ pub struct CreateScheduleInput {
     pub template_id: Uuid,
     pub service_principal_id: Option<Uuid>,
     pub targets: ScheduleTargets,
+    pub outbound_runner: Option<ScheduleOutboundRunner>,
     /// Run-level parameter values applied at every fire.
     pub overrides: Option<ParameterOverrides>,
     pub name: String,
@@ -775,6 +900,9 @@ pub struct CreateScheduleInput {
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleInput {
     pub targets: Option<ScheduleTargets>,
+    /// `None` keeps the stored runner; `Some(None)` clears it to the bundled
+    /// runner; `Some(Some(_))` replaces it after live authorization.
+    pub outbound_runner: Option<Option<ScheduleOutboundRunner>>,
     /// Replace the stored run overrides when present.
     pub overrides: Option<ParameterOverrides>,
     pub name: Option<String>,
@@ -929,6 +1057,20 @@ pub struct PlaybookRunGroupCreated {
 pub struct PlaybookRunGroupDetail {
     pub run_group: PlaybookRunGroup,
     pub runs: Vec<PlaybookRun>,
+    /// Reason stamped by the worker when the group failed before its first dispatch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_dispatch_refusal:
+        Option<crate::contexts::playbooks::domain::PlaybookPreDispatchRefusal>,
+}
+
+impl From<RunGroupWithRuns> for PlaybookRunGroupDetail {
+    fn from(result: RunGroupWithRuns) -> Self {
+        Self {
+            run_group: result.run_group,
+            runs: result.runs,
+            pre_dispatch_refusal: result.pre_dispatch_refusal,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -997,6 +1139,7 @@ where
     repo: Arc<R>,
     launch_authorizer: Option<Arc<dyn PlaybookLaunchAuthorizer>>,
     runner_client: Option<crate::contexts::playbooks::infrastructure::AnsibleRunnerClient>,
+    outbound_max_targets: Option<u32>,
     builtin_catalog: BuiltinCatalog,
     /// Explicitly configured execution environment for builtin jobs; unset means
     /// builtin jobs stay unavailable.
@@ -1069,6 +1212,86 @@ pub trait PlaybookLaunchAuthorizer: Send + Sync {
         request_context: Option<&RequestContext>,
         template_id: Uuid,
     ) -> Result<(), AppError>;
+
+    async fn authorize_launch_read(
+        &self,
+        _context: &RequestContext,
+        _resource: ResourceType,
+        _id: Uuid,
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Launch preview read is not authorized".into(),
+        ))
+    }
+
+    async fn authorize_launch_target_reads(
+        &self,
+        _context: &RequestContext,
+        _target_ids: &[Uuid],
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Launch target read is not authorized".into(),
+        ))
+    }
+
+    /// Authorize the caller's explicit `ExecuteNative` grant on one enrolled
+    /// outbound runner. The runner UUID is the durable policy resource; the
+    /// site and generation are read from the stored control row and never
+    /// supplied by the caller. PIP-833's Git acquisition path reuses this check
+    /// instead of inferring authority from Inventory or project grants.
+    async fn authorize_outbound_runner(
+        &self,
+        _principal: &Principal,
+        _context: &RequestContext,
+        _runner_id: Uuid,
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Outbound runner authorization is unavailable".into(),
+        ))
+    }
+
+    /// Context-optional variant for durable schedule owners.
+    ///
+    /// Scheduled fires have no HTTP request; the stored owner or service
+    /// principal is re-resolved and checked with the same runner grant. The
+    /// request-scoped method remains the path for operator selection.
+    async fn authorize_outbound_runner_for_principal(
+        &self,
+        _principal: &Principal,
+        _request_context: Option<&RequestContext>,
+        _runner_id: Uuid,
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Outbound runner authorization is unavailable".into(),
+        ))
+    }
+
+    /// Return the addressed targets the caller may still repeat. Eligibility is
+    /// the same live `Read` plus `Connect`/`DelegateCredentials` ceiling a
+    /// managed launch applies; a denied target is omitted instead of failing the
+    /// whole prefill.
+    async fn filter_managed_launch_targets(
+        &self,
+        _context: &RequestContext,
+        _target_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, AppError> {
+        Err(AppError::Forbidden(
+            "Managed launch target authorization is unavailable".into(),
+        ))
+    }
+
+    async fn authorize_project_launch(
+        &self,
+        _principal: &Principal,
+        _context: Option<&RequestContext>,
+        _project_id: Uuid,
+        _revision_id: Uuid,
+        _environment_id: Uuid,
+    ) -> Result<(), AppError> {
+        Err(AppError::Forbidden(
+            "Project launch is not authorized".into(),
+        ))
+    }
 
     async fn authorize_owned_status(
         &self,
@@ -1159,8 +1382,8 @@ where
         else {
             return Ok(None);
         };
-        if spec.template_id != template_id
-            || !matches!(&spec.inventory, InventorySelection::Managed { .. })
+        if spec.template_id != Some(template_id)
+            || !matches!(&spec.inventory, LaunchInventory::Managed { .. })
             || spec.targets.len() != 1
             || spec.targets[0].target_id.is_none()
         {
@@ -1176,6 +1399,7 @@ where
             repo,
             launch_authorizer: None,
             runner_client: None,
+            outbound_max_targets: None,
             builtin_catalog: BuiltinCatalog::unavailable(
                 "the bundled playbook catalog has not been loaded",
             ),
@@ -1204,6 +1428,11 @@ where
         runner_client: crate::contexts::playbooks::infrastructure::AnsibleRunnerClient,
     ) -> Self {
         self.runner_client = Some(runner_client);
+        self
+    }
+
+    pub(crate) fn with_outbound_max_targets(mut self, max_targets: Option<u32>) -> Self {
+        self.outbound_max_targets = max_targets;
         self
     }
 
@@ -1243,7 +1472,7 @@ where
         // The execution environment is instance-owned, so an existing job row is
         // looked up by its deterministic identity before any config-only branch:
         // removing the configured default must not hide a seeded, enabled job.
-        let template_id = template.template_id.unwrap_or_else(|| job_id(slug));
+        let template_id = template.id;
         let unavailable = |reason| BuiltinJobLookup {
             slug: slug.to_string(),
             template_id: Some(template_id),
@@ -1255,31 +1484,11 @@ where
                 slug: slug.to_string(),
                 template_id: None,
                 available: false,
-                unavailable_reason: Some(if self.configured_execution_environment().is_none() {
-                    BuiltinUnavailableReason::ExecutionEnvironmentNotConfigured
-                } else {
-                    BuiltinUnavailableReason::TemplateNotSeeded
-                }),
+                unavailable_reason: Some(self.unseeded_catalog_reason()),
             });
         };
-        // Availability follows the persisted row, because the execution
-        // environment is an instance setting an operator may retarget. The
-        // configured default only seeds a new row.
-        let environment = self
-            .repo
-            .get_execution_environment(row.execution_environment_id)
-            .await?;
-        if !environment.is_some_and(|environment| environment.enabled) {
-            return Ok(unavailable(
-                BuiltinUnavailableReason::ExecutionEnvironmentUnavailable,
-            ));
-        }
-        let targets_configured = match &row.inventory {
-            InventorySelection::Native { sources, .. } => !sources.is_empty(),
-            InventorySelection::Managed { .. } => true,
-        };
-        if !targets_configured {
-            return Ok(unavailable(BuiltinUnavailableReason::TargetsNotConfigured));
+        if let Some(reason) = self.catalog_dependency_failure(&row).await? {
+            return Ok(unavailable(reason));
         }
         match self.validate_builtin_revision(&row).await {
             Ok(()) => {}
@@ -1294,6 +1503,270 @@ where
             available: true,
             unavailable_reason: None,
         })
+    }
+
+    pub async fn list_catalog(
+        &self,
+        subset: CatalogSubset,
+        search: Option<&str>,
+        limit: u32,
+        offset: u32,
+        can_read: impl Fn(ResourceType, Uuid) -> Result<bool, AppError> + Sync,
+    ) -> Result<PlaybookCatalogPage, AppError> {
+        let mut page = PlaybookCatalogPage {
+            items: Vec::new(),
+            total: 0,
+            limit,
+            offset,
+            builtin_unavailable: None,
+        };
+        match subset {
+            CatalogSubset::Builtin => {
+                if !can_read(ResourceType::PlaybookProject, builtin_project_id())? {
+                    return Err(AppError::Forbidden("Access denied".into()));
+                }
+                let Some(catalog) = self.builtin_catalog.loaded() else {
+                    page.builtin_unavailable = Some(BuiltinUnavailableReason::CatalogNotLoaded);
+                    return Ok(page);
+                };
+                if catalog.project_id != builtin_project_id() {
+                    return Err(Self::catalog_changed());
+                }
+                let search = search.unwrap_or_default().trim().to_lowercase();
+                let mut entries: Vec<_> = catalog.entries.iter().collect();
+                entries.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+                for entry in entries {
+                    if (!search.is_empty()
+                        && !entry.name.to_lowercase().contains(&search)
+                        && !entry
+                            .description
+                            .as_ref()
+                            .is_some_and(|text| text.to_lowercase().contains(&search)))
+                        || (entry.system && !can_read(ResourceType::PlaybookJobTemplate, entry.id)?)
+                    {
+                        continue;
+                    }
+                    page.total += 1;
+                    if page.total <= u64::from(offset) || page.items.len() == limit as usize {
+                        continue;
+                    }
+                    let (source, configuration, template_id, revision) = if !entry.system {
+                        let revision =
+                            can_read(ResourceType::PlaybookProjectRevision, catalog.revision_id)?
+                                .then_some(CatalogItemRevision {
+                                    id: catalog.revision_id,
+                                    source_commit_oid: None,
+                                });
+                        (
+                            CatalogItemSource::Example,
+                            CatalogConfiguration::RequiresSetup,
+                            None,
+                            revision,
+                        )
+                    } else if let Some(row) = self.repo.get_job_template(entry.id).await? {
+                        if row.project_id != catalog.project_id {
+                            return Err(Self::catalog_changed());
+                        }
+                        let project = self
+                            .repo
+                            .get_project(row.project_id)
+                            .await?
+                            .ok_or_else(Self::catalog_changed)?;
+                        let (configuration, revision) = self
+                            .catalog_configuration(&row, &project, &can_read)
+                            .await?;
+                        (
+                            CatalogItemSource::System,
+                            configuration,
+                            Some(row.id),
+                            revision,
+                        )
+                    } else {
+                        (
+                            CatalogItemSource::System,
+                            CatalogConfiguration::Unavailable {
+                                reason: self.unseeded_catalog_reason(),
+                            },
+                            None,
+                            None,
+                        )
+                    };
+                    page.items.push(PlaybookCatalogItem {
+                        id: entry.id,
+                        slug: Some(entry.slug.clone()),
+                        name: entry.name.clone(),
+                        description: entry.description.clone(),
+                        source,
+                        project_id: catalog.project_id,
+                        template_id,
+                        revision,
+                        configuration,
+                    });
+                }
+            }
+            CatalogSubset::Own => {
+                for (template_id, project_id) in self.repo.own_catalog_job_addresses(search).await?
+                {
+                    if !can_read(ResourceType::PlaybookJobTemplate, template_id)?
+                        || !can_read(ResourceType::PlaybookProject, project_id)?
+                    {
+                        continue;
+                    }
+                    page.total += 1;
+                    if page.total <= u64::from(offset) || page.items.len() == limit as usize {
+                        continue;
+                    }
+                    let row = self
+                        .repo
+                        .get_job_template(template_id)
+                        .await?
+                        .ok_or_else(Self::catalog_changed)?;
+                    if row.project_id != project_id {
+                        return Err(Self::catalog_changed());
+                    }
+                    let project = self
+                        .repo
+                        .get_project(project_id)
+                        .await?
+                        .ok_or_else(Self::catalog_changed)?;
+                    let source = match &project.source {
+                        ProjectSource::Editable => CatalogItemSource::Editable,
+                        ProjectSource::Git { .. } => CatalogItemSource::Git,
+                        ProjectSource::System { .. } => return Err(Self::catalog_changed()),
+                    };
+                    let (configuration, revision) = self
+                        .catalog_configuration(&row, &project, &can_read)
+                        .await?;
+                    page.items.push(PlaybookCatalogItem {
+                        id: row.id,
+                        slug: None,
+                        name: row.name,
+                        description: None,
+                        source,
+                        project_id,
+                        template_id: Some(template_id),
+                        revision,
+                        configuration,
+                    });
+                }
+            }
+        }
+        Ok(page)
+    }
+
+    fn catalog_changed() -> AppError {
+        AppError::Conflict("The playbook catalogue changed. Reload it and try again.".into())
+    }
+
+    fn unseeded_catalog_reason(&self) -> BuiltinUnavailableReason {
+        if self.configured_execution_environment().is_none() {
+            BuiltinUnavailableReason::ExecutionEnvironmentNotConfigured
+        } else {
+            BuiltinUnavailableReason::TemplateNotSeeded
+        }
+    }
+
+    async fn catalog_dependency_failure(
+        &self,
+        row: &JobTemplate,
+    ) -> Result<Option<BuiltinUnavailableReason>, AppError> {
+        let environment = self
+            .repo
+            .get_execution_environment(row.execution_environment_id)
+            .await?;
+        if !environment.is_some_and(|environment| environment.enabled) {
+            return Ok(Some(
+                BuiltinUnavailableReason::ExecutionEnvironmentUnavailable,
+            ));
+        }
+        let targets_configured = match &row.inventory {
+            InventorySelection::Native { sources, .. } => !sources.is_empty(),
+            InventorySelection::Managed { .. } => true,
+        };
+        Ok((!targets_configured).then_some(BuiltinUnavailableReason::TargetsNotConfigured))
+    }
+
+    async fn catalog_configuration(
+        &self,
+        row: &JobTemplate,
+        project: &Project,
+        can_read: &(impl Fn(ResourceType, Uuid) -> Result<bool, AppError> + Sync),
+    ) -> Result<(CatalogConfiguration, Option<CatalogItemRevision>), AppError> {
+        let revision_id = match Self::selected_template_revision_id(row, project) {
+            Ok(id) => Some(id),
+            Err(AppError::Validation(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let (revision_denied, revision) = match revision_id {
+            Some(id) if can_read(ResourceType::PlaybookProjectRevision, id)? => (
+                false,
+                self.repo.project_revision_identity(project.id, id).await?,
+            ),
+            Some(_) => (true, None),
+            None => (false, None),
+        };
+        let configuration = self
+            .catalog_configuration_status(
+                row,
+                project,
+                revision_denied,
+                revision.as_ref(),
+                can_read,
+            )
+            .await?;
+        Ok((configuration, revision))
+    }
+
+    async fn catalog_configuration_status(
+        &self,
+        row: &JobTemplate,
+        project: &Project,
+        revision_denied: bool,
+        revision: Option<&CatalogItemRevision>,
+        can_read: &(impl Fn(ResourceType, Uuid) -> Result<bool, AppError> + Sync),
+    ) -> Result<CatalogConfiguration, AppError> {
+        if !row.enabled {
+            return Ok(CatalogConfiguration::Disabled);
+        }
+        if !can_read(
+            ResourceType::PlaybookExecutionEnvironment,
+            row.execution_environment_id,
+        )? || (matches!(&row.inventory, InventorySelection::Managed { target_set_id }
+                if !can_read(ResourceType::PlaybookTargetSet, *target_set_id)?))
+        {
+            return Ok(CatalogConfiguration::ReadAccessRequired);
+        }
+        if let Some(reason) = self.catalog_dependency_failure(row).await? {
+            return Ok(CatalogConfiguration::Unavailable { reason });
+        }
+        if let InventorySelection::Managed { target_set_id } = &row.inventory
+            && self.repo.get_target_set(*target_set_id).await?.is_none()
+        {
+            return Ok(CatalogConfiguration::Unavailable {
+                reason: BuiltinUnavailableReason::TargetsNotConfigured,
+            });
+        }
+        if revision_denied {
+            return Ok(CatalogConfiguration::ReadAccessRequired);
+        }
+        let unavailable = CatalogConfiguration::Unavailable {
+            reason: BuiltinUnavailableReason::RevisionUnavailable,
+        };
+        let Some(revision) = revision else {
+            return Ok(unavailable);
+        };
+        if matches!(&project.source, ProjectSource::System { .. }) {
+            match self
+                .checked_project_revision(project.id, revision.id)
+                .await
+                .and_then(|snapshot| Self::validate_builtin_snapshot(row, &snapshot))
+            {
+                Ok(()) => {}
+                Err(AppError::Validation(_) | AppError::NotFound(_)) => return Ok(unavailable),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(CatalogConfiguration::Configured)
     }
 
     /// The single explicitly enabled execution environment for builtin jobs.
@@ -1420,6 +1893,18 @@ where
         id: Uuid,
     ) -> Result<Option<PlaybookExecutionEnvironment>, AppError> {
         self.repo.get_execution_environment(id).await
+    }
+
+    pub async fn default_execution_environment(
+        &self,
+        configured: Option<Uuid>,
+    ) -> Result<Option<PlaybookExecutionEnvironment>, AppError> {
+        let id = crate::contexts::playbooks::domain::catalog::default_environment_id(configured);
+        Ok(self
+            .repo
+            .get_execution_environment(id)
+            .await?
+            .filter(|item| item.enabled))
     }
 
     pub async fn create_execution_environment(
@@ -1562,16 +2047,42 @@ where
         input: CreateProjectInput,
         user_id: Option<Uuid>,
     ) -> Result<Project, AppError> {
+        if input.initial_entries.is_some() && !matches!(input.source, ProjectSource::Editable) {
+            return Err(AppError::Validation(
+                "initial entries require an editable project".into(),
+            ));
+        }
+        let source = normalize_project_source(input.source)?;
+        let new_credential = input
+            .new_credential
+            .map(normalize_new_project_https_credential)
+            .transpose()?;
+        if new_credential.is_some()
+            && !matches!(
+                source,
+                ProjectSource::Git {
+                    auth: ProjectAuth::Anonymous,
+                    ..
+                }
+            )
+        {
+            return Err(AppError::Validation(
+                "a new credential requires an anonymous Git source".into(),
+            ));
+        }
         let record = CreateProjectRecord {
             name: normalize_required_text(input.name, "name", PLAYBOOK_TEMPLATE_NAME_MAX_CHARS)?,
             description: normalize_optional_text(
                 input.description,
                 PLAYBOOK_DESCRIPTION_MAX_CHARS,
             )?,
-            source: normalize_project_source(input.source)?,
+            source,
+            new_credential,
             user_id,
         };
-        self.repo.create_project(record).await
+        self.repo
+            .create_project(record, input.initial_entries)
+            .await
     }
 
     pub async fn update_project(
@@ -1600,6 +2111,23 @@ where
             }
             None => existing.source,
         };
+        let new_credential = input
+            .new_credential
+            .map(normalize_new_project_https_credential)
+            .transpose()?;
+        if new_credential.is_some()
+            && !matches!(
+                source,
+                ProjectSource::Git {
+                    auth: ProjectAuth::Anonymous,
+                    ..
+                }
+            )
+        {
+            return Err(AppError::Validation(
+                "a new credential requires an anonymous Git source".into(),
+            ));
+        }
         let description = match input.description {
             Some(value) => value,
             None => existing.description,
@@ -1612,6 +2140,7 @@ where
             )?,
             description: normalize_optional_text(description, PLAYBOOK_DESCRIPTION_MAX_CHARS)?,
             source,
+            new_credential,
             user_id,
         };
         self.repo.update_project(id, record).await
@@ -1632,6 +2161,15 @@ where
         self.repo.get_job_template(id).await
     }
 
+    /// Current names for the addressed job templates in one bounded query. The
+    /// caller decides which ids the request may see.
+    pub async fn job_template_names(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, String>, AppError> {
+        self.repo.job_template_names(ids).await
+    }
+
     /// Resolve the revision the template pins and verify its tree digest. Both
     /// parameter-file resolution and launch preparation use this one path, so a
     /// schema can never come from a different revision than the playbooks.
@@ -1644,21 +2182,37 @@ where
             .get_project(template.project_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
+        let revision_id = Self::selected_template_revision_id(template, &project)?;
+        self.checked_project_revision(template.project_id, revision_id)
+            .await
+    }
+
+    fn selected_template_revision_id(
+        template: &JobTemplate,
+        project: &Project,
+    ) -> Result<Uuid, AppError> {
         if project.id != template.project_id {
             return Err(AppError::Validation("Project identity mismatch".into()));
         }
-        let revision_id = match template.revision {
+        match template.revision {
             RevisionSelection::Current => project
                 .current_revision_id
-                .ok_or_else(|| AppError::Validation("Project has no current revision".into()))?,
-            RevisionSelection::Fixed { revision_id } => revision_id,
-        };
+                .ok_or_else(|| AppError::Validation("Project has no current revision".into())),
+            RevisionSelection::Fixed { revision_id } => Ok(revision_id),
+        }
+    }
+
+    async fn checked_project_revision(
+        &self,
+        project_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<ProjectRevision, AppError> {
         let revision = self
             .repo
-            .get_project_revision(template.project_id, revision_id)
+            .get_project_revision(project_id, revision_id)
             .await?
             .ok_or_else(|| AppError::NotFound("Project revision not found".into()))?;
-        if revision.project_id != template.project_id || revision.revision_id != revision_id {
+        if revision.project_id != project_id || revision.revision_id != revision_id {
             return Err(AppError::Validation(
                 "Project revision identity mismatch".into(),
             ));
@@ -1760,19 +2314,103 @@ where
     }
 
     /// Effective schema and revision for the launch form and parameter editor.
+    ///
+    /// `expected_revision_id` is the revision the caller previewed. When it is
+    /// supplied, the selected project revision must still be that one and the
+    /// caller must be able to read the project and revision; a moved selection
+    /// is a sanitized conflict instead of another revision's schema. A
+    /// project-file schema always reads and verifies its selected revision.
     pub async fn get_job_template_vars_schema(
         &self,
         id: Uuid,
+        expected_revision_id: Option<Uuid>,
+        can_read: impl Fn(ResourceType, Uuid) -> Result<bool, AppError> + Sync,
     ) -> Result<Option<JobTemplateVarsSchema>, AppError> {
         let Some(template) = self.repo.get_job_template(id).await? else {
             return Ok(None);
         };
-        let schema = self.resolve_template_vars_schema(&template).await?;
+        let declared_schema = match &template.vars_schema {
+            VarsSchemaSource::Inline { schema } => Some(compile_vars_schema(schema)?),
+            VarsSchemaSource::None | VarsSchemaSource::ProjectFile { .. } => None,
+        };
+        let project_file = matches!(template.vars_schema, VarsSchemaSource::ProjectFile { .. });
+        if expected_revision_id.is_none() && !project_file {
+            // Inline/None without an expectation stays a job-local read: it must
+            // not load the project or resolve a selection that may not exist yet.
+            return Ok(Some(JobTemplateVarsSchema {
+                source: template.vars_schema,
+                schema: declared_schema.as_ref().map(|schema| schema.schema.clone()),
+                revision: declared_schema.map(|schema| schema.revision),
+                project_revision_id: None,
+                source_commit_oid: None,
+            }));
+        }
+
+        if !can_read(ResourceType::PlaybookProject, template.project_id)? {
+            return Err(AppError::Forbidden("Access denied".into()));
+        }
+        let project = self
+            .repo
+            .get_project(template.project_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
+        let revision_id = Self::selected_template_revision_id(&template, &project).map_err(
+            |error| match error {
+                // The project was fetched by the template's own id, so the only
+                // remaining validation failure is a Current selection with no
+                // revision. The guarded path reports that as one not-found.
+                AppError::Validation(_) => AppError::NotFound("Project revision not found".into()),
+                other => other,
+            },
+        )?;
+        if !can_read(ResourceType::PlaybookProjectRevision, revision_id)? {
+            return Err(AppError::Forbidden("Access denied".into()));
+        }
+        if expected_revision_id.is_some_and(|expected| expected != revision_id) {
+            return Err(AppError::Conflict(
+                "The job template's selected project revision changed. Reload it and try again."
+                    .into(),
+            ));
+        }
+
+        let (schema, checked_revision) = match &template.vars_schema {
+            VarsSchemaSource::Inline { .. } | VarsSchemaSource::None => (
+                declared_schema,
+                self.project_revision_or_not_found(&project, revision_id)
+                    .await?,
+            ),
+            VarsSchemaSource::ProjectFile { .. } => {
+                let revision = self
+                    .checked_project_revision(project.id, revision_id)
+                    .await?;
+                (
+                    resolve_vars_schema(&template.vars_schema, &revision.entries)?,
+                    CatalogItemRevision {
+                        id: revision.revision_id,
+                        source_commit_oid: revision.source_commit_oid,
+                    },
+                )
+            }
+        };
         Ok(Some(JobTemplateVarsSchema {
             source: template.vars_schema,
             schema: schema.as_ref().map(|schema| schema.schema.clone()),
             revision: schema.map(|schema| schema.revision),
+            project_revision_id: Some(checked_revision.id),
+            source_commit_oid: checked_revision.source_commit_oid,
         }))
+    }
+
+    /// Existence and Git provenance of one project revision without its tree.
+    async fn project_revision_or_not_found(
+        &self,
+        project: &Project,
+        revision_id: Uuid,
+    ) -> Result<CatalogItemRevision, AppError> {
+        self.repo
+            .project_revision_identity(project.id, revision_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Project revision not found".into()))
     }
 
     pub async fn create_job_template(
@@ -1798,6 +2436,7 @@ where
         input: UpdateExecutionEnvironmentInput,
         user_id: Option<Uuid>,
     ) -> Result<Option<PlaybookExecutionEnvironment>, AppError> {
+        ensure_editable_environment(id)?;
         if let Some(image) = input.image.as_deref() {
             piping_contracts::execution_image::parse_image_reference(image)
                 .map_err(|error| AppError::Validation(error.into()))?;
@@ -1850,6 +2489,7 @@ where
     /// project or job template; the FK is `ON DELETE SET NULL`, so without this
     /// guard the delete would silently strip live references.
     pub async fn delete_execution_environment(&self, id: Uuid) -> Result<bool, AppError> {
+        ensure_editable_environment(id)?;
         if self.repo.count_execution_environment_references(id).await? > 0 {
             return Err(AppError::Conflict(
                 "execution environment is still referenced by a project or job template"
@@ -2334,10 +2974,11 @@ where
         &self,
         target_id: Uuid,
         limit: i64,
+        can_access: &(dyn Fn(Uuid, Uuid) -> Result<bool, AppError> + Sync),
     ) -> Result<Option<PlaybookTargetAssignments>, AppError> {
         Ok(self
             .repo
-            .list_target_assignments(target_id, limit.clamp(1, 100))
+            .list_target_assignments(target_id, limit.clamp(1, 100), can_access)
             .await?
             .map(|result| PlaybookTargetAssignments {
                 target: result.target,
@@ -2358,11 +2999,6 @@ where
         request_context: &RequestContext,
     ) -> Result<PlaybookSchedule, AppError> {
         let enabled = input.enabled.unwrap_or(true);
-        if enabled && input.next_run_at.is_none() {
-            return Err(AppError::Validation(
-                "next_run_at is required for enabled playbook schedules".to_string(),
-            ));
-        }
         let user_id = request_context.require_authenticated_user_id()?;
         validate_schedule_targets(&input.targets)?;
         let overrides = input.overrides.unwrap_or_default();
@@ -2374,36 +3010,76 @@ where
         if let Some(owner) = owner_user_id {
             authorizer.validate_schedule_owner(owner).await?;
         }
-        let spec = self
+        let mut spec = self
             .prepare_launch_with_targets(
                 input.template_id,
                 Some(&input.targets),
                 overrides.extra_vars(),
+                input
+                    .outbound_runner
+                    .map(|selection| OutboundRunnerSelection {
+                        runner_id: selection.runner_id,
+                        generation: selection.generation,
+                    }),
                 &principal,
                 policy_context,
-                false,
+                TemplateLaunchChecks::Standard,
             )
             .await?;
         authorizer
             .authorize_launch(&principal, policy_context, &spec)
             .await?;
+        let outbound_runner = match input.outbound_runner {
+            Some(selection) => {
+                let runner_context = runner_authorization_context(&principal, request_context);
+                self.bind_outbound_recipient(
+                    &principal,
+                    runner_context,
+                    &mut spec,
+                    OutboundRunnerSelection {
+                        runner_id: selection.runner_id,
+                        generation: selection.generation,
+                    },
+                )
+                .await?;
+                spec.outbound_recipient
+                    .map(|recipient| ScheduleOutboundRunner {
+                        runner_id: recipient.runner_id,
+                        generation: recipient.generation,
+                    })
+            }
+            None => None,
+        };
+        let cron_expression = normalize_cron_expression(input.cron_expression)?;
+        let timezone = normalize_timezone(input.timezone)?;
+        let misfire_policy = input
+            .misfire_policy
+            .unwrap_or(PlaybookScheduleMisfirePolicy::FireOnce);
+        let next_run_at = match input.next_run_at {
+            None if enabled => Some(
+                compute_next_run_at(&cron_expression, &timezone, Utc::now(), misfire_policy)?
+                    .ok_or_else(|| {
+                        AppError::Validation("schedule has no future occurrence".into())
+                    })?,
+            ),
+            value => value,
+        };
         let record = CreateScheduleRecord {
             template_id: input.template_id,
             targets: input.targets,
+            outbound_runner,
             overrides,
             owner_user_id,
             service_principal_id,
             name: normalize_name(input.name)?,
-            cron_expression: normalize_cron_expression(input.cron_expression)?,
-            timezone: normalize_timezone(input.timezone)?,
-            misfire_policy: input
-                .misfire_policy
-                .unwrap_or(PlaybookScheduleMisfirePolicy::FireOnce),
+            cron_expression,
+            timezone,
+            misfire_policy,
             concurrency_policy: input
                 .concurrency_policy
                 .unwrap_or(PlaybookScheduleConcurrencyPolicy::SkipIfRunning),
             enabled,
-            next_run_at: input.next_run_at,
+            next_run_at,
             metadata: validate_launch_metadata(normalize_metadata(input.metadata)?)?,
             user_id: Some(user_id),
         };
@@ -2471,19 +3147,56 @@ where
         }
         let targets = input.targets.as_ref().unwrap_or(&existing.targets);
         let overrides = input.overrides.as_ref().unwrap_or(&existing.overrides);
-        let spec = self
+        // Revalidate the effective runner on every save, including an unchanged
+        // stored reference, so a revoked, offline or re-enrolled runner cannot
+        // survive a target or schedule edit as a silent alternate.
+        let requested_runner = match input.outbound_runner {
+            None => existing.outbound_runner,
+            Some(value) => value,
+        };
+        let selection = requested_runner.map(|selection| OutboundRunnerSelection {
+            runner_id: selection.runner_id,
+            generation: selection.generation,
+        });
+        let mut spec = self
             .prepare_launch_with_targets(
                 existing.template_id,
                 Some(targets),
                 overrides.extra_vars(),
+                selection,
                 &principal,
                 policy_context,
-                false,
+                TemplateLaunchChecks::Standard,
             )
             .await?;
         authorizer
             .authorize_launch(&principal, policy_context, &spec)
             .await?;
+        let authorized_runner = match requested_runner {
+            Some(selection) => {
+                let runner_context = runner_authorization_context(&principal, request_context);
+                self.bind_outbound_recipient(
+                    &principal,
+                    runner_context,
+                    &mut spec,
+                    OutboundRunnerSelection {
+                        runner_id: selection.runner_id,
+                        generation: selection.generation,
+                    },
+                )
+                .await?;
+                spec.outbound_recipient
+                    .map(|recipient| ScheduleOutboundRunner {
+                        runner_id: recipient.runner_id,
+                        generation: recipient.generation,
+                    })
+            }
+            None => None,
+        };
+        let outbound_runner = match input.outbound_runner {
+            None => None,
+            Some(_) => Some(authorized_runner),
+        };
         let next_run_at = if input.enabled == Some(true)
             && input.next_run_at.is_none()
             && existing.next_run_at.is_none()
@@ -2505,6 +3218,7 @@ where
         let record = UpdateScheduleRecord {
             id,
             targets: input.targets,
+            outbound_runner,
             overrides: input.overrides,
             name,
             cron_expression,
@@ -2556,8 +3270,7 @@ where
             .repo
             .get_run_group_with_runs(run_group_id, limit.clamp(1, PLAYBOOK_RUN_MAX_TARGET_LIMIT))
             .await?;
-        Ok(detail
-            .map(|RunGroupWithRuns { run_group, runs }| PlaybookRunGroupDetail { run_group, runs }))
+        Ok(detail.map(Into::into))
     }
 
     /// Persist a cancellation request. Undispatched queued/leased work is
@@ -2591,8 +3304,7 @@ where
                 now + Duration::seconds(PLAYBOOK_CANCEL_DEADLINE_SECONDS),
             )
             .await?;
-        Ok(detail
-            .map(|RunGroupWithRuns { run_group, runs }| PlaybookRunGroupDetail { run_group, runs }))
+        Ok(detail.map(Into::into))
     }
 
     pub async fn list_pending_run_group_cancels(
@@ -2621,15 +3333,70 @@ where
             .await
     }
 
+    async fn resolve_launch_image(
+        &self,
+        environment_id: Uuid,
+        outbound_runner: Option<OutboundRunnerSelection>,
+    ) -> Result<(String, String), AppError> {
+        let environment = self
+            .repo
+            .get_execution_environment(environment_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Execution environment not found".into()))?;
+        if environment.id != environment_id {
+            return Err(AppError::Validation(
+                "Execution environment identity mismatch".into(),
+            ));
+        }
+        if !environment.enabled {
+            return Err(AppError::Validation(
+                "Execution environment is disabled".into(),
+            ));
+        }
+        if outbound_runner.is_some() {
+            use piping_contracts::execution_image::{ImageSelector, parse_image_reference};
+
+            let image = parse_image_reference(&environment.image)
+                .map_err(|error| AppError::Validation(error.into()))?;
+            let ImageSelector::Digest(digest) = image.selector else {
+                return Err(AppError::Validation(
+                    "Outbound execution requires an image pinned by digest".into(),
+                ));
+            };
+            if environment.pull_policy != "never" {
+                return Err(AppError::Validation(
+                    "Outbound execution requires a pre-positioned image and pull policy never"
+                        .into(),
+                ));
+            }
+            return Ok((image.repository, digest));
+        }
+        let request = image_resolution_request(&environment)?;
+        let resolved = self
+            .runner_client
+            .as_ref()
+            .ok_or_else(|| AppError::Config("Execution image resolver is not configured".into()))?
+            .resolve_image(&request)
+            .await?;
+        Ok((resolved.image, resolved.image_digest))
+    }
+
     async fn prepare_launch_with_targets(
         &self,
         template_id: Uuid,
         schedule_targets: Option<&ScheduleTargets>,
         overrides: &Value,
+        requested_runner: Option<OutboundRunnerSelection>,
         principal: &Principal,
         request_context: Option<&RequestContext>,
-        require_enabled: bool,
+        checks: TemplateLaunchChecks<'_>,
     ) -> Result<LaunchSpec, AppError> {
+        let authorizer = self.launch_authorizer()?;
+        if let TemplateLaunchChecks::ConfirmedSelection { caller, .. } = checks {
+            authorizer
+                .authorize_launch_read(caller, ResourceType::PlaybookJobTemplate, template_id)
+                .await?;
+        }
         let template = self
             .repo
             .get_job_template(template_id)
@@ -2643,64 +3410,121 @@ where
         // The restricted approved-launch pair checks the very template row this
         // preparation consumes, so a concurrently disabled template cannot slip
         // through a stale pre-read.
-        if require_enabled && !template.enabled {
+        if !matches!(
+            checks,
+            TemplateLaunchChecks::Standard
+                | TemplateLaunchChecks::Direct {
+                    require_enabled: false,
+                    ..
+                }
+        ) && !template.enabled
+        {
             return Err(AppError::Forbidden("Job template is disabled".into()));
         }
         validate_workspace_job_template(&template)?;
-        let authorizer = self.launch_authorizer()?;
         authorizer
             .authorize_template(principal, request_context, template_id)
             .await?;
-        let environment = self
-            .repo
-            .get_execution_environment(template.execution_environment_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound("Execution environment not found".into()))?;
-        if environment.id != template.execution_environment_id {
-            return Err(AppError::Validation(
-                "Execution environment identity mismatch".into(),
-            ));
-        }
-        if !environment.enabled {
-            return Err(AppError::Validation(
-                "Execution environment is disabled".into(),
-            ));
-        }
-        let request = image_resolution_request(&environment)?;
-        let resolved = self
-            .runner_client
-            .as_ref()
-            .ok_or_else(|| AppError::Config("Execution image resolver is not configured".into()))?
-            .resolve_image(&request)
-            .await?;
-        let (image, image_digest) = (resolved.image, resolved.image_digest);
-        let revision = self.resolve_template_revision(&template).await?;
-        let project = self.repo.get_project(template.project_id).await?;
-        if project
-            .as_ref()
-            .is_some_and(|project| matches!(project.source, ProjectSource::System { .. }))
+        let guarded_selection = if let TemplateLaunchChecks::ConfirmedSelection {
+            caller,
+            revision_id,
+            ..
+        } = checks
         {
+            if request_context.is_none() {
+                authorizer
+                    .authorize_template(
+                        &Principal::user(caller.require_authenticated_user_id()?),
+                        Some(caller),
+                        template_id,
+                    )
+                    .await?;
+            }
+            let InventorySelection::Managed { target_set_id } = &template.inventory else {
+                return Err(AppError::Validation(
+                    "Managed selection requires a job with managed inventory".into(),
+                ));
+            };
+            for (resource, id) in [
+                (ResourceType::PlaybookProject, template.project_id),
+                (
+                    ResourceType::PlaybookExecutionEnvironment,
+                    template.execution_environment_id,
+                ),
+                (ResourceType::PlaybookTargetSet, *target_set_id),
+                (ResourceType::PlaybookProjectRevision, revision_id),
+            ] {
+                authorizer
+                    .authorize_launch_read(caller, resource, id)
+                    .await?;
+            }
+            Some(revision_id)
+        } else {
+            None
+        };
+        use crate::contexts::playbooks::domain::catalog::{
+            EXPORTER_DISCOVERY_SLUG, exporter_target_set_id, job_id,
+        };
+        let guarded_target_ids = match checks {
+            TemplateLaunchChecks::ConfirmedSelection { selection, .. } => {
+                Some(selection.target_ids)
+            }
+            checks
+                if template.id == job_id(EXPORTER_DISCOVERY_SLUG)
+                    && schedule_targets.is_none()
+                    && matches!(&template.inventory, InventorySelection::Managed { target_set_id }
+                    if *target_set_id == exporter_target_set_id()) =>
+            {
+                let TemplateLaunchChecks::Direct {
+                    target_ids: Some(ids),
+                    ..
+                } = checks
+                else {
+                    return Err(AppError::Validation(
+                        "Select the target hosts before launching Exporter Discovery".into(),
+                    ));
+                };
+                validate_explicit_target_ids(ids)?;
+                Some(ids)
+            }
+            _ => None,
+        };
+        let project = self
+            .repo
+            .get_project(template.project_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Project not found".into()))?;
+        let revision_id = Self::selected_template_revision_id(&template, &project)?;
+        if guarded_selection.is_some_and(|expected| expected != revision_id) {
+            return Err(AppError::Conflict(
+                "The selected revision changed. Prepare the launch again.".into(),
+            ));
+        }
+        let outbound_runner = requested_runner.or(match checks {
+            TemplateLaunchChecks::ConfirmedSelection { selection, .. } => selection.outbound_runner,
+            _ => None,
+        });
+        let (image, image_digest) = self
+            .resolve_launch_image(template.execution_environment_id, outbound_runner)
+            .await?;
+        let revision = self
+            .checked_project_revision(project.id, revision_id)
+            .await?;
+        if matches!(project.source, ProjectSource::System { .. }) {
             Self::validate_builtin_snapshot(&template, &revision)?;
         }
-        let revision_id = revision.revision_id;
         let tree_sha256 = revision.tree_sha256.clone();
-        let catalog_capability = project.as_ref().and_then(|project| {
-            crate::contexts::playbooks::domain::catalog::certify_child_scan(
-                &template,
-                &project.source,
-                &revision,
-            )
-        });
-        let vars_schema = resolve_vars_schema(&template.vars_schema, &revision.entries)?;
-        let parameters = resolve_parameters(
-            vars_schema.as_ref(),
-            &template.options.extra_vars,
+        let catalog_capability = crate::contexts::playbooks::domain::catalog::certify_child_scan(
+            &template,
+            &project.source,
+            &revision,
+        );
+        let (options, vars_schema) = resolve_launch_options(
+            template.options,
+            &template.vars_schema,
+            &revision.entries,
             overrides,
-            &template.options.secret_refs,
         )?;
-        let mut options = template.options;
-        options.extra_vars = parameters.effective;
-        let vars_schema = parameters.schema;
         let targets = match (&template.inventory, schedule_targets) {
             (InventorySelection::Native { sources, .. }, _) => {
                 // Storing a template may leave its targets unconfigured; a launch
@@ -2749,23 +3573,33 @@ where
                 }
             }
             (InventorySelection::Managed { target_set_id }, None) => {
-                let preview = self
-                    .repo
-                    .preview_target_set(*target_set_id, PLAYBOOK_RUN_MAX_TARGET_LIMIT)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("Target set not found".into()))?;
-                if preview.truncated || preview.total != preview.items.len() as i64 {
-                    return Err(AppError::Validation(
-                        "Target set exceeds the launch limit".into(),
-                    ));
-                }
-                if preview.items.is_empty() {
-                    return Err(AppError::Validation(
-                        "Managed inventory has no targets".into(),
-                    ));
-                }
-                if preview
-                    .items
+                let items = if let Some(target_ids) = guarded_target_ids {
+                    // The guarded proof names its exact selection, so the saved
+                    // membership is intersected in SQL instead of scanning and
+                    // capping the whole set and narrowing the result afterwards.
+                    self.repo
+                        .resolve_target_set_selection(*target_set_id, target_ids)
+                        .await?
+                        .ok_or_else(|| AppError::NotFound("Target set not found".into()))?
+                } else {
+                    let preview = self
+                        .repo
+                        .preview_target_set(*target_set_id, PLAYBOOK_RUN_MAX_TARGET_LIMIT)
+                        .await?
+                        .ok_or_else(|| AppError::NotFound("Target set not found".into()))?;
+                    if preview.truncated || preview.total != preview.items.len() as i64 {
+                        return Err(AppError::Validation(
+                            "Target set exceeds the launch limit".into(),
+                        ));
+                    }
+                    if preview.items.is_empty() {
+                        return Err(AppError::Validation(
+                            "Managed inventory has no targets".into(),
+                        ));
+                    }
+                    preview.items
+                };
+                if items
                     .iter()
                     .any(|item| item.name.trim().is_empty() || item.name.contains('\0'))
                 {
@@ -2773,8 +3607,7 @@ where
                         "Resolved target hostname is invalid".into(),
                     ));
                 }
-                preview
-                    .items
+                items
                     .into_iter()
                     .map(|item| ResolvedTarget {
                         hostname: item.name,
@@ -2786,7 +3619,7 @@ where
         };
         Ok(LaunchSpec {
             catalog_capability,
-            template_id: template.id,
+            template_id: Some(template.id),
             project_id: template.project_id,
             revision_id,
             tree_sha256,
@@ -2795,10 +3628,11 @@ where
             image_digest,
             workdir: template.workdir,
             playbook_paths: template.playbook_paths,
-            inventory: template.inventory,
+            inventory: template.inventory.into(),
             vars_schema,
             options,
             targets,
+            outbound_recipient: None,
         })
     }
 
@@ -2829,9 +3663,13 @@ where
                 template_id,
                 None,
                 overrides,
+                None,
                 principal,
                 policy_context,
-                require_enabled,
+                TemplateLaunchChecks::Direct {
+                    require_enabled,
+                    target_ids,
+                },
             )
             .await?;
         narrow_manual_targets(&mut spec, target_ids)?;
@@ -2869,6 +3707,84 @@ where
         })
     }
 
+    /// Re-check the bound outbound recipient against live authority.
+    ///
+    /// Called by the lease/preparation path *before* any revision, secret,
+    /// credential or connection material is resolved. The bound spec is the
+    /// only source of recipient identity; this method never accepts a caller
+    /// value. A missing receiver is not an outbound launch.
+    pub async fn verify_outbound_recipient(&self, spec: &LaunchSpec) -> Result<(), AppError> {
+        let Some(recipient) = spec.outbound_recipient else {
+            return Ok(());
+        };
+        if !matches!(&spec.inventory, LaunchInventory::Managed { .. }) {
+            return Err(AppError::Conflict(
+                "Outbound runner requires a managed Inventory selection".into(),
+            ));
+        }
+        let authority = self
+            .repo
+            .get_outbound_runner_authority(recipient.runner_id)
+            .await?
+            .ok_or_else(|| AppError::Conflict("Outbound runner no longer exists".into()))?;
+        if authority.generation != recipient.generation {
+            return Err(AppError::Conflict(
+                "Outbound runner generation no longer matches the launch".into(),
+            ));
+        }
+        if authority.site_id != Some(recipient.site_id) {
+            return Err(AppError::Conflict(
+                "Outbound runner site no longer matches the launch".into(),
+            ));
+        }
+        if !authority.ready {
+            return Err(AppError::Conflict("Outbound runner is unavailable".into()));
+        }
+        let mut target_ids = Vec::with_capacity(spec.targets.len());
+        for target in &spec.targets {
+            let target_id = target.target_id.ok_or_else(|| {
+                AppError::Conflict("Outbound launch targets are incomplete".into())
+            })?;
+            target_ids.push(target_id);
+        }
+        let distinct: std::collections::HashSet<_> = target_ids.iter().copied().collect();
+        if target_ids.is_empty() || distinct.len() != target_ids.len() {
+            return Err(AppError::Conflict(
+                "Outbound launch targets are incomplete".into(),
+            ));
+        }
+        let resolved = self.repo.resolve_targets_by_ids(&target_ids).await?;
+        if resolved.len() != target_ids.len()
+            || resolved
+                .iter()
+                .any(|target| target.site_id != Some(recipient.site_id))
+        {
+            return Err(AppError::Conflict(
+                "Launch targets left the outbound runner's site".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn manual_launch_caller(
+        &self,
+        context: &RequestContext,
+    ) -> Result<(Uuid, Option<Uuid>), AppError> {
+        let user_id = context.require_authenticated_user_id()?;
+        let api_token_id = launch_api_token_id(context)?;
+        // The configured identity may only use the dedicated approved path.
+        if self
+            .approved_launch
+            .as_ref()
+            .is_some_and(|pin| user_id == pin.user_id || api_token_id == Some(pin.api_token_id))
+        {
+            return Err(AppError::Forbidden(
+                "This identity must use the approved launch path".into(),
+            ));
+        }
+        Ok((user_id, api_token_id))
+    }
+
     pub async fn launch_job_template(
         &self,
         template_id: Uuid,
@@ -2881,17 +3797,7 @@ where
                 "Request identity does not match launch principal".into(),
             ));
         }
-        // The pinned user and PAT must not reach the unrestricted manual path:
-        // their only manual entry is the digest-checked approved pair.
-        if let Some(pin) = &self.approved_launch {
-            if request_context.user_id == Some(pin.user_id)
-                || launch_api_token_id(request_context)? == Some(pin.api_token_id)
-            {
-                return Err(AppError::Forbidden(
-                    "This identity must use the approved launch path".into(),
-                ));
-            }
-        }
+        self.manual_launch_caller(request_context)?;
         self.ensure_job_enabled(template_id).await?;
         let authorizer = self.launch_authorizer()?;
         let (principal, policy_context) = self
@@ -2939,7 +3845,7 @@ where
                 Some(context),
             )
             .await?;
-        if !matches!(&spec.inventory, InventorySelection::Managed { .. })
+        if !matches!(&spec.inventory, LaunchInventory::Managed { .. })
             || spec.targets.len() != 1
             || spec.targets[0].target_id != Some(target_id)
             || spec.targets[0].source_id.is_none()
@@ -3081,9 +3987,10 @@ where
                 input.template_id,
                 None,
                 overrides.extra_vars(),
+                None,
                 &principal,
                 None,
-                false,
+                TemplateLaunchChecks::Standard,
             )
             .await?;
         let authorization = authorizer.authorize_launch(&principal, None, &spec).await?;
@@ -3139,17 +4046,38 @@ where
             .resolve_live_principal(schedule.owner_user_id, schedule.service_principal_id)
             .await?;
         let metadata = validate_launch_metadata(schedule.metadata)?;
-        let spec = self
+        let mut spec = self
             .prepare_launch_with_targets(
                 schedule.template_id,
                 Some(&schedule.targets),
                 schedule.overrides.extra_vars(),
+                schedule
+                    .outbound_runner
+                    .map(|selection| OutboundRunnerSelection {
+                        runner_id: selection.runner_id,
+                        generation: selection.generation,
+                    }),
                 &principal,
                 None,
-                false,
+                TemplateLaunchChecks::Standard,
             )
             .await?;
         let authorization = authorizer.authorize_launch(&principal, None, &spec).await?;
+        // The stored owner/service principal is the durable scope: a scheduled
+        // fire rechecks the same runner grant and never falls back to the bundled
+        // runner or another site when the stored one is unavailable.
+        if let Some(runner) = schedule.outbound_runner {
+            self.bind_outbound_recipient(
+                &principal,
+                None,
+                &mut spec,
+                OutboundRunnerSelection {
+                    runner_id: runner.runner_id,
+                    generation: runner.generation,
+                },
+            )
+            .await?;
+        }
         let (requested_by_user_id, service_principal_id) = launch_principal_ids(&principal);
         let metadata = stamp_launch_audit_metadata(metadata, None, &principal);
         let created = self
@@ -3198,10 +4126,57 @@ where
             .await
     }
 
-    fn launch_authorizer(&self) -> Result<&dyn PlaybookLaunchAuthorizer, AppError> {
+    pub(crate) fn launch_authorizer(&self) -> Result<&dyn PlaybookLaunchAuthorizer, AppError> {
         self.launch_authorizer
             .as_deref()
             .ok_or_else(|| AppError::Config("Playbook launch authorizer is not configured".into()))
+    }
+
+    /// Resolve one runner's live authority and require the caller's explicit
+    /// runner grant. The returned ID, site and generation are the stored facts
+    /// selection and addressed work must use; callers cannot substitute them.
+    pub(crate) async fn authorize_site_runner(
+        &self,
+        principal: &Principal,
+        context: &RequestContext,
+        runner_id: Uuid,
+    ) -> Result<AuthorizedSiteRunner, AppError> {
+        self.authorize_site_runner_for_principal(principal, Some(context), runner_id)
+            .await
+    }
+
+    pub(crate) async fn authorize_site_runner_for_principal(
+        &self,
+        principal: &Principal,
+        request_context: Option<&RequestContext>,
+        runner_id: Uuid,
+    ) -> Result<AuthorizedSiteRunner, AppError> {
+        let authority = self
+            .repo
+            .get_outbound_runner_authority(runner_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("Outbound runner not found".into()))?;
+        if authority.revoked || !authority.enrolled {
+            return Err(AppError::Conflict("Outbound runner is not enrolled".into()));
+        }
+        let site_id = authority
+            .site_id
+            .ok_or_else(|| AppError::Conflict("Outbound runner has no site scope".into()))?;
+        if !authority.ready {
+            return Err(AppError::Conflict("Outbound runner is unavailable".into()));
+        }
+        self.launch_authorizer()?
+            .authorize_outbound_runner_for_principal(
+                principal,
+                request_context,
+                authority.runner_id,
+            )
+            .await?;
+        Ok(AuthorizedSiteRunner {
+            runner_id: authority.runner_id,
+            site_id,
+            generation: authority.generation,
+        })
     }
 
     pub(crate) async fn resolve_live_principal(
@@ -3637,6 +4612,7 @@ where
     pub async fn lease_queued_groups(
         &self,
         input: LeaseQueuedRunsInput,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<Vec<PlaybookRunGroup>, AppError> {
         let now = Utc::now();
         let lease_owner = normalize_lease_owner(input.lease_owner)?;
@@ -3667,7 +4643,7 @@ where
             now,
             lease_expires_at,
         };
-        self.repo.lease_queued_groups(record).await
+        self.repo.lease_queued_groups(record, queue).await
     }
 
     pub async fn list_due_schedules(
@@ -3778,6 +4754,7 @@ where
         &self,
         group_id: Uuid,
         lease_owner: &str,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<PlaybookRunGroupExecution, AppError> {
         let now = Utc::now();
         let lease_owner = normalize_lease_owner(lease_owner.to_owned())?;
@@ -3864,17 +4841,20 @@ where
         let callback = build_group_callback_token_record(Some(ttl), now)?;
         let started = self
             .repo
-            .start_leased_runs(StartLeasedRunsRecord {
-                run_group_id: group_id,
-                run_ids,
-                lease_owner,
-                dispatch_id,
-                dispatch_attempt,
-                now,
-                job_tokens: token_records,
-                sandbox_job_tokens: sandbox_token_records,
-                group_callback_token: callback.record,
-            })
+            .start_leased_runs(
+                StartLeasedRunsRecord {
+                    run_group_id: group_id,
+                    run_ids,
+                    lease_owner,
+                    dispatch_id,
+                    dispatch_attempt,
+                    now,
+                    job_tokens: token_records,
+                    sandbox_job_tokens: sandbox_token_records,
+                    group_callback_token: callback.record,
+                },
+                queue,
+            )
             .await?;
         let mut executions = Vec::with_capacity(started.len());
         for item in started {
@@ -3911,11 +4891,21 @@ where
         &self,
         group_id: Uuid,
         lease_owner: &str,
+        queue: RunLeaseQueue<'_>,
+        receipt: Option<&piping_contracts::playbook_runner::RunnerDispatchReceipt>,
     ) -> Result<Option<PlaybookRunGroup>, AppError> {
         let lease_owner = normalize_lease_owner(lease_owner.to_owned())?;
         self.repo
-            .mark_run_group_running(group_id, &lease_owner, Utc::now())
+            .mark_run_group_running(group_id, &lease_owner, Utc::now(), queue, receipt)
             .await
+    }
+
+    pub(crate) async fn lock_outbound_run(
+        &self,
+        queue: RunLeaseQueue<'_>,
+        check: OutboundRunCheck<'_>,
+    ) -> Result<FencedOutboundRun, AppError> {
+        self.repo.lock_outbound_run(queue, check).await
     }
 
     /// Requeue only after the caller has established that the dispatch was not accepted.
@@ -4166,7 +5156,7 @@ fn normalize_choice(value: &str, allowed: &[&str], field: &str) -> Result<String
     )))
 }
 
-fn normalize_project_scm_url(
+pub(crate) fn normalize_project_scm_url(
     value: Option<String>,
     scm_type: &str,
 ) -> Result<Option<String>, AppError> {
@@ -4199,6 +5189,32 @@ fn normalize_project_scm_url(
         ));
     }
     Ok(Some(value))
+}
+
+fn normalize_new_project_https_credential(
+    credential: NewProjectHttpsCredential,
+) -> Result<NewProjectHttpsCredential, AppError> {
+    if credential.value.trim().is_empty() {
+        return Err(AppError::Validation(
+            "new credential value is required".to_string(),
+        ));
+    }
+    let username = match credential.username {
+        Some(username) => {
+            let username = username.trim().to_string();
+            if username.is_empty() {
+                return Err(AppError::Validation(
+                    "new credential username is required for basic auth".to_string(),
+                ));
+            }
+            Some(username)
+        }
+        None => None,
+    };
+    Ok(NewProjectHttpsCredential {
+        username,
+        value: credential.value,
+    })
 }
 
 fn normalize_project_source(source: ProjectSource) -> Result<ProjectSource, AppError> {
@@ -4469,7 +5485,9 @@ fn normalize_run_event_type(value: String) -> Result<String, AppError> {
             "Playbook run event type must be machine-readable".to_string(),
         ));
     }
-    if normalized == "collected_facts_ingest_verified" {
+    if normalized == "collected_facts_ingest_verified"
+        || normalized == crate::contexts::playbooks::domain::PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT
+    {
         return Err(AppError::Validation(
             "Playbook run event type is reserved for the server".to_string(),
         ));

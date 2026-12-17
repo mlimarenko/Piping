@@ -7,6 +7,7 @@ import TreeView from "./TreeView";
 import { DEFAULT_TREE_CONFIG, type TreeConfig } from "@/shared/settings/treeConfig";
 import { treeCollapseScope } from "./treeCollapseState";
 import { TooltipProvider } from "@/shared/ui-primitives/tooltip";
+import { treeGuideLeft, treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { testUuid } from "@/test/ids";
 import type * as SharedSettingsModule from "@/shared/settings";
@@ -60,7 +61,7 @@ vi.mock("@/shared/settings", async (importOriginal) => ({
   }),
 }));
 
-const useConnectionLaunchOptionsMock = vi.fn<
+const launchOptions = vi.fn<
   (hostId: string, options?: { enabled?: boolean; staleTime?: number }) => LaunchOptionsHookResult
 >();
 const playbookApiMock = vi.hoisted(() => ({
@@ -69,12 +70,12 @@ const playbookApiMock = vi.hoisted(() => ({
 
 vi.mock("@/features/connections/hooks", () => ({
   connectionLaunchOptionsQueryKey: (hostId: string) => ["connections", "launch-options", hostId],
-  fetchCurrentConnectionLaunchOptions: async (_client: QueryClient, hostId: string) =>
-    useConnectionLaunchOptionsMock(hostId, { enabled: true }).data,
+  fetchCurrentConnectionLaunchOptions: (_client: QueryClient, hostId: string) =>
+    Promise.resolve(launchOptions(hostId, { enabled: true }).data),
   useConnectionLaunchOptions: (
     hostId: string,
     options?: { enabled?: boolean; staleTime?: number },
-  ) => useConnectionLaunchOptionsMock(hostId, options),
+  ) => launchOptions(hostId, options),
 }));
 
 vi.mock("@/features/playbooks/api", () => ({
@@ -142,7 +143,7 @@ describe("TreeView", () => {
     const host = { ...hosts[0]!, role: "Recorder", primaryIp: "10.10.5.88" };
     renderTree(<TreeView hosts={[host]} selectedHost={null} onSelectHost={vi.fn()} onConnect={vi.fn()} config={DEFAULT_TREE_CONFIG} />);
 
-    const trigger = screen.getByText(host.name);
+    const trigger = screen.getByRole("button", { name: host.name });
     expect(trigger.closest("[title]")).toBeNull();
     fireEvent.focus(trigger);
     const tooltip = await screen.findByRole("tooltip");
@@ -234,17 +235,15 @@ describe("TreeView", () => {
     const rootFontSize = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
     expect(rootFontSize).toBe(16);
     const names = ["Europe", "Berlin", "North tenant", "Router", "Junos", "MX", "Primary cluster", host.name];
-    const indents = names.map((name, index) => {
+    names.forEach((name, index) => {
       const label = screen.getByText(name);
       const row = label.closest<HTMLElement>(".connection-tree-row")!;
       expect(gapInPixels(getComputedStyle(row).columnGap, rootFontSize)).toBe(rootFontSize / 2);
       if (index < names.length - 1) {
         expect(gapInPixels(getComputedStyle(label.closest("button")!).columnGap, rootFontSize)).toBe(rootFontSize / 2);
       }
-      return Number.parseFloat(row.style.paddingLeft);
+      expect(row.style.paddingLeft).toBe(treeRowStyle(index).paddingLeft);
     });
-    expect(indents.slice(1).map((indent, index) => indent - indents[index]!))
-      .toEqual([1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5]);
   });
 
   it("keeps deep host disclosure alignment in bulk mode and preserves selection", () => {
@@ -268,9 +267,9 @@ describe("TreeView", () => {
       .slice(1, 3).map((child) => child.className);
     const hostSlots = leadingSlots(row);
     const groupSlots = leadingSlots(group);
-    expect(row.style.paddingLeft).toBe("6.5rem");
-    expect(screen.getByText("MX").closest<HTMLElement>(".connection-tree-row")?.style.paddingLeft).toBe("5rem");
-    fireEvent.keyDown(row, { key: "Enter" });
+    expect(row.style.paddingLeft).toBe(treeRowStyle(4).paddingLeft);
+    expect(group.style.paddingLeft).toBe(treeRowStyle(3).paddingLeft);
+    fireEvent.click(screen.getByRole("button", { name: host.name }));
     expect(onSelectHost).toHaveBeenCalledWith(host);
     rerender(
       <QueryClientProvider client={client}>
@@ -287,7 +286,7 @@ describe("TreeView", () => {
     expect(leadingSlots(bulkGroup)).toEqual(groupSlots);
     expect(bulkHost.lastElementChild).toContainElement(screen.getByRole("checkbox", { name: new RegExp(host.name) }));
     expect(bulkGroup.lastElementChild).toContainElement(screen.getByRole("checkbox", { name: /MX/ }));
-    expect(screen.getByText(host.name).closest<HTMLElement>(".connection-tree-row")?.style.paddingLeft).toBe("6.5rem");
+    expect(bulkHost.style.paddingLeft).toBe(treeRowStyle(4).paddingLeft);
     fireEvent.click(screen.getByRole("checkbox", { name: new RegExp(host.name) }));
     expect(onSelectHost).toHaveBeenCalledTimes(1);
   });
@@ -320,7 +319,7 @@ describe("TreeView", () => {
     );
     const { rerender } = render(view(null, selectedNode));
     const hostRow = screen.getByText(host.name).closest<HTMLElement>(".connection-tree-row")!;
-    expect(hostRow.style.paddingLeft).toBe("11rem");
+    expect(hostRow.style.paddingLeft).toBe(treeRowStyle(7).paddingLeft);
     expect(screen.getByText("Europe").closest(".connection-tree-row")).toHaveClass("bg-primary/8");
     rerender(view(host, null));
     const selectedRow = screen.getByText(host.name).closest<HTMLElement>(".connection-tree-row")!;
@@ -377,7 +376,7 @@ describe("TreeView", () => {
     settingsMock.isLoading = false;
     playbookApiMock.getTargetPlaybookAssignments.mockReset();
     playbookApiMock.getTargetPlaybookAssignments.mockResolvedValue({ target: {}, items: [] });
-    useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean; staleTime?: number }) => ({
+    launchOptions.mockImplementation((_hostId: string, options?: { enabled?: boolean; staleTime?: number }) => ({
       data: options?.enabled
         ? {
           hostId: "host-1",
@@ -428,10 +427,10 @@ describe("TreeView", () => {
     expect(virtualMock.measureElement).toHaveBeenCalledWith(wrapper);
     const rails = Array.from(wrapper!.querySelectorAll<HTMLElement>(".border-l"));
     expect(rails.map((rail) => [rail.style.left, rail.style.bottom])).toEqual([
-      ["1.25rem", "0px"],
-      ["2.75rem", "0px"],
-      ["4.25rem", "0px"],
-      ["5.75rem", "0px"],
+      [treeGuideLeft(0), "0px"],
+      [treeGuideLeft(1), "0px"],
+      [treeGuideLeft(2), "0px"],
+      [treeGuideLeft(3), "0px"],
     ]);
     expect(wrapper?.querySelector(".border-t")).toBeInTheDocument();
   });
@@ -449,7 +448,7 @@ describe("TreeView", () => {
     const row = container.querySelector<HTMLElement>(".connection-tree-virtual-row")!;
     const active = Array.from(row.querySelectorAll<HTMLElement>(".border-primary\\/70"));
     expect(active).toHaveLength(1);
-    expect(active[0]!.style.left).toBe("5.75rem");
+    expect(active[0]!.style.left).toBe(treeGuideLeft(3));
     expect(active[0]!.style.top).toBe("0px");
     expect(active[0]!.style.bottom).toBe("0px");
     expect(screen.queryByText("A")).not.toBeInTheDocument();
@@ -706,10 +705,10 @@ describe("TreeView", () => {
       />,
     );
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!);
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
@@ -725,9 +724,9 @@ describe("TreeView", () => {
       />,
     );
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
     fireEvent.focus(screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!);
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
@@ -747,20 +746,20 @@ describe("TreeView", () => {
       const row = screen.getByText(hosts[0]!.name).closest<HTMLElement>(".connection-tree-row")!;
 
       fireEvent.pointerEnter(row);
-      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+      expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
       await act(async () => { vi.advanceTimersByTime(250); await Promise.resolve(); });
-      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+      expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true });
 
       fireEvent.pointerLeave(row);
-      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+      expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
 
       // Re-entry is a new intent; it must serve its own 200 ms window even when
       // the wall clock moves backwards to the previous intent's tick.
       vi.setSystemTime(new Date(Date.now() - 1000));
       fireEvent.pointerEnter(row);
-      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+      expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
       await act(async () => { vi.advanceTimersByTime(250); await Promise.resolve(); });
-      expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+      expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true });
     } finally {
       vi.useRealTimers();
     }
@@ -779,22 +778,22 @@ describe("TreeView", () => {
       />,
     );
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: false });
+    expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: false });
 
     expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByRole("menuitem", { name: /SSH.*root/i }));
 
-    expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true });
+    expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true });
     expect(onConnect).toHaveBeenCalledWith(hosts[0], "ssh", "ssh-root", "root");
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
   it("omits quick-access RDP actions when the personal credential overlay still requires input", () => {
     const onConnect = vi.fn();
-    useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
+    launchOptions.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
       data: options?.enabled
         ? {
           hostId: "host-1",
@@ -850,7 +849,7 @@ describe("TreeView", () => {
 
   it("uses personal RDP credentials behind the configured server quick action", async () => {
     const onConnect = vi.fn();
-    useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
+    launchOptions.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
       data: options?.enabled
         ? {
           hostId: "host-1",
@@ -897,7 +896,7 @@ describe("TreeView", () => {
     );
 
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     expect(screen.queryByRole("button", { name: "Other connection options" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Connect" }));
 
@@ -912,7 +911,7 @@ describe("TreeView", () => {
 
   it("uses launch-ready shared RDP credentials in quick access when they exist", async () => {
     const onConnect = vi.fn();
-    useConnectionLaunchOptionsMock.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
+    launchOptions.mockImplementation((_hostId: string, options?: { enabled?: boolean }) => ({
       data: options?.enabled
         ? {
           hostId: "host-1",
@@ -960,7 +959,7 @@ describe("TreeView", () => {
     );
 
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Other connection options" }), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByRole("menuitem", { name: /RDP.*Сервер — RDP/i }));
 
@@ -974,36 +973,37 @@ describe("TreeView", () => {
   });
 
   it("shows eligible managed jobs in quick access after row action intent", async () => {
+    const assignment = {
+      id: "assignment-1",
+      name: "Collect inventory",
+      quick_action_enabled: true,
+      enabled: true,
+      visible: true,
+      executable: true,
+      job_template_id: "job-1",
+    };
+    const job = { id: "job-1", enabled: true, name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } };
     playbookApiMock.getTargetPlaybookAssignments.mockResolvedValue({
       target: {},
       items: [
-        {
-          assignment: {
-            id: "assignment-1",
-            name: "Collect inventory",
-            quick_action_enabled: true,
-            enabled: true,
-            executable: true,
-            job_template_id: "job-1",
-          },
-          job_template: { id: "job-1", name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } },
-        },
-        {
-          assignment: {
-            id: "assignment-2",
-            name: "Dangerous action",
-            quick_action_enabled: true,
-            enabled: true,
-            executable: true,
-            job_template_id: "job-2",
-          },
-          job_template: { id: "job-2", name: "Dangerous action", inventory: { kind: "native", sources: [] } },
-        },
+        { assignment, job_template: job },
+        ...[
+          { name: "Disabled assignment", enabled: false },
+          { name: "Hidden assignment", visible: false },
+          { name: "Non-executable assignment", executable: false },
+          { name: "Quick action disabled", quick_action_enabled: false },
+        ].map((invalid, index) => ({
+          assignment: { ...assignment, ...invalid, id: `invalid-${index}` },
+          job_template: job,
+        })),
+        { assignment: { ...assignment, id: "disabled-job", name: "Disabled job" }, job_template: { ...job, enabled: false } },
+        { assignment: { ...assignment, id: "native-job", name: "Native job" }, job_template: { ...job, inventory: { kind: "native", sources: [] } } },
       ],
     });
 
     const onConnect = vi.fn();
     const onPlaybookQuickAction = vi.fn();
+    launchOptions.mockClear();
     renderTree(
       <TreeView
         hosts={[hosts[0]!]}
@@ -1015,16 +1015,25 @@ describe("TreeView", () => {
       />,
     );
 
+    expect(playbookApiMock.getTargetPlaybookAssignments).not.toHaveBeenCalled();
+    expect(launchOptions.mock.calls.every(([, options]) => !options?.enabled)).toBe(true);
+    expect(onConnect).not.toHaveBeenCalled();
+    expect(onPlaybookQuickAction).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
+
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
     const playbookButton = await screen.findByRole("menuitem", {
       name: "Playbook · Collect inventory",
     });
     expect(playbookButton).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /Playbook.*Dangerous action/ })).not.toBeInTheDocument();
-    expect(playbookApiMock.getTargetPlaybookAssignments).toHaveBeenCalledWith("host-1", 20, expect.any(AbortSignal));
+    for (const name of ["Disabled assignment", "Hidden assignment", "Non-executable assignment", "Quick action disabled", "Disabled job", "Native job"]) {
+      expect(screen.queryByRole("menuitem", { name: `Playbook · ${name}` })).not.toBeInTheDocument();
+    }
+    expect(playbookApiMock.getTargetPlaybookAssignments).toHaveBeenCalledWith(hosts[0]!.id, undefined, expect.any(AbortSignal));
+    expect(onPlaybookQuickAction).not.toHaveBeenCalled();
 
     fireEvent.click(playbookButton);
 
@@ -1033,6 +1042,7 @@ describe("TreeView", () => {
       expect.objectContaining({
         assignment: expect.objectContaining({ id: "assignment-1" }),
       }),
+      expect.any(Function),
     );
     expect(onConnect).not.toHaveBeenCalled();
   });
@@ -1071,7 +1081,7 @@ describe("TreeView", () => {
 
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", { enabled: true }));
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", { enabled: true }));
   });
 
   it("does not expose cached app quick-access actions before fresh intent data resolves", async () => {
@@ -1114,7 +1124,7 @@ describe("TreeView", () => {
 
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", {
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", {
       enabled: true,
     }));
     expect(screen.queryByRole("button", { name: /APP as old web/i })).not.toBeInTheDocument();
@@ -1143,7 +1153,7 @@ describe("TreeView", () => {
         },
       ],
     };
-    useConnectionLaunchOptionsMock.mockImplementation((_hostId, options) => ({
+    launchOptions.mockImplementation((_hostId, options) => ({
       data: options?.enabled ? cachedOptions : undefined,
       dataUpdatedAt: Date.now() - 60_000,
       isPending: options?.enabled !== true,
@@ -1168,7 +1178,7 @@ describe("TreeView", () => {
 
     fireEvent.pointerEnter(screen.getByText(hosts[0]!.name).closest(".connection-tree-row")!);
 
-    await waitFor(() => expect(useConnectionLaunchOptionsMock).toHaveBeenLastCalledWith("host-1", {
+    await waitFor(() => expect(launchOptions).toHaveBeenLastCalledWith("host-1", {
       enabled: true,
     }));
     expect(screen.queryByTestId("quick-access-host-1")).not.toBeInTheDocument();

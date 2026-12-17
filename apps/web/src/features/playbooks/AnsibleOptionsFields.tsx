@@ -5,7 +5,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
-import { ToggleField } from "./PlaybookFormFields";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { decodeAnsibleOptions, emptyAnsibleOptions, encodeAnsibleOptions, type AnsibleOptions } from "./ansibleOptions";
 
 export function AnsibleOptionsFields({ value, onChange, limit, onLimitChange, disabled = false }: Readonly<{
@@ -29,10 +29,9 @@ export function AnsibleOptionsFields({ value, onChange, limit, onLimitChange, di
     <FormField label={t("playbooks.ansibleOptions.skipTags", { defaultValue: "Skip tags (comma-separated)" })} htmlFor={`${fieldId}-skip-tags`}><Input id={`${fieldId}-skip-tags`} value={options.skipTags} disabled={disabled} onChange={(event) => set("skipTags", event.target.value)} /></FormField>
     <FormField label={t("playbooks.jobDraft.limit", { defaultValue: "Limit" })} htmlFor={`${fieldId}-limit`}><Input id={`${fieldId}-limit`} value={limit} disabled={disabled} onChange={(event) => onLimitChange(event.target.value)} /></FormField>
     <FormSelect label={t("playbooks.ansibleOptions.verbosity", { defaultValue: "Verbosity" })} value={String(options.verbosity)} disabled={disabled} onValueChange={(value) => set("verbosity", Number(value))} options={[0, 1, 2, 3, 4].map((level) => ({ value: String(level), label: String(level) }))} />
-    <ToggleField label={t("playbooks.ansibleOptions.check", { defaultValue: "Check mode" })} description={t("playbooks.ansibleOptions.checkHint", { defaultValue: "Requests a dry run. Modules and tasks decide how they handle check mode." })} checked={options.check} disabled={disabled} onCheckedChange={(checked) => set("check", checked)} />
-    <ToggleField label={t("playbooks.ansibleOptions.diff", { defaultValue: "Show differences" })} checked={options.diff} disabled={disabled} onCheckedChange={(checked) => set("diff", checked)} />
-    {options.diff && <p className="text-sm text-muted-foreground md:col-span-2">{t("playbooks.ansibleOptions.diffHint", { defaultValue: "Differences may include file contents in the run output." })}</p>}
-    <div className="md:col-span-2"><ToggleField label={t("playbooks.ansibleOptions.become", { defaultValue: "Privilege escalation (become)" })} checked={options.become} disabled={disabled} onCheckedChange={(become) => onChange(encodeAnsibleOptions({ ...options, become, ...(!become ? { becomeUser: "", becomeMethod: "" } : {}) }))} /></div>
+    <SwitchRow label={t("playbooks.ansibleOptions.check", { defaultValue: "Check mode" })} description={t("playbooks.ansibleOptions.checkHint", { defaultValue: "Requests a dry run. Modules and tasks decide how they handle check mode." })} checked={options.check} disabled={disabled} onCheckedChange={(checked) => set("check", checked)} />
+    <SwitchRow label={t("playbooks.ansibleOptions.diff", { defaultValue: "Show differences" })} description={options.diff ? t("playbooks.ansibleOptions.diffHint", { defaultValue: "Differences may include file contents in the run output." }) : undefined} checked={options.diff} disabled={disabled} onCheckedChange={(checked) => set("diff", checked)} />
+    <div className="md:col-span-2"><SwitchRow label={t("playbooks.ansibleOptions.become", { defaultValue: "Privilege escalation (become)" })} checked={options.become} disabled={disabled} onCheckedChange={(become) => onChange(encodeAnsibleOptions({ ...options, become, ...(!become ? { becomeUser: "", becomeMethod: "" } : {}) }))} /></div>
     {options.become && <>
       <FormField label={t("playbooks.ansibleOptions.becomeUser", { defaultValue: "Become user" })} htmlFor={`${fieldId}-become-user`}><Input id={`${fieldId}-become-user`} value={options.becomeUser} placeholder="root" disabled={disabled} onChange={(event) => set("becomeUser", event.target.value)} /></FormField>
       <FormField label={t("playbooks.ansibleOptions.becomeMethod", { defaultValue: "Become method" })} htmlFor={`${fieldId}-become-method`}><Input id={`${fieldId}-become-method`} value={options.becomeMethod} placeholder="sudo" disabled={disabled} onChange={(event) => set("becomeMethod", event.target.value)} /></FormField>

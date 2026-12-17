@@ -1,7 +1,7 @@
 use super::*;
 use crate::contexts::playbooks::domain::{
-    InventorySelection, JobTemplate, LaunchSpec, ProjectRevision, ProjectSource, ResolvedTarget,
-    RevisionSelection, catalog, resolve_parameters, resolve_vars_schema,
+    InventorySelection, JobTemplate, LaunchInventory, LaunchSpec, ProjectRevision, ProjectSource,
+    ResolvedTarget, RevisionSelection, catalog, resolve_parameters, resolve_vars_schema,
 };
 
 fn runtime_digest() -> String {
@@ -52,7 +52,7 @@ fn launch(request: &CollectedFactsIngestRequest) -> (LaunchSpec, ProjectRevision
             .effective;
     let spec = LaunchSpec {
         catalog_capability: capability,
-        template_id: template.id,
+        template_id: Some(template.id),
         project_id: template.project_id,
         revision_id: revision.revision_id,
         tree_sha256: revision.tree_sha256.clone(),
@@ -61,7 +61,7 @@ fn launch(request: &CollectedFactsIngestRequest) -> (LaunchSpec, ProjectRevision
         image_digest: runtime_digest(),
         workdir: template.workdir,
         playbook_paths: template.playbook_paths,
-        inventory: template.inventory,
+        inventory: template.inventory.into(),
         vars_schema: schema,
         options,
         targets: vec![ResolvedTarget {
@@ -69,6 +69,7 @@ fn launch(request: &CollectedFactsIngestRequest) -> (LaunchSpec, ProjectRevision
             target_id: Some(request.connection_target_id),
             source_id: Some(request.inventory_id),
         }],
+        outbound_recipient: None,
     };
     assert!(catalog::has_certified_child_scan(&spec, &revision.entries));
     (spec, revision)
@@ -415,7 +416,7 @@ pub(super) async fn scan_and_authority_guards() {
                 ]);
             }
             "native" => {
-                spec.inventory = InventorySelection::Native {
+                spec.inventory = LaunchInventory::Native {
                     sources: vec!["inventory.yml".into()],
                     ssh_record_id: None,
                 }

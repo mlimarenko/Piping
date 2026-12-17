@@ -31,7 +31,7 @@ import {
   type SshTerminalKey,
 } from "@/features/connections/adapters/ws/sshAdapter";
 import { isSessionWsConnectable } from "@/features/connections/adapters/ws/urls";
-import { useSessionTouchLayout } from "@/features/connections/hooks/useSessionViewport";
+import { canAutoFocusViewer, useSessionTouchLayout } from "@/features/connections/hooks/useSessionViewport";
 
 interface LiveTerminalProps {
   websocketUrl: string;
@@ -234,7 +234,7 @@ const LiveTerminal = ({
     const raf1 = window.requestAnimationFrame(() => {
       raf2 = window.requestAnimationFrame(() => {
         adapterRef.current?.fit();
-        if (!policyRef.current.mobile) adapterRef.current?.focus();
+        if (!policyRef.current.mobile && canAutoFocusViewer()) adapterRef.current?.focus();
       });
     });
     timer = window.setTimeout(() => adapterRef.current?.fit(), 120);

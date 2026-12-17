@@ -1,10 +1,4 @@
-/*
- * Swagger UI theme override — scoped to .api-docs-scope
- *
- * All colors reference our design tokens so the single ruleset
- * adapts to both dark (default) and light themes automatically.
- * No `.dark` / `.light` selectors needed here.
- */
+@import "swagger-ui-react/swagger-ui.css" layer(vendor);
 
 /* ── Root / typography ─────────────────────────────────────── */
 
@@ -20,22 +14,18 @@
   box-sizing: border-box;
 }
 
-.api-docs-scope .swagger-ui a {
+.api-docs-scope .swagger-ui a[href] {
   color: hsl(var(--primary));
   text-decoration: none;
 }
 
-.api-docs-scope .swagger-ui a:hover {
+.api-docs-scope .swagger-ui a[href]:hover {
   text-decoration: underline;
 }
 
 /* ── Info / header block ──────────────────────────────────── */
 
 .api-docs-scope .swagger-ui .information-container {
-  background-color: hsl(var(--card));
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--radius);
-  padding: 16px 20px;
   margin-bottom: 8px;
 }
 
@@ -43,16 +33,33 @@
   margin: 0;
 }
 
+.api-docs-scope .swagger-ui .info :is(.title, .title > span) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .api-docs-scope .swagger-ui .info .title {
   color: hsl(var(--foreground));
-  font-size: 1.5rem;
+  font-size: 1.25rem;
   font-weight: 600;
 }
 
 .api-docs-scope .swagger-ui .info .title small {
+  position: static;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.api-docs-scope .swagger-ui .info .title .version {
+  padding: 2px 6px;
+  background: hsl(var(--muted));
+  border-radius: 4px;
   color: hsl(var(--muted-foreground));
   font-size: 0.75rem;
-  font-weight: 400;
+  font-weight: 500;
 }
 
 .api-docs-scope .swagger-ui .info p,
@@ -66,6 +73,8 @@
 .api-docs-scope .swagger-ui .info .url {
   color: hsl(var(--muted-foreground));
   font-size: 0.75rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* ── Servers / scheme bar ─────────────────────────────────── */
@@ -99,7 +108,6 @@
   color: hsl(var(--foreground));
   font-family: inherit;
   font-size: 1rem;
-  outline: none;
   box-shadow: var(--shadow-control);
   transition: border-color var(--motion-fast), background-color var(--motion-fast), box-shadow var(--motion-fast);
 }
@@ -110,13 +118,6 @@
   .api-docs-scope .swagger-ui select {
     font-size: 0.9375rem;
   }
-}
-
-.api-docs-scope .swagger-ui input:focus-visible,
-.api-docs-scope .swagger-ui textarea:focus-visible,
-.api-docs-scope .swagger-ui select:focus-visible {
-  border-color: hsl(var(--ring));
-  box-shadow: 0 0 0 2px hsl(var(--ring));
 }
 
 .api-docs-scope .swagger-ui select {
@@ -145,6 +146,11 @@
   font-weight: 600;
 }
 
+.api-docs-scope .swagger-ui .opblock-tag {
+  padding-inline: 0;
+  overflow-wrap: anywhere;
+}
+
 .api-docs-scope .swagger-ui .opblock-tag:hover {
   background-color: hsl(var(--muted) / 0.5);
 }
@@ -158,15 +164,27 @@
 
 .api-docs-scope .swagger-ui .opblock {
   background-color: hsl(var(--card));
-  border: 1px solid hsl(var(--border));
-  border-radius: var(--radius);
+  border: 0;
+  border-radius: 0;
   box-shadow: none;
-  margin-bottom: 6px;
+  margin: 0;
+}
+
+.api-docs-scope .swagger-ui :is(.opblock-tag, .opblock-summary) {
+  --command-size: 32px;
 }
 
 .api-docs-scope .swagger-ui .opblock .opblock-summary {
+  gap: 4px;
+  padding: 6px 0;
   background-color: transparent;
   border-bottom: 1px solid hsl(var(--border));
+}
+
+@media (pointer: coarse) {
+  .api-docs-scope .swagger-ui :is(.opblock-tag, .opblock-summary) {
+    --command-size: 44px;
+  }
 }
 
 .api-docs-scope .swagger-ui .opblock .opblock-summary:hover {
@@ -175,19 +193,88 @@
 
 .api-docs-scope .swagger-ui .opblock .opblock-summary-description {
   color: hsl(var(--muted-foreground));
-  font-size: 12px;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
 }
 
 .api-docs-scope .swagger-ui .opblock .opblock-summary-path,
 .api-docs-scope .swagger-ui .opblock .opblock-summary-path__deprecated {
   color: hsl(var(--foreground));
   font-family: var(--font-family-mono);
-  font-size: 12px;
+  font-size: 0.8125rem;
+  overflow-wrap: anywhere;
 }
 
 .api-docs-scope .swagger-ui .opblock .opblock-summary-path__deprecated {
   text-decoration: line-through;
   opacity: 0.5;
+}
+
+/* Reserve space before hover so that copying a path never moves the row. */
+.api-docs-scope .swagger-ui .opblock-tag .expand-operation,
+.api-docs-scope .swagger-ui .opblock-summary :is(.view-line-link.copy-to-clipboard, .opblock-control-arrow) {
+  display: grid;
+  flex: none;
+  place-items: center;
+  margin: 0;
+  width: var(--command-size);
+  height: var(--command-size);
+  color: hsl(var(--foreground));
+  border-radius: 6px;
+  background-color: transparent;
+}
+
+.api-docs-scope .swagger-ui .opblock-tag .expand-operation:hover,
+.api-docs-scope .swagger-ui .opblock-summary :is(.view-line-link, .opblock-control-arrow):hover {
+  background-color: hsl(var(--muted));
+}
+
+.api-docs-scope .swagger-ui .opblock-summary .copy-to-clipboard button {
+  border: 0;
+  height: var(--command-size);
+  width: var(--command-size);
+  border-radius: inherit;
+  background-color: transparent;
+}
+
+/* Swagger's copy glyph is always white; invert it on the light surface. */
+:root:not(.dark) .api-docs-scope .swagger-ui .opblock-summary .copy-to-clipboard button {
+  filter: invert(1);
+}
+
+.api-docs-scope .swagger-ui .opblock-summary .copy-to-clipboard:has(:focus-visible) {
+  outline: 2px solid hsl(var(--foreground));
+  outline-offset: -2px;
+}
+
+@container (width < 40rem) {
+  .api-docs-scope .swagger-ui :is(.opblock-tag, .opblock-summary) {
+    --command-size: 44px;
+  }
+
+  .api-docs-scope .swagger-ui .opblock .opblock-summary {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--command-size);
+    grid-template-rows: auto auto;
+  }
+
+  .api-docs-scope .swagger-ui :is(.opblock-summary-control, .opblock-summary-path-description-wrapper) {
+    display: flex;
+    min-width: 0;
+    padding: 0;
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .api-docs-scope .swagger-ui .opblock-summary-control {
+    grid-area: 1 / 1 / 3 / 2;
+  }
+
+  .api-docs-scope .swagger-ui .opblock .opblock-summary-path {
+    max-width: 100%;
+    padding: 0;
+  }
 }
 
 .api-docs-scope .swagger-ui .opblock-section-header {
@@ -211,6 +298,10 @@
   color: hsl(var(--muted-foreground));
 }
 
+.api-docs-scope .swagger-ui :is(.opblock-description-wrapper, .opblock-external-docs-wrapper) p {
+  color: inherit;
+}
+
 .api-docs-scope .swagger-ui .opblock-title_normal {
   color: hsl(var(--foreground));
 }
@@ -218,46 +309,21 @@
 /* ── Method badges — keep semantic colors, ensure contrast ── */
 
 .api-docs-scope .swagger-ui .opblock-summary-method {
+  color: color-mix(in srgb, hsl(var(--method, var(--foreground))) 80%, hsl(var(--foreground)));
+  background: hsl(var(--method, var(--muted)) / 0.09);
+  text-shadow: none;
   font-weight: 700;
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  min-width: 60px;
+  font-size: 0.75rem;
+  min-width: 4.25rem;
   text-align: center;
   border-radius: 3px;
   padding: 4px 6px;
 }
 
-/* Override default alpha-tinted backgrounds on the operation block */
-.api-docs-scope .swagger-ui .opblock.opblock-get {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--status-info));
-}
-
-.api-docs-scope .swagger-ui .opblock.opblock-post {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--status-positive));
-}
-
-.api-docs-scope .swagger-ui .opblock.opblock-put {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--status-warning));
-}
-
-.api-docs-scope .swagger-ui .opblock.opblock-delete {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--status-negative));
-}
-
-.api-docs-scope .swagger-ui .opblock.opblock-patch {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--status-positive));
-}
-
-.api-docs-scope .swagger-ui .opblock.opblock-options,
-.api-docs-scope .swagger-ui .opblock.opblock-head {
-  background-color: hsl(var(--card));
-  border-left: 3px solid hsl(var(--border));
-}
+.api-docs-scope .opblock-get { --method: var(--status-info); }
+.api-docs-scope :is(.opblock-post, .opblock-patch) { --method: var(--status-positive); }
+.api-docs-scope .opblock-put { --method: var(--status-warning); }
+.api-docs-scope .opblock-delete { --method: var(--status-negative); }
 
 /* ── Tables (parameters & responses) ─────────────────────── */
 
@@ -334,6 +400,12 @@
 
 /* ── Code / example boxes ─────────────────────────────────── */
 
+.api-docs-scope .swagger-ui .renderedMarkdown :not(pre) > code {
+  color: hsl(var(--foreground));
+  background-color: transparent;
+  overflow-wrap: anywhere;
+}
+
 .api-docs-scope .swagger-ui .microlight,
 .api-docs-scope .swagger-ui .highlight-code,
 .api-docs-scope .swagger-ui .opblock-body pre,
@@ -388,11 +460,6 @@
 .api-docs-scope .swagger-ui .btn:hover {
   border-color: hsl(var(--ring) / 0.6);
   background-color: hsl(var(--muted));
-}
-
-.api-docs-scope .swagger-ui .btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px hsl(var(--ring) / 0.35);
 }
 
 .api-docs-scope .swagger-ui .btn.execute {
@@ -488,6 +555,78 @@
   border-bottom: 2px solid hsl(var(--primary));
 }
 
+/* Schema text follows the page tokens; Swagger's light colors fail on dark. */
+.api-docs-scope .swagger-ui :is(
+  .json-schema-2020-12__title,
+  .json-schema-2020-12-keyword__name--primary,
+  .json-schema-2020-12-json-viewer__name--primary,
+  .json-schema-2020-12-keyword__value--primary,
+  .json-schema-2020-12-json-viewer__value--primary
+) {
+  color: hsl(var(--foreground));
+}
+
+.api-docs-scope .swagger-ui :is(
+  .json-schema-2020-12__attribute,
+  .json-schema-2020-12-expand-deep-button,
+  .json-schema-2020-12-keyword--description,
+  .json-schema-2020-12-keyword__name--secondary,
+  .json-schema-2020-12-keyword__value,
+  .json-schema-2020-12-keyword__value--secondary,
+  .json-schema-2020-12-json-viewer__name--secondary,
+  .json-schema-2020-12-json-viewer__value,
+  .json-schema-2020-12-json-viewer__value--secondary,
+  .json-schema-2020-12-json-viewer__name--extension,
+  .json-schema-2020-12-json-viewer__value--extension
+) {
+  color: hsl(var(--muted-foreground));
+}
+
+.api-docs-scope .swagger-ui .json-schema-2020-12__attribute--primary {
+  color: hsl(var(--status-info));
+}
+
+.api-docs-scope .swagger-ui .json-schema-2020-12__constraint {
+  background-color: hsl(var(--status-info) / 0.1);
+  color: hsl(var(--status-info));
+}
+
+.api-docs-scope .swagger-ui .json-schema-2020-12__constraint--string {
+  background-color: hsl(var(--status-warning) / 0.08);
+  color: hsl(var(--status-warning));
+}
+
+/* Long names wrap inside narrow schema cards instead of clipping. */
+@container (width < 40rem) {
+  .api-docs-scope .swagger-ui .json-schema-2020-12-accordion {
+    display: inline-flex;
+    max-width: 100%;
+    align-items: center;
+  }
+
+  .api-docs-scope .swagger-ui .json-schema-2020-12-accordion__children {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .api-docs-scope .swagger-ui .json-schema-2020-12-accordion__icon {
+    flex: none;
+  }
+}
+
+/* Keep the text-sized schema controls at a 44 px touch target. */
+@media (pointer: coarse) {
+  .api-docs-scope .swagger-ui .json-schema-2020-12-accordion,
+  .api-docs-scope .swagger-ui .json-schema-2020-12-expand-deep-button {
+    min-height: 44px;
+  }
+}
+
+/* Swagger's 20 px arrow overflows its 18 px box into the next control. */
+.api-docs-scope .swagger-ui .json-schema-2020-12-accordion__icon {
+  overflow: hidden;
+}
+
 /* ── Models section ───────────────────────────────────────── */
 
 .api-docs-scope .swagger-ui section.models {
@@ -504,6 +643,15 @@
   border-bottom: 1px solid hsl(var(--border));
   padding: 12px 16px;
   margin: 0;
+}
+
+/* The button is the only clickable part of the 48 px header; grow it for touch. */
+@media (pointer: coarse) {
+  .api-docs-scope .swagger-ui section.models .models-control {
+    min-height: 44px;
+    margin-block: -10.5px;
+    padding-block: 10.5px;
+  }
 }
 
 .api-docs-scope .swagger-ui section.models .model-container {
@@ -573,11 +721,6 @@
   border: 1px solid hsl(var(--destructive) / 0.4);
   border-radius: var(--radius);
   color: hsl(var(--foreground));
-}
-
-/* Expand / collapse all (the top-right buttons) */
-.api-docs-scope .swagger-ui .expand-operation svg {
-  fill: hsl(var(--muted-foreground));
 }
 
 /* Server select dropdown wrapper */

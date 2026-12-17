@@ -1,10 +1,12 @@
+import themeCss from "@/shared/theme/theme.css?inline";
+import "@/shared/theme/theme.css";
 import { useEffect, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import tooltipCss from "@/shared/ui-primitives/tooltip.css?inline";
 
-export { tooltipCss };
+export { themeCss, tooltipCss };
 
 export type DesktopControl = {
   className: string;
@@ -78,7 +80,3 @@ export function unmountDesktopControl(host: Element) {
   roots.get(host)?.unmount();
   roots.delete(host);
 }
-
-Object.assign(window, {
-  PipingDesktopControls: { renderDesktopControl, unmountDesktopControl, tooltipCss },
-});

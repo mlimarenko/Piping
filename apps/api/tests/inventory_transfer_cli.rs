@@ -4,20 +4,20 @@
 use std::process::Command;
 
 use chrono::{TimeDelta, Utc};
-use piping_backend::contexts::sync::domain::inventory_export::{
+use piping_sync::domain::inventory_export::{
     CaptureEvidence, CaptureOutcome, ConsistencyStatus, EXPORT_FORMAT_VERSION, EdgeCoverage,
     ExportManifest, ObservationStatus, PayloadDescriptor, ProcessArea, ProcessCoverage,
     SourceAttestationIdentity, SourceAuthority, digest,
 };
-use piping_backend::contexts::sync::domain::inventory_preflight::{
+use piping_sync::domain::inventory_preflight::{
     FindingCode, PreflightProfile, PreflightReport, catalog_digest, tool_digest,
 };
-use piping_backend::contexts::sync::domain::{
+use piping_sync::domain::{
     ConflictMode, MappingConfigDocument, MappingConfigurationStatus, MappingDirection, MappingRef,
     MappingTarget, RetainAbsencePolicy, TRANSFER_FORMAT_VERSION, TransferApproval,
     TransferDescriptor, TransferOperator, TransferScope, TransferTarget,
 };
-use piping_backend::contexts::sync::infrastructure::providers::immutable_inventory_source::seal_bundle;
+use piping_sync::infrastructure::providers::immutable_inventory_source::seal_bundle;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -479,8 +479,8 @@ async fn actual_export_cli_seals_incomplete_evidence_without_default_record_read
         extract::State,
         http::{Method, Uri},
     };
-    use piping_backend::contexts::sync::domain::inventory_export::CaptureStatus;
-    use piping_backend::contexts::sync::infrastructure::providers::ImmutableInventorySource;
+    use piping_sync::domain::inventory_export::CaptureStatus;
+    use piping_sync::infrastructure::providers::ImmutableInventorySource;
 
     type Requests = Arc<Mutex<Vec<(String, String)>>>;
     async fn respond(State(requests): State<Requests>, method: Method, uri: Uri) -> Json<Value> {

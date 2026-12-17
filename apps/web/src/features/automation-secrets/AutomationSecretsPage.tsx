@@ -7,27 +7,28 @@ import PageChrome from "@/shared/ui-shared/PageChrome";
 import PageState from "@/shared/ui-shared/PageState";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
+import { Textarea } from "@/shared/ui-primitives/textarea";
 import DataTable, { type DataTableSortState } from "@/shared/ui-shared/DataTable";
 import { applyLocalSort } from "@/shared/ui-shared/dataTableLocal";
 import { sanitizeDataTableSortState } from "@/shared/ui-shared/tableState";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
-import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
-import { AutomationHelpLink } from "@/shared/ui-shared/AutomationHelpLink";import {
+import { AutomationHelpLink } from "@/shared/ui-shared/AutomationHelpLink";
+import {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
-import { Input } from "@/shared/ui-primitives/input";
-import { Textarea } from "@/shared/ui-primitives/textarea";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
@@ -259,7 +260,7 @@ const AutomationSecretsPage = () => {
             </DropdownMenuItem>
           )}
           {canDelete && (
-            <DropdownMenuItem variant="destructive"
+            <DropdownMenuItem data-variant="destructive"
               onSelect={() => { focusRow(s.id); setDeleteTarget(s); }}
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -277,13 +278,13 @@ const AutomationSecretsPage = () => {
         title={t("automationSecrets.title")}
         description={t("automationSecrets.description")}
         icon={KeyRound}
-        badge={secrets.length > 0 ? String(secrets.length) : undefined}
+        badge={data?.length ?? null}
         actions={
           <div className="flex items-center gap-2">
             <AutomationHelpLink article="secrets" />
             {canCreate ? (
               <Button onClick={openCreate}>
-                <Plus className="mr-1.5 h-4 w-4" />
+                <Plus />
                 {t("automationSecrets.add")}
               </Button>
             ) : undefined}
@@ -307,10 +308,8 @@ const AutomationSecretsPage = () => {
           ) : (
             <EmptyState
               icon={KeyRound}
-              title={t("automationSecrets.empty.title")}
-              description={t("automationSecrets.empty.description")}
-              actionLabel={canCreate ? t("automationSecrets.add") : undefined}
-              onAction={canCreate ? openCreate : undefined}
+              title={search.trim() ? t("noResults") : t("automationSecrets.empty.title")}
+              description={search.trim() ? t("noResultsDescription") : t("automationSecrets.empty.description")}
             />
           )
         }
@@ -419,7 +418,7 @@ const AutomationSecretsPage = () => {
               />
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel className="h-9">{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               className="h-9 bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -430,7 +429,7 @@ const AutomationSecretsPage = () => {
             >
               {t("delete")}
             </AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </div>

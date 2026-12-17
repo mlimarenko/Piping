@@ -4,17 +4,17 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { z } from "zod";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import { useApiMutation } from "@/shared/api/hooks";
 import { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
-import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormSection from "@/shared/ui-shared/FormSection";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageState from "@/shared/ui-shared/PageState";
 import {
@@ -524,19 +524,8 @@ const QuerySourceForm = ({ item }: { item: QuerySourceItem | null }) => {
               </FormField>
             </FormGrid>
 
-            <label className="flex items-center justify-between gap-4 py-2">
-              <div className="grid gap-0.5">
-                <span className="text-sm font-medium">
-                  {t("observability.source.monitoredOnly", { defaultValue: "Monitored hosts only" })}
-                </span>
-                <span className="text-xs text-muted-foreground">
-                  {t("observability.source.monitoredOnlyHint", {
-                    defaultValue: "Restricts item lookup to enabled items on monitored hosts.",
-                  })}
-                </span>
-              </div>
-              <Switch checked={draft.monitoredOnly} onCheckedChange={(v) => set("monitoredOnly", v)} />
-            </label>
+            <SwitchRow label={t("observability.source.monitoredOnly")} description={t("observability.source.monitoredOnlyHint")}
+              checked={draft.monitoredOnly} onCheckedChange={v => set("monitoredOnly", v)} />
           </FormSection>
         )}
 
@@ -553,12 +542,7 @@ const QuerySourceForm = ({ item }: { item: QuerySourceItem | null }) => {
           />
         </FormField>
 
-        <label className="flex items-center justify-between gap-4 py-2">
-          <span className="text-sm font-medium">
-            {t("observability.source.enabled", { defaultValue: "Enabled" })}
-          </span>
-          <Switch checked={draft.enabled} onCheckedChange={(v) => set("enabled", v)} />
-        </label>
+        <SwitchRow label={t("observability.source.enabled")} checked={draft.enabled} onCheckedChange={v => set("enabled", v)} />
       </fieldset>
     </EntityEditorPage>
   );

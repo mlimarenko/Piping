@@ -31,11 +31,10 @@ function BackButton() {
   return <button type="button" onClick={() => navigate(-1)}>Back</button>;
 }
 
-function show(flows: Dataflow[], options: { entry?: string; loading?: boolean; failed?: boolean; selected?: Dataflow; onRetry?: () => void; onSelect?: (flow: Dataflow, opener: HTMLElement) => void } = {}) {
-  const onRetry = options.onRetry ?? vi.fn();
+function show(flows: Dataflow[], options: { entry?: string; selected?: Dataflow; onSelect?: (flow: Dataflow, opener: HTMLElement) => void } = {}) {
   const onSelect = options.onSelect ?? vi.fn();
   const view = render(<MemoryRouter initialEntries={[options.entry ?? "/inventory/dataflows?view=topology"]}>
-    <DataflowExplorer flows={flows} loading={options.loading ?? false} failed={options.failed ?? false} onRetry={onRetry} selected={options.selected} onSelect={onSelect} />
+    <DataflowExplorer flows={flows} selected={options.selected} onSelect={onSelect} />
     <LocationProbe />
     <BackButton />
   </MemoryRouter>);
@@ -48,23 +47,10 @@ const directionFlows = [
 ];
 
 describe("dataflow explorer states", () => {
-  it("shows loading, failure and empty states without the graph", () => {
-    const loading = show(directionFlows, { loading: true });
-    expect(screen.getByText(en.dataflows.overviewLoading)).toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: canvasName })).not.toBeInTheDocument();
-    loading.unmount();
-
-    const retry = vi.fn();
-    show(directionFlows, { failed: true, onRetry: retry });
-    fireEvent.click(screen.getByRole("button", { name: en.retry }));
-    expect(retry).toHaveBeenCalledOnce();
-    screen.getByRole("alert");
-    screen.getByText(en.dataflows.loadFailed);
-    screen.queryByRole("region", { name: canvasName });
-    expect(screen.queryByRole("region", { name: canvasName })).not.toBeInTheDocument();
-
+  it("shows the empty state instead of the graph when there are no flows", () => {
     show([]);
     expect(screen.getByText(en.dataflows.empty)).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: canvasName })).not.toBeInTheDocument();
   });
 });
 

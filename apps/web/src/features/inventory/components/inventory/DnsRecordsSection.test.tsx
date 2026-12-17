@@ -140,11 +140,14 @@ describe("DnsRecordsSection", () => {
     expect(screen.getByText("TTL 300s")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Add DNS record" }));
-    await screen.findByText("example.com");
-
-    fireEvent.change(screen.getByLabelText("DNS Zone"), {
-      target: { value: "22222222-2222-4222-8222-222222222222" },
-    });
+    fireEvent.click(screen.getByLabelText("DNS Zone"));
+    fireEvent.click(await screen.findByRole("option", { name: "example.com" }));
+    fireEvent.click(screen.getByLabelText("DNS Zone"));
+    fireEvent.click(screen.getByRole("option", { name: "Select zone..." }));
+    expect(screen.getByLabelText("DNS Zone")).toHaveTextContent("Select zone...");
+    expect(createDnsRecordMock).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText("DNS Zone"));
+    fireEvent.click(screen.getByRole("option", { name: "example.com" }));
     fireEvent.change(screen.getByPlaceholderText("e.g. www or @"), {
       target: { value: "api" },
     });

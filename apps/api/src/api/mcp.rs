@@ -124,6 +124,8 @@ const MCP_REST_BLOCKED_PREFIXES: &[&str] = &[
     // Exposing token issuance here would let a narrow PAT act as its broader user.
     "/api/v1/user/settings/api-tokens",
     "/api/v1/user/settings/credentials",
+    // Managed preview/confirm is the operator REST flow; existing MCP launch scopes stay unchanged.
+    "/api/v1/playbooks/managed-launches",
 ];
 /// REST paths the MCP endpoint catalog must never expose.
 ///
@@ -145,6 +147,7 @@ const MCP_REST_BLOCKED_EXACT_PATHS: &[&str] = &[
     "/api/v1/sync/conflicts/object-link",
     // Password changes belong to the authenticated account credential plane.
     "/api/v1/user/settings/password",
+    "/api/v1/playbooks/run-groups/{id}/repeat-draft",
     // Binary JPEG response: a catalog caller would try to JSON-parse the image
     // body, so keep the snapshot endpoint off the REST catalog.
     "/api/v1/cctv/{target_id}/snapshot",
@@ -349,12 +352,12 @@ pub async fn mcp_handler(
         ),
         "notifications/initialized" => notification_response(request.id),
         "ping" => jsonrpc_result(request.id, json!({})),
-        "tools/list" => jsonrpc_result(
-            request.id,
-            json!({
-                "tools": visible_tools(&request_context)
-            }),
-        ),
+        "tools/list" => {
+            match mcp_tools_list_value(&request_context, &request.params, &request.id) {
+                Ok(value) => jsonrpc_result(request.id, value),
+                Err(error) => jsonrpc_error(request.id, -32602, error.as_str(), None),
+            }
+        }
         "resources/list" => jsonrpc_result(
             request.id.clone(),
             match mcp_resources_list_value(&request_context, &request.params) {
@@ -2213,6 +2216,96 @@ mod tests {
             ..request
         };
         assert!(validate_mcp_protocol_version(&initialize, &headers).is_ok());
+    }
+
+    #[test]
+    fn tools_list_pages_follow_visible_catalog_to_exhaustion() {
+        let context = full_context();
+        let expected = visible_tools(&context);
+        let budget = super::capabilities::TOOLS_LIST_PAGE_BYTES;
+        let mut actual = Vec::new();
+        let mut params = json!({});
+        let mut page_bytes = Vec::new();
+        let mut cumulative = Vec::new();
+        let mut total_bytes = 0;
+        let mut inventory_page = None;
+        loop {
+            let result = super::mcp_tools_list_value(&context, &params, &Some(json!(1))).unwrap();
+            let envelope = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+            let bytes = serde_json::to_vec(&envelope).unwrap().len();
+            assert!(bytes <= budget);
+            let tools = result["tools"].as_array().unwrap();
+            assert!(!tools.is_empty());
+            if tools
+                .iter()
+                .any(|tool| tool["name"] == INVENTORY_LIST_TOOL_NAME)
+            {
+                assert!(
+                    inventory_page.is_none(),
+                    "the inventory listing appears on exactly one page"
+                );
+                inventory_page = Some(page_bytes.len());
+            }
+            total_bytes += bytes;
+            cumulative.push(total_bytes);
+            page_bytes.push(bytes);
+            actual.extend(tools.iter().cloned());
+            match result.get("nextCursor").and_then(serde_json::Value::as_str) {
+                Some(cursor) => params = json!({"cursor": cursor}),
+                None => break,
+            }
+        }
+        assert_eq!(actual, expected, "pages expose the exact visible catalog");
+        let mut names = HashSet::new();
+        for tool in &actual {
+            assert!(names.insert(tool["name"].as_str().unwrap()));
+        }
+        let position = expected
+            .iter()
+            .position(|tool| tool["name"] == INVENTORY_LIST_TOOL_NAME)
+            .expect("the inventory list tool is visible");
+        assert_eq!(actual[position]["name"], INVENTORY_LIST_TOOL_NAME);
+        let inventory_page = inventory_page.expect("the inventory listing is served");
+        assert!(
+            inventory_page <= 1,
+            "the inventory listing must be on page 1 or 2"
+        );
+        eprintln!(
+            "tools/list: {} tools, {} pages, page bytes {:?}, cumulative bytes {:?}, inventory position {} on page {}",
+            expected.len(),
+            page_bytes.len(),
+            page_bytes,
+            cumulative,
+            position,
+            inventory_page + 1
+        );
+    }
+
+    #[test]
+    fn tools_list_cursor_does_not_cross_access_scopes() {
+        let wide = full_context();
+        let narrow = context("read", "inventory", "inventory_entity:devices");
+        let page = super::mcp_tools_list_value(&wide, &json!({}), &Some(json!(1))).unwrap();
+        let cursor = page["nextCursor"]
+            .as_str()
+            .expect("the full catalog spans several pages")
+            .to_owned();
+        assert!(
+            super::mcp_tools_list_value(&narrow, &json!({"cursor": cursor}), &Some(json!(1)))
+                .is_err()
+        );
+        let narrow_page =
+            super::mcp_tools_list_value(&narrow, &json!({}), &Some(json!(1))).unwrap();
+        assert_eq!(
+            narrow_page["tools"],
+            serde_json::Value::Array(visible_tools(&narrow))
+        );
+        if let Some(cursor) = narrow_page.get("nextCursor") {
+            assert!(
+                super::mcp_tools_list_value(&wide, &json!({"cursor": cursor}), &Some(json!(1)))
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -250,6 +250,7 @@ export function formatInventoryValue(value: unknown): FormattedValue {
 export function customFieldRows(
   raw?: Record<string, unknown>,
   fallback?: Record<string, unknown> | null,
+  includeEmpty = false,
 ): CustomFieldRow[] {
   const fields = customFieldRecord(raw, fallback);
   if (!fields) return [];
@@ -257,7 +258,7 @@ export function customFieldRows(
   const rows: CustomFieldRow[] = [];
   for (const [key, rawValue] of Object.entries(fields)) {
     const formatted = formatInventoryValue(rawValue);
-    if (formatted.isEmpty) continue;
+    if (formatted.isEmpty && !includeEmpty) continue;
     rows.push({
       key,
       label: humanizeKey(key),

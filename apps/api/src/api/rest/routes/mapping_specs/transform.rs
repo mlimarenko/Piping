@@ -4,13 +4,13 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use crate::contexts::sync::application::{
-    EntityMappingDraft, FieldMappingDraft, MappingConfigurationDraft,
-};
-use crate::contexts::sync::domain::inventory_selection::PullSelection;
-use crate::contexts::sync::domain::{AbsencePolicy, FieldMapping, MappingRef, MappingTarget};
-use crate::contexts::sync::infrastructure::persistence::MappingConfigDocument;
 use piping_inventory_domain::errors::AppError;
+use piping_sync::application::mapping_validator::validate_transform_expression;
+use piping_sync::application::{EntityMappingDraft, FieldMappingDraft, MappingConfigurationDraft};
+use piping_sync::domain::inventory_selection::PullSelection;
+use piping_sync::domain::transform::can_render_calendar_date;
+use piping_sync::domain::{AbsencePolicy, FieldMapping, MappingRef, MappingTarget};
+use piping_sync::infrastructure::persistence::MappingConfigDocument;
 
 // Shared with the rest of the `mapping_specs` subtree via `super::transform`.
 pub(super) use crate::api::rest::routes::validation::parse_uuid;
@@ -71,6 +71,15 @@ fn optional_uuid_field(map: &Map<String, Value>, key: &str) -> Result<Option<Uui
     }
 }
 
+fn check_source_identity(map: &Map<String, Value>, source: Uuid) -> Result<(), AppError> {
+    for key in ["provider_id", "source_provider_id"] {
+        if map.contains_key(key) && uuid_field(map, key)? != source {
+            return Err(AppError::Validation("sync.mapping_source_mismatch".into()));
+        }
+    }
+    Ok(())
+}
+
 fn field_arg(path: Option<&Value>) -> Value {
     json!({ "field": path.and_then(Value::as_str).unwrap_or_default() })
 }
@@ -88,7 +97,7 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppErr
         return Ok(expression);
     };
     if map.contains_key("canonical_json") {
-        return decode_opaque_concat(map);
+        return decode_opaque_transform(map);
     }
     if map.contains_key("op") {
         return Ok(expression);
@@ -107,7 +116,27 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppErr
         "identity" | "trim" | "lower" | "upper" | "mac_normalize" | "ipv4_prefix_canonical" => {
             vec![field_arg(args.get("field"))]
         }
-        "literal" => vec![args.get("value").cloned().unwrap_or(Value::Null)],
+        "literal" => {
+            let value = args.get("value").cloned().unwrap_or(Value::Null);
+            // The editor's declared type must agree with the JSON value: a
+            // number typed as text (or the reverse) is refused here rather than
+            // silently stored under the wrong type.
+            if let Some(declared) = args.get("value_type").and_then(Value::as_str) {
+                let matches = match declared {
+                    "string" => value.is_string(),
+                    "number" => value.is_number(),
+                    "boolean" => value.is_boolean(),
+                    "null" => value.is_null(),
+                    _ => false,
+                };
+                if !matches {
+                    return Err(AppError::Validation(
+                        "literal: value does not match value_type".to_string(),
+                    ));
+                }
+            }
+            vec![value]
+        }
         "concat" => concat_domain_args(&args)?,
         "coerce" => vec![
             field_arg(args.get("field")),
@@ -127,21 +156,32 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppErr
             args.get("index").cloned().unwrap_or_else(|| json!(0)),
         ],
         "lookup" => {
-            let mut table = Map::new();
-            if let Some(rows) = args.get("table").and_then(Value::as_array) {
-                for row in rows {
-                    if let (Some(from), Some(to)) = (
-                        row.get("from").and_then(Value::as_str),
-                        row.get("to").and_then(Value::as_str),
-                    ) {
-                        table.insert(from.to_string(), Value::String(to.to_string()));
-                    }
-                }
+            // The typed form cannot represent an empty key path; refuse it here
+            // instead of storing a lookup the editor must later read as opaque.
+            let key = args.get("key_field").or_else(|| args.get("field"));
+            if !key.and_then(Value::as_str).is_some_and(has_field_segment) {
+                return Err(AppError::Validation(
+                    "lookup: key_field must be a non-empty field path".to_string(),
+                ));
             }
-            vec![
-                Value::Object(table),
-                field_arg(args.get("key_field").or_else(|| args.get("field"))),
-            ]
+            let rows = args
+                .get("table")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AppError::Validation("lookup: table must be an array".into()))?;
+            let mut table = Map::new();
+            for row in rows {
+                let from = row.get("from").and_then(Value::as_str).ok_or_else(|| {
+                    AppError::Validation("lookup: table row requires a text key".to_string())
+                })?;
+                let to = row.get("to").and_then(Value::as_str).ok_or_else(|| {
+                    AppError::Validation(
+                        "lookup: table values must be text; save a non-text value as a read-only expression"
+                            .to_string(),
+                    )
+                })?;
+                table.insert(from.to_string(), Value::String(to.to_string()));
+            }
+            vec![Value::Object(table), field_arg(key)]
         }
         "template" => {
             let mut out = vec![
@@ -166,11 +206,32 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppErr
                 .unwrap_or_else(|| Value::String(String::new())),
         ],
         "date_format" => {
-            let format = args
-                .get("format")
-                .cloned()
-                .unwrap_or_else(|| Value::String("%Y-%m-%d".to_string()));
-            vec![field_arg(args.get("field")), format.clone(), format]
+            let field = args
+                .get("field")
+                .and_then(Value::as_str)
+                .filter(|path| has_field_segment(path));
+            let format = |key: &str| {
+                args.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            };
+            match (field, format("fmt_in"), format("fmt_out")) {
+                (Some(path), Some(input), Some(output)) if args.len() == 3 => {
+                    for (slot, mask) in [("fmt_in", input), ("fmt_out", output)] {
+                        if !can_render_calendar_date(mask) {
+                            return Err(AppError::Validation(format!(
+                                "date_format {slot} must be a calendar date format"
+                            )));
+                        }
+                    }
+                    vec![json!({"field": path}), json!(input), json!(output)]
+                }
+                _ => {
+                    return Err(AppError::Validation(
+                        "date_format requires field, fmt_in and fmt_out".into(),
+                    ));
+                }
+            }
         }
         "tags_merge" => vec![
             field_arg(args.get("field_a")),
@@ -186,33 +247,41 @@ fn normalize_sync_transform_to_domain(expression: Value) -> Result<Value, AppErr
     Ok(json!({ "op": op, "args": domain_args }))
 }
 
+/// Parse named slots once so duplicate `op` or `args` are rejected while
+/// validator-accepted expression metadata survives a sibling edit.
 #[derive(Deserialize)]
-struct CanonicalConcat {
+struct CanonicalExpression {
     op: String,
     args: Vec<Value>,
     #[serde(flatten)]
     metadata: Map<String, Value>,
 }
 
-fn decode_opaque_concat(map: &Map<String, Value>) -> Result<Value, AppError> {
-    let invalid = || AppError::Validation("invalid opaque concat expression".to_string());
-    if map.len() != 2 || map.get("operator").and_then(Value::as_str) != Some("concat") {
+fn decode_opaque_transform(map: &Map<String, Value>) -> Result<Value, AppError> {
+    let invalid = || AppError::Validation("invalid opaque expression".into());
+    if map.len() != 2 {
         return Err(invalid());
     }
     let text = map
         .get("canonical_json")
         .and_then(Value::as_str)
         .ok_or_else(invalid)?;
-    let canonical: CanonicalConcat = serde_json::from_str(text).map_err(|_| invalid())?;
-    if canonical.op != "concat"
-        || (canonical.metadata.is_empty() && concat_editor_args(&canonical.args).is_some())
+    let canonical: CanonicalExpression = serde_json::from_str(text).map_err(|_| invalid())?;
+    if map.get("operator").and_then(Value::as_str) != Some(canonical.op.as_str())
+        || (canonical.op == "lookup" && !canonical.args.first().is_some_and(Value::is_object))
     {
         return Err(invalid());
     }
     let mut domain = canonical.metadata;
-    domain.insert("op".to_string(), Value::String(canonical.op));
-    domain.insert("args".to_string(), Value::Array(canonical.args));
-    Ok(Value::Object(domain))
+    domain.insert("op".into(), Value::String(canonical.op));
+    domain.insert("args".into(), Value::Array(canonical.args));
+    let expression = Value::Object(domain);
+    let mut errors = Vec::new();
+    validate_transform_expression("expression", &expression, &mut errors, true);
+    if !errors.is_empty() || editable_transform(&expression).is_some() {
+        return Err(invalid());
+    }
+    Ok(expression)
 }
 
 #[derive(Deserialize)]
@@ -347,8 +416,7 @@ pub(super) fn create_draft_from_sync_payload(
 
     let provider_id = uuid_field(&map, "provider_id")?;
     let logical_id = optional_uuid_field(&map, "logical_id")?.unwrap_or_else(Uuid::now_v7);
-    let source_provider_id =
-        optional_uuid_field(&map, "source_provider_id")?.unwrap_or(provider_id);
+    check_source_identity(&map, provider_id)?;
     let target = mapping_target_from_payload(&map)?;
     let entity_mappings = entity_drafts_from_value(
         map.get("entity_mappings")
@@ -361,7 +429,7 @@ pub(super) fn create_draft_from_sync_payload(
         MappingConfigurationDraft {
             name: string_field(&map, "name")?,
             description: optional_string_field(&map, "description"),
-            source_provider_id,
+            source_provider_id: provider_id,
             target,
             direction: string_field(&map, "direction")?,
             conflict_mode: string_field(&map, "conflict_mode")?,
@@ -464,6 +532,7 @@ pub(super) fn patch_draft_from_sync_payload(
         ));
     };
 
+    check_source_identity(&map, document.source_provider_id)?;
     let current = document_to_draft(document);
     let entity_mappings = match map.get("entity_mappings") {
         Some(value) => entity_drafts_from_value(value.clone())?,
@@ -487,108 +556,129 @@ pub(super) fn patch_draft_from_sync_payload(
     })
 }
 
-fn field_path_from_arg(value: Option<&Value>) -> String {
-    value
-        .and_then(|arg| arg.get("field"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+/// The literal form can show a number exactly only when its JSON token survives
+/// the form's JS number. Integers beyond the safe range and fractional tokens
+/// that round are saved as opaque expressions instead of a wrong display.
+fn editor_number_exact(number: &serde_json::Number) -> bool {
+    if let Some(integer) = number.as_i64() {
+        return integer.unsigned_abs() <= 9_007_199_254_740_991;
+    }
+    if let Some(integer) = number.as_u64() {
+        return integer <= 9_007_199_254_740_991;
+    }
+    let Some(float) = number.as_f64() else {
+        return false;
+    };
+    serde_json::Number::from_f64(float)
+        .map(|round| round.to_string() == number.to_string())
+        .unwrap_or(false)
+}
+
+/// The lookup form is text→text: any other table value, an extra key-arg field
+/// or a malformed argument list is saved as an opaque expression.
+fn lookup_editor_args(args: &[Value]) -> Option<Value> {
+    if args.len() != 2 {
+        return None;
+    }
+    let table = args[0].as_object()?;
+    if table.values().any(|value| !value.is_string()) {
+        return None;
+    }
+    let key = args[1].as_object()?;
+    if key.len() != 1 {
+        return None;
+    }
+    let path = key.get("field")?.as_str()?;
+    if !has_field_segment(path) {
+        return None;
+    }
+    Some(json!({
+        "key_field": path,
+        "table": table.iter().map(|(from, to)| json!({ "from": from, "to": to })).collect::<Vec<_>>(),
+    }))
+}
+
+fn editor_field_path(arg: Option<&Value>) -> Option<&str> {
+    arg?.get("field")?.as_str().filter(|s| has_field_segment(s))
 }
 
 fn sync_transform_from_domain(expression: &Value) -> Value {
-    let Some(map) = expression.as_object() else {
+    let Some(op) = expression.get("op").and_then(Value::as_str) else {
         return expression.clone();
     };
-    if map.contains_key("operator") && !map.contains_key("op") {
-        return expression.clone();
+    editable_transform(expression)
+        .unwrap_or_else(|| json!({ "operator": op, "canonical_json": expression.to_string() }))
+}
+
+/// An unrelated field edit sends the form back through the same decoder.
+/// A projection that cannot reconstruct the stored expression is read-only.
+fn editable_transform(expression: &Value) -> Option<Value> {
+    let map = expression.as_object()?;
+    if map.len() != 2 {
+        return None;
     }
-
-    let Some(op) = map.get("op").and_then(Value::as_str) else {
-        return expression.clone();
-    };
-    let args = map
-        .get("args")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
+    let op = map.get("op")?.as_str()?;
+    let args = map.get("args")?.as_array()?;
     let args_value = match op {
         "identity" | "trim" | "lower" | "upper" | "mac_normalize" | "ipv4_prefix_canonical" => {
-            json!({ "field": field_path_from_arg(args.first()) })
+            json!({ "field": editor_field_path(args.first())? })
         }
-        "literal" => json!({
-            "value": args.first().cloned().unwrap_or(Value::Null),
-            "value_type": "string",
-        }),
-        // Only the editor's `operands` (and its optional `sep`) can be shown in
-        // the args form; otherwise preserve numbers and types in server JSON.
-        "concat" if map.len() != 2 || !map.contains_key("args") => {
-            return json!({ "operator": "concat", "canonical_json": expression.to_string() });
+        "literal" => {
+            let value = args.first()?;
+            let value_type = match value {
+                Value::String(_) => "string",
+                Value::Number(n) if editor_number_exact(n) => "number",
+                Value::Bool(_) => "boolean",
+                Value::Null => "null",
+                _ => return None,
+            };
+            json!({ "value": value, "value_type": value_type })
         }
-        "concat" => match concat_editor_args(&args) {
-            Some(args_value) => args_value,
-            None => {
-                return json!({ "operator": "concat", "canonical_json": expression.to_string() });
-            }
-        },
+        "concat" => concat_editor_args(args)?,
         "coerce" => json!({
-            "field": field_path_from_arg(args.first()),
-            "to": args.get(1).and_then(Value::as_str).unwrap_or("string"),
+            "field": editor_field_path(args.first())?,
+            "to": args.get(1)?.as_str()?,
         }),
         "split_index" => json!({
-            "field": field_path_from_arg(args.first()),
-            "separator": args.get(1).and_then(Value::as_str).unwrap_or("-"),
-            "index": args.get(2).and_then(Value::as_i64).unwrap_or(0),
+            "field": editor_field_path(args.first())?,
+            "separator": args.get(1)?.as_str()?,
+            "index": args.get(2)?.as_number().filter(|n| n.is_u64() && editor_number_exact(n))?,
         }),
-        "lookup" => {
-            let table = args
-                .first()
-                .and_then(Value::as_object)
-                .map(|table| {
-                    table
-                        .iter()
-                        .map(|(from, to)| json!({ "from": from, "to": to }))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            json!({
-                "key_field": field_path_from_arg(args.get(1)),
-                "table": table,
-            })
-        }
+        "lookup" => lookup_editor_args(args)?,
         "template" => {
             let mut vars = Map::new();
             for arg in args.iter().skip(1) {
-                if let (Some(name), Some(value)) = (
-                    arg.get("name").and_then(Value::as_str),
-                    arg.get("value")
-                        .and_then(|value| value.get("field"))
-                        .and_then(Value::as_str),
-                ) {
-                    vars.insert(name.to_string(), Value::String(value.to_string()));
-                }
+                let name = arg.get("name")?.as_str()?;
+                let path = editor_field_path(arg.get("value"))?;
+                vars.insert(name.into(), Value::String(path.into()));
             }
             json!({
-                "pattern": args.first().and_then(Value::as_str).unwrap_or_default(),
+                "pattern": args.first()?.as_str()?,
                 "vars": Value::Object(vars),
             })
         }
         "dereference" => json!({
-            "fk_field": field_path_from_arg(args.first()),
-            "target_attr": args.get(1).and_then(Value::as_str).unwrap_or_default(),
+            "fk_field": editor_field_path(args.first())?,
+            "target_attr": args.get(1)?.as_str()?,
         }),
         "date_format" => json!({
-            "field": field_path_from_arg(args.first()),
-            "format": args.get(2).and_then(Value::as_str).unwrap_or("%Y-%m-%d"),
+            "field": editor_field_path(args.first())?,
+            "fmt_in": args.get(1)?.as_str()?,
+            "fmt_out": args.get(2)?.as_str()?,
         }),
         "tags_merge" => json!({
-            "field_a": field_path_from_arg(args.first()),
-            "field_b": field_path_from_arg(args.get(1)),
+            "field_a": editor_field_path(args.first())?,
+            "field_b": editor_field_path(args.get(1))?,
         }),
-        _ => json!({}),
+        _ => return None,
     };
 
-    json!({ "operator": op, "args": args_value })
+    let editor = json!({ "operator": op, "args": args_value });
+    (normalize_sync_transform_to_domain(editor.clone())
+        .ok()
+        .as_ref()
+        == Some(expression))
+    .then_some(editor)
 }
 
 /// A saved part without an exact editor representation remains in domain form.
@@ -645,6 +735,7 @@ pub(super) fn sync_entity_mappings(document: &MappingConfigDocument) -> Vec<Valu
                         "enabled": true,
                         "forward_transform": sync_transform_from_domain(&field.forward_transform_json),
                         "reverse_transform": field.reverse_transform_json.as_ref().map(sync_transform_from_domain),
+                        "round_trip_critical": field.round_trip_critical,
                     })
                 })
                 .collect::<Vec<_>>();
@@ -684,17 +775,83 @@ pub(super) fn sync_mapping_configuration_response(
         created_by: document.created_by.map(|id| id.to_string()),
         retired_at: document.retired_at.map(|ts| ts.to_rfc3339()),
         in_flight_job_count: 0,
+        in_flight_job_id: None,
     }
 }
 
 #[cfg(test)]
 mod mapping_payload_tests {
     use super::*;
-    use crate::contexts::sync::application::validate_mapping_configuration;
-    use crate::contexts::sync::domain::{
-        ConflictMode, MappingConfigurationStatus, MappingDirection, TransformDirection,
-        evaluate_expression,
+    use piping_sync::application::validate_mapping_configuration;
+    use piping_sync::domain::{
+        ConflictMode, EntityMapping, MappingConfigurationStatus, MappingDirection,
+        TransformDirection, evaluate_expression,
     };
+
+    #[test]
+    fn pve_guest_mapping_uses_configured_values_and_holds_missing_vcpus() {
+        let template: Value = serde_json::from_str(include_str!(
+            "../../../../../tests/fixtures/pve_guest_mapping.json"
+        ))
+        .unwrap();
+        for (kind, name, vcpus, memory) in [
+            ("pve.qemu-vms", "pve-qemu-fixture", 2, 1536),
+            ("pve.lxc-containers", "pve-lxc-fixture", 1, 512),
+        ] {
+            let mut config = template.clone();
+            config["entity_mappings"][0]["source_entity"] = json!(kind);
+            let draft = draft_from_mapping_config_value(config).unwrap();
+            assert!(
+                validate_mapping_configuration(&draft)
+                    .iter()
+                    .all(|finding| !finding.is_error())
+            );
+            let fields = &draft.entity_mappings[0].field_mappings;
+            let project = |sample: &Value| -> Map<String, Value> {
+                fields
+                    .iter()
+                    .filter_map(|field| {
+                        evaluate_expression(
+                            &field.forward_transform,
+                            sample,
+                            TransformDirection::Forward,
+                        )
+                        .ok()
+                        .map(|value| (field.target_field.clone(), value))
+                    })
+                    .collect()
+            };
+            let mut sample = json!({
+                "name": name,
+                "configured_vcpus": vcpus,
+                "configured_memory_mib": memory,
+                "observed_cpu_ratio": 0,
+                "observed_mem_bytes": 0
+            });
+            let expected = json!({"name": name, "vcpus": vcpus, "memory": memory});
+            assert_eq!(Value::Object(project(&sample)), expected);
+            sample["observed_cpu_ratio"] = json!(0.95);
+            sample["observed_mem_bytes"] = json!(987654321);
+            assert_eq!(Value::Object(project(&sample)), expected);
+            sample.as_object_mut().unwrap().remove("configured_vcpus");
+            let vcpu = fields
+                .iter()
+                .find(|field| field.target_field == "vcpus")
+                .unwrap();
+            assert!(
+                evaluate_expression(
+                    &vcpu.forward_transform,
+                    &sample,
+                    TransformDirection::Forward
+                )
+                .is_err()
+            );
+            assert_eq!(
+                Value::Object(project(&sample)),
+                json!({"name": name, "memory": memory})
+            );
+        }
+    }
 
     fn mapping_document() -> MappingConfigDocument {
         let provider = Uuid::now_v7();
@@ -715,6 +872,157 @@ mod mapping_payload_tests {
             retired_at: None,
             entity_mappings: vec![],
             field_mappings: vec![],
+        }
+    }
+
+    #[test]
+    fn editor_date_format_preserves_both_formats_and_both_directions() {
+        let saved = json!({"op":"date_format","args":[{"field":"d"},"%Y-%m-%d","%d.%m.%Y"]});
+        let wire = sync_transform_from_domain(&saved);
+        assert_eq!(
+            wire,
+            json!({"operator":"date_format","args":{
+                "field":"d","fmt_in":"%Y-%m-%d","fmt_out":"%d.%m.%Y"
+            }})
+        );
+        let decoded = normalize_sync_transform_to_domain(wire).unwrap();
+        assert_eq!(decoded, saved);
+        for (direction, input, output) in [
+            (TransformDirection::Forward, "2026-12-03", "03.12.2026"),
+            (TransformDirection::Reverse, "03.12.2026", "2026-12-03"),
+        ] {
+            assert_eq!(
+                evaluate_expression(&decoded, &json!({"d":input}), direction).unwrap(),
+                json!(output)
+            );
+        }
+        for args in [
+            json!({"field":"d","format":"%d.%m.%Y"}),
+            json!({"field":"d","fmt_in":"%Y-%m-%d"}),
+            json!({"field":"d","fmt_in":"%Y-%m-%d","fmt_out":""}),
+            json!({"fmt_in":"%Y-%m-%d","fmt_out":"%d.%m.%Y"}),
+        ] {
+            assert!(
+                normalize_sync_transform_to_domain(json!({"operator":"date_format","args":args}))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn editor_date_format_refuses_non_calendar_masks_but_preserves_stored_expressions() {
+        for (input, output, slot, direction) in [
+            ("%F", "%T", "fmt_out", TransformDirection::Forward),
+            ("%T", "%F", "fmt_in", TransformDirection::Reverse),
+        ] {
+            let typed = json!({"operator":"date_format","args":{"field":"d","fmt_in":input,"fmt_out":output}});
+            assert!(
+                matches!(normalize_sync_transform_to_domain(typed), Err(AppError::Validation(e)) if e.contains(slot))
+            );
+
+            let stored = json!({"op":"date_format","args":[{"field":"d"},input,output]});
+            let wire = sync_transform_from_domain(&stored);
+            assert_eq!(wire["canonical_json"], stored.to_string());
+            let decoded = normalize_sync_transform_to_domain(wire).unwrap();
+            assert_eq!(decoded, stored);
+            assert!(matches!(
+                evaluate_expression(&decoded, &json!({"d":"2026-12-03"}), direction),
+                Err(AppError::Validation(e)) if e.contains("calendar date")
+            ));
+        }
+    }
+
+    #[test]
+    fn editor_preserves_nested_operands_and_literal_template_bindings() {
+        let sample = json!({"d":" 2026-12-03 ", "name":"rack"});
+        for (saved, expected) in [
+            (
+                json!({"op":"date_format","args":[{"op":"trim","args":[{"field":"d"}]},"%Y-%m-%d","%d.%m.%Y"]}),
+                "03.12.2026",
+            ),
+            (
+                json!({"op":"template","args":["{tag}-{v}",{"name":"tag","value":{"literal":"eu"}},{"name":"v","value":{"field":"name"}}]}),
+                "eu-rack",
+            ),
+            (
+                json!({"op":"split_index","args":[{"field":"name"},"-",9007199254740993_u64]}),
+                "",
+            ),
+        ] {
+            let wire = sync_transform_from_domain(&saved);
+            assert_eq!(wire["canonical_json"], saved.to_string());
+            let decoded = normalize_sync_transform_to_domain(wire).unwrap();
+            assert_eq!(decoded, saved);
+            assert_eq!(
+                evaluate_expression(&decoded, &sample, TransformDirection::Forward).unwrap(),
+                json!(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn sync_entity_mappings_and_patch_keep_authored_round_trip_critical() {
+        let mut document = mapping_document();
+        let entity_id = Uuid::now_v7();
+        document.entity_mappings = vec![EntityMapping {
+            id: entity_id,
+            mapping_config_logical_id: document.reference.logical_id,
+            mapping_config_version_id: document.reference.version_id,
+            source_entity: "dcim.device".into(),
+            target_entity: "device".into(),
+            enabled: true,
+            created_at: chrono::Utc::now(),
+        }];
+        let field = |source: &str, critical: bool| FieldMapping {
+            id: Uuid::now_v7(),
+            entity_mapping_id: entity_id,
+            source_field: source.into(),
+            target_field: source.into(),
+            forward_transform_json: json!({
+                "op": "identity",
+                "args": [{ "field": source }],
+            }),
+            reverse_transform_json: None,
+            round_trip_critical: critical,
+            created_at: chrono::Utc::now(),
+        };
+        document.field_mappings = vec![field("name", true), field("status", false)];
+
+        let mut wire = sync_entity_mappings(&document);
+        let fields = wire[0]["field_mappings"].as_array().unwrap();
+        assert_eq!(fields[0]["round_trip_critical"], json!(true));
+        assert_eq!(fields[1]["round_trip_critical"], json!(false));
+
+        // The editor changes only the sibling transform; the authored flag must
+        // come back through the same patch decoder instead of defaulting false.
+        wire[0]["field_mappings"][0]["forward_transform"] =
+            json!({ "operator": "trim", "args": { "field": "name" } });
+        let patched =
+            patch_draft_from_sync_payload(json!({ "entity_mappings": wire }), &document).unwrap();
+        let patched_fields = &patched.entity_mappings[0].field_mappings;
+        assert!(patched_fields[0].round_trip_critical);
+        assert!(!patched_fields[1].round_trip_critical);
+        assert_eq!(
+            patched_fields[0].forward_transform,
+            json!({ "op": "trim", "args": [{ "field": "name" }] })
+        );
+    }
+
+    #[test]
+    fn sync_create_and_patch_reject_a_different_source() {
+        let document = mapping_document();
+        let other = Uuid::now_v7();
+        let create = json!({
+            "provider_id": document.source_provider_id, "source_provider_id": other,
+            "name": "Rule", "target": document.target, "direction": "pull", "conflict_mode": "source_wins",
+        });
+        assert!(
+            matches!(create_draft_from_sync_payload(create), Err(AppError::Validation(ref reason)) if reason == "sync.mapping_source_mismatch")
+        );
+        for key in ["provider_id", "source_provider_id"] {
+            assert!(
+                matches!(patch_draft_from_sync_payload(json!({(key): other, "name": "Changed"}), &document), Err(AppError::Validation(ref reason)) if reason == "sync.mapping_source_mismatch")
+            );
         }
     }
 
@@ -1063,6 +1371,314 @@ mod mapping_payload_tests {
                 json!("9007199254740993-router")
             );
         }
+    }
+
+    #[test]
+    fn opaque_lookup_roundtrips_numeric_value_through_wire_and_patch_draft() {
+        let exact: Value = serde_json::from_str("9007199254740991.1").unwrap();
+        let saved = json!({
+            "op": "lookup",
+            "args": [{ "k": exact.clone() }, { "field": "status" }]
+        });
+        let editor = sync_transform_from_domain(&saved);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some(),
+            "a numeric lookup value must use the read-only expression slot"
+        );
+        let wire = serde_json::to_string(&editor).unwrap();
+        assert!(
+            wire.contains("9007199254740991.1"),
+            "wire lost the exact lookup value: {wire}"
+        );
+        let received: Value = serde_json::from_str(&wire).unwrap();
+        let payload = concat_mapping_config(received);
+        let preview = draft_from_mapping_config_value(payload.clone()).unwrap();
+        let (_, created) = create_draft_from_sync_payload(payload).unwrap();
+        for draft in [preview, created] {
+            assert_eq!(concat_forward(&draft), saved);
+            assert!(
+                validate_mapping_configuration(&draft)
+                    .iter()
+                    .all(|diagnostic| !diagnostic.is_error())
+            );
+            assert_eq!(
+                evaluate_expression(
+                    &concat_forward(&draft),
+                    &json!({ "status": "k" }),
+                    TransformDirection::Forward
+                )
+                .unwrap(),
+                exact
+            );
+        }
+    }
+
+    #[test]
+    fn typed_lookup_requires_a_non_empty_key_field() {
+        for key in [json!(""), json!(" "), json!(" . "), Value::Null] {
+            let payload = concat_mapping_config(json!({
+                "operator": "lookup",
+                "args": { "key_field": key, "table": [{ "from": "a", "to": "b" }] }
+            }));
+            assert!(
+                matches!(
+                    draft_from_mapping_config_value(payload),
+                    Err(AppError::Validation(_))
+                ),
+                "typed lookup accepted an empty key_field"
+            );
+        }
+        let missing = concat_mapping_config(json!({
+            "operator": "lookup",
+            "args": { "table": [{ "from": "a", "to": "b" }] }
+        }));
+        assert!(matches!(
+            draft_from_mapping_config_value(missing),
+            Err(AppError::Validation(_))
+        ));
+
+        let ok = concat_mapping_config(json!({
+            "operator": "lookup",
+            "args": { "key_field": "state", "table": [{ "from": "a", "to": "b" }] }
+        }));
+        let draft = draft_from_mapping_config_value(ok).unwrap();
+        assert_eq!(
+            concat_forward(&draft),
+            json!({
+                "op": "lookup",
+                "args": [{ "a": "b" }, { "field": "state" }]
+            })
+        );
+    }
+
+    #[test]
+    fn opaque_lookup_with_empty_key_field_survives_a_sibling_edit() {
+        // The domain validator accepts an empty field selector, and the form
+        // cannot render it. It must stay an opaque expression across GET and a
+        // PATCH that only changes another field.
+        let saved = json!({
+            "op": "lookup",
+            "args": [{ "a": "x" }, { "field": "" }]
+        });
+        let editor = sync_transform_from_domain(&saved);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some(),
+            "an empty key field is not representable in the form"
+        );
+        let canonical = editor
+            .get("canonical_json")
+            .and_then(Value::as_str)
+            .expect("an empty key field is not representable in the form");
+        assert!(
+            canonical.contains("\"field\":\"\""),
+            "wire lost the empty key field: {canonical}"
+        );
+        let wire = serde_json::to_string(&editor).unwrap();
+        let received: Value = serde_json::from_str(&wire).unwrap();
+        let draft = draft_from_mapping_config_value(concat_mapping_config(received)).unwrap();
+        assert_eq!(
+            concat_forward(&draft),
+            saved,
+            "patch draft normalized or dropped the saved expression"
+        );
+        assert!(
+            validate_mapping_configuration(&draft)
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+        );
+    }
+
+    #[test]
+    fn text_lookup_stays_in_the_editor_form_and_roundtrips() {
+        let saved = json!({
+            "op": "lookup",
+            "args": [{ "a": "x", "b": "y" }, { "field": "status" }]
+        });
+        let editor = sync_transform_from_domain(&saved);
+        assert!(
+            editor
+                .get("args")
+                .and_then(|args| args.get("table"))
+                .and_then(Value::as_array)
+                .is_some()
+        );
+        assert_eq!(normalize_sync_transform_to_domain(editor).unwrap(), saved);
+    }
+
+    #[test]
+    fn lookup_editor_table_rejects_non_text_value_instead_of_dropping_it() {
+        let editor = json!({
+            "operator": "lookup",
+            "args": {
+                "key_field": "status",
+                "table": [{ "from": "k", "to": 9007199254740991.1_f64 }]
+            }
+        });
+        assert!(matches!(
+            draft_from_mapping_config_value(concat_mapping_config(editor)),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn opaque_lookup_rejects_ambiguous_or_representable_wrappers() {
+        for wrapper in [
+            json!({ "operator": "trim", "canonical_json": "{\"op\":\"lookup\",\"args\":[{}, {\"field\":\"a\"}]}" }),
+            json!({ "operator": "lookup", "canonical_json": "{\"op\":\"concat\",\"args\":[1,2]}" }),
+            json!({ "operator": "lookup", "canonical_json": "{\"op\":\"lookup\",\"args\":[{}, {\"field\":\"a\"}]}" }),
+            json!({ "operator": "lookup", "canonical_json": "{\"op\":\"lookup\",\"args\":[{\"a\":\"x\"}, {\"field\":\"a\"}]}" }),
+            json!({ "operator": "lookup", "canonical_json": "{\"op\":\"lookup\",\"args\":[{}, {\"field\":\"a\"}]}", "args": {} }),
+        ] {
+            assert!(matches!(
+                draft_from_mapping_config_value(concat_mapping_config(wrapper)),
+                Err(AppError::Validation(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn opaque_literal_roundtrips_unsafe_number_and_survives_wire() {
+        let exact: Value = serde_json::from_str("9007199254740991.1").unwrap();
+        let saved = json!({ "op": "literal", "args": [exact.clone()] });
+        let editor = sync_transform_from_domain(&saved);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        let wire = serde_json::to_string(&editor).unwrap();
+        assert!(wire.contains("9007199254740991.1"));
+        let received: Value = serde_json::from_str(&wire).unwrap();
+        let payload = concat_mapping_config(received);
+        let preview = draft_from_mapping_config_value(payload.clone()).unwrap();
+        let (_, created) = create_draft_from_sync_payload(payload).unwrap();
+        for draft in [preview, created] {
+            assert_eq!(concat_forward(&draft), saved);
+            assert_eq!(
+                evaluate_expression(
+                    &concat_forward(&draft),
+                    &json!({}),
+                    TransformDirection::Forward
+                )
+                .unwrap(),
+                exact
+            );
+        }
+
+        let representable = json!({ "op": "literal", "args": [42] });
+        let editor = sync_transform_from_domain(&representable);
+        assert!(
+            editor
+                .get("args")
+                .and_then(|args| args.get("value"))
+                .is_some()
+        );
+        assert_eq!(
+            normalize_sync_transform_to_domain(editor).unwrap(),
+            representable
+        );
+
+        assert!(matches!(
+            draft_from_mapping_config_value(concat_mapping_config(json!({
+                "operator": "literal",
+                "canonical_json": "{\"op\":\"literal\",\"args\":[42]}"
+            }))),
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn opaque_literal_preserves_validator_accepted_metadata_and_nested_lookup_key() {
+        // The canonical domain validator accepts extra expression metadata and a
+        // nested key expression; the opaque wire must round-trip both.
+        let literal = json!({ "op": "literal", "args": [42], "note": "legacy" });
+        let editor = sync_transform_from_domain(&literal);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some(),
+            "metadata cannot be shown in the form, so it must use the opaque slot"
+        );
+        let draft = draft_from_mapping_config_value(concat_mapping_config(editor)).unwrap();
+        assert!(
+            validate_mapping_configuration(&draft)
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+        );
+        assert_eq!(concat_forward(&draft), literal);
+
+        let lookup = json!({
+            "op": "lookup",
+            "args": [
+                { "a": "x", "b": 9007199254740991.1 },
+                { "op": "lower", "args": [{ "field": "status" }] }
+            ],
+            "note": "legacy"
+        });
+        let editor = sync_transform_from_domain(&lookup);
+        assert!(
+            editor
+                .get("canonical_json")
+                .and_then(Value::as_str)
+                .is_some()
+        );
+        let draft = draft_from_mapping_config_value(concat_mapping_config(editor)).unwrap();
+        assert_eq!(concat_forward(&draft), lookup);
+        assert!(
+            validate_mapping_configuration(&draft)
+                .iter()
+                .all(|diagnostic| !diagnostic.is_error())
+        );
+    }
+
+    #[test]
+    fn literal_wire_value_type_matches_the_json_value() {
+        for (value, expected) in [
+            (json!("x"), "string"),
+            (json!(42), "number"),
+            (json!(true), "boolean"),
+            (Value::Null, "null"),
+        ] {
+            let editor = sync_transform_from_domain(&json!({ "op": "literal", "args": [value] }));
+            assert_eq!(
+                editor
+                    .get("args")
+                    .and_then(|args| args.get("value_type"))
+                    .and_then(Value::as_str),
+                Some(expected),
+                "literal wire type must match the JSON value: {editor}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_editor_value_type_must_match_the_json_value() {
+        for value in [
+            json!({ "operator": "literal", "args": { "value": 42, "value_type": "string" } }),
+            json!({ "operator": "literal", "args": { "value": "42", "value_type": "number" } }),
+            json!({ "operator": "literal", "args": { "value": true, "value_type": "null" } }),
+            json!({ "operator": "literal", "args": { "value": null, "value_type": "boolean" } }),
+            json!({ "operator": "literal", "args": { "value": 42, "value_type": "decimal" } }),
+        ] {
+            assert!(matches!(
+                draft_from_mapping_config_value(concat_mapping_config(value)),
+                Err(AppError::Validation(_))
+            ));
+        }
+        let ok = json!({ "operator": "literal", "args": { "value": 42, "value_type": "number" } });
+        let draft = draft_from_mapping_config_value(concat_mapping_config(ok)).unwrap();
+        assert_eq!(
+            concat_forward(&draft),
+            json!({ "op": "literal", "args": [42] })
+        );
     }
 
     #[test]

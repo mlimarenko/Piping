@@ -81,7 +81,7 @@ async function expectStableTreeRows(page: Page) {
   await expect(quickAction).toHaveCount(0);
   expectStableGeometry(baseline, await treeRowGeometry(page), "after pointer leave");
 
-  await target.focus();
+  await target.getByRole("button", { name: "web-prod-01", exact: true }).focus();
   await expect(quickAction).toBeVisible();
   expectStableGeometry(baseline, await treeRowGeometry(page), "during keyboard focus");
   await page.keyboard.press("Enter");
@@ -117,4 +117,60 @@ test.describe("wide coarse pointer", () => {
     expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
     await expectStableTreeRows(page);
   });
+});
+
+test("tree exposes one tab stop, arrow navigation and returns focus from the inspector", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openTree(page);
+  const tree = page.getByRole("tree", { name: "Tree", exact: true });
+  await expect(tree).toBeVisible();
+  const rows = page.locator(".connection-tree-row[role='treeitem']");
+  expect(await rows.count()).toBeGreaterThan(1);
+  for (const row of await rows.all()) {
+    const level = Number(await row.getAttribute("aria-level"));
+    expect(level).toBeGreaterThanOrEqual(1);
+    expect(await row.getAttribute("aria-setsize")).toBeTruthy();
+    expect(await row.getAttribute("aria-posinset")).toBeTruthy();
+  }
+  await expect(tree.locator("[data-tree-primary][tabindex='0']")).toHaveCount(1);
+
+  const primaries = tree.locator("[data-tree-primary]");
+  const first = rows.first().locator("[data-tree-primary]");
+  const last = rows.last().locator("[data-tree-primary]");
+  await first.focus();
+  await expect(first).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(last).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(first).toBeFocused();
+  await expect(tree.locator("[data-tree-primary][tabindex='0']")).toHaveCount(1);
+
+  const monitored = page.locator(".connection-tree-row").filter({ hasText: "web-prod-01" }).first();
+  await expect(monitored).toContainText("CPU utilization");
+  const baseline = await settledTreeRowGeometry(page);
+  await page.keyboard.press("ArrowDown");
+  await expect(primaries.nth(1)).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(first).toBeFocused();
+  expectStableGeometry(baseline, await treeRowGeometry(page), "after arrow navigation");
+
+  const firstRow = rows.first();
+  if ((await firstRow.getAttribute("aria-expanded")) === "true") {
+    await page.keyboard.press("ArrowLeft");
+    await expect(firstRow).toHaveAttribute("aria-expanded", "false");
+    await page.keyboard.press("ArrowRight");
+    await expect(firstRow).toHaveAttribute("aria-expanded", "true");
+  }
+
+  const host = tree.getByRole("button", { name: "web-prod-01", exact: true });
+  await host.focus();
+  await page.keyboard.press("Enter");
+  await expect(page).toHaveURL(/[?&]host=/);
+  const inspector = page.getByRole("complementary", { name: "web-prod-01", exact: true })
+    .or(page.getByRole("dialog", { name: "web-prod-01", exact: true }));
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(inspector).toHaveCount(0);
+  await expect(host).toBeFocused();
 });

@@ -32,9 +32,9 @@ describe("sync section links", () => {
     render(<MemoryRouter initialEntries={["/inventory/sync?context=fixture#selection"]}>
       <Sections counts={{ providers: 3, mappings: 7 }} />
     </MemoryRouter>);
-    const providers = screen.getByRole("link", { name: `${i18n.t("inventory.sync.providersTab")} (3)` });
+    const providers = screen.getByRole("link", { name: `${i18n.t("inventory.sync.providersTab")} 3` });
     expect(screen.getByRole("navigation", { name: i18n.t("inventory.sync.sectionsLabel") })).toBeInTheDocument();
-    const mappings = screen.getByRole("link", { name: `${i18n.t("inventory.sync.mappingsTab")} (7)` });
+    const mappings = screen.getByRole("link", { name: `${i18n.t("inventory.sync.mappingsTab")} 7` });
     expect(providers).toHaveAttribute("aria-current", "page");
     expect(mappings).toHaveAttribute("href", "/inventory/sync/mappings?context=fixture#selection");
     fireEvent.click(mappings);
@@ -47,7 +47,7 @@ describe("sync section links", () => {
       <Sections counts={{ mappings: 0 }} />
     </MemoryRouter>);
     expect(screen.getByRole("link", { name: i18n.t("inventory.sync.providersTab") })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: `${i18n.t("inventory.sync.mappingsTab")} (0)` })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: `${i18n.t("inventory.sync.mappingsTab")} 0` })).toHaveAttribute("aria-current", "page");
   });
 
   it("scopes the mappings link to the selected provider", () => {

@@ -10,7 +10,7 @@ const snapshotViewMock = vi.hoisted(() => vi.fn());
 vi.mock("@/features/connections/components/connections/DeviceLiveView", () => ({
   default: (props: Record<string, unknown>) => {
     liveViewMock(props);
-    return <div data-testid="live-view">{props.overlay as React.ReactNode}</div>;
+    return <div data-testid="live-view" />;
   },
 }));
 vi.mock("@/features/connections/components/connections/DeviceSnapshotView", () => ({
@@ -31,7 +31,7 @@ describe("CctvLiveGrid", () => {
     snapshotViewMock.mockClear();
   });
 
-  it("renders stream cells with named channel pickers and forwards user actions", () => {
+  it("renders stream cells with named channel pickers and forwards user actions", async () => {
     const onCellChannelChange = vi.fn();
     const onFocusChannel = vi.fn();
     render(
@@ -40,7 +40,7 @@ describe("CctvLiveGrid", () => {
         layout={2}
         cells={[1, 2]}
         source="stream"
-        channels={channels}
+        channels={[...channels, { ...channels[1]!, index: 3, enabled: false }]}
         onCellChannelChange={onCellChannelChange}
         onFocusChannel={onFocusChannel}
         active={false}
@@ -52,18 +52,23 @@ describe("CctvLiveGrid", () => {
     expect(liveViewMock).toHaveBeenCalledWith(
       expect.objectContaining({ targetId: "target-1", channel: 1, fps: 3, maxWidth: 640, active: false }),
     );
-    expect(screen.getAllByRole("option", { name: "1 · Entrance" })).toHaveLength(2);
-    expect(screen.getAllByRole("option", { name: "Ch 2" })).toHaveLength(2);
-    const pickers = screen.getAllByRole("combobox", { name: "Cell channel" });
-    expect(pickers[0]).toHaveValue("1");
-    expect(pickers[1]).toHaveValue("2");
-    fireEvent.click(pickers[0]!);
+    const first = screen.getByRole("combobox", { name: "Cell channel 1" });
+    expect(first).toHaveTextContent("1 · Entrance");
+    expect(screen.getByRole("combobox", { name: "Cell channel 2" })).toHaveTextContent("Ch 2");
+    fireEvent.focus(first);
+    fireEvent.keyDown(first, { key: "ArrowDown" });
     expect(onFocusChannel).not.toHaveBeenCalled();
 
-    fireEvent.change(screen.getAllByRole("combobox", { name: "Cell channel" })[0]!, {
-      target: { value: "2" },
-    });
+    const unavailable = await screen.findByRole("option", { name: "Ch 3" });
+    expect(unavailable).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(unavailable, { key: "Enter" });
+    expect(onCellChannelChange).not.toHaveBeenCalled();
+    const ch2 = await screen.findByRole("option", { name: "Ch 2" });
+    fireEvent.keyDown(ch2, { key: "Enter" });
     expect(onCellChannelChange).toHaveBeenCalledWith(0, 2);
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: "Empty" }), { key: "Enter" });
+    expect(onCellChannelChange).toHaveBeenLastCalledWith(0, 0);
 
     fireEvent.click(screen.getByRole("button", { name: "Open this channel full-size: Ch 2" }));
     expect(onFocusChannel).toHaveBeenCalledWith(2);
@@ -85,14 +90,16 @@ describe("CctvLiveGrid", () => {
     expect(screen.queryByTestId("snapshot-view")).not.toBeInTheDocument();
     expect(liveViewMock).not.toHaveBeenCalled();
     expect(snapshotViewMock).not.toHaveBeenCalled();
-    expect(screen.getAllByRole("option", { name: "Empty" })).toHaveLength(2);
+    const emptyCombos = screen.getAllByRole("combobox", { name: /^Cell channel \d+$/ });
+    expect(emptyCombos).toHaveLength(2);
+    for (const combo of emptyCombos) expect(combo).toHaveTextContent("Empty");
   });
 
   it.each(["stream", "stills"] as const)("leaves stale and empty cells idle in %s mode", (source) => {
     render(<CctvLiveGrid targetId="target" layout={3} cells={[1, 2, 3, 4, 5, 0, 0, 0, 0]}
       source={source} channels={channels} onCellChannelChange={vi.fn()} onFocusChannel={vi.fn()} />);
     expect(source === "stream" ? liveViewMock : snapshotViewMock).toHaveBeenCalledTimes(2);
-    expect(screen.getAllByRole("combobox", { name: "Cell channel" }).filter((el) => (el as HTMLSelectElement).value === "0")).toHaveLength(7);
+    expect(screen.getAllByRole("combobox", { name: /^Cell channel \d+$/ }).filter((el) => el.textContent?.trim() === "Empty")).toHaveLength(7);
     expect(screen.getByRole("button", { name: "Open this channel full-size: 1 · Entrance" })).toBeInTheDocument();
   });
 
@@ -101,7 +108,7 @@ describe("CctvLiveGrid", () => {
     render(<CctvLiveGrid targetId="target" layout={3} cells={[4, 2, 3, 1, 5, 6, 7, 8, 9]}
       source="stream" channels={fourChannels} onCellChannelChange={vi.fn()} onFocusChannel={vi.fn()} />);
     expect(liveViewMock.mock.calls.map(([props]) => props.channel)).toEqual([4, 2, 3, 1]);
-    expect(screen.getAllByRole("combobox").slice(4).every((el) => (el as HTMLSelectElement).value === "0")).toBe(true);
+    expect(screen.getAllByRole("combobox").slice(4).every((el) => el.textContent?.trim() === "Empty")).toBe(true);
     expect(screen.getByRole("button", { name: "Open this channel full-size: 4 · Camera 4" })).toBeInTheDocument();
   });
 });

@@ -73,7 +73,6 @@ const AccessCheck = () => {
               value={selectedUser}
               onValueChange={setSelectedUser}
               placeholder={t("accessControl.accessCheck.subjectPlaceholder")}
-              triggerClassName="h-9 text-sm"
               disabled={usersRead !== "ready"}
             />
             {usersRead !== "ready" && (
@@ -92,7 +91,6 @@ const AccessCheck = () => {
               }),
             }))}
             placeholder={t("accessControl.accessCheck.actionPlaceholder")}
-            triggerClassName="h-9 text-sm"
             labelClassName="text-xs text-muted-foreground"
           />
           <FormSelect
@@ -107,7 +105,6 @@ const AccessCheck = () => {
               }),
             }))}
             placeholder={t("accessControl.policies.resource")}
-            triggerClassName="h-9 text-sm"
             labelClassName="text-xs text-muted-foreground"
           />
           <Button

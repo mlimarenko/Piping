@@ -15,6 +15,7 @@ import { initTelemetry } from "./shared/lib/telemetry";
 import { demoLanguageFromLocation } from "./demo/language";
 import { installDemoSshSocket } from "./demo/ssh-socket-shim";
 import { changeAppLanguage, initI18n, preloadFallbackLanguage } from "./shared/i18n/index";
+import { applyCachedTheme } from "./shared/theme/preference";
 import "./index.css";
 
 /**
@@ -37,6 +38,7 @@ function seedDemoTreeState(): void {
 }
 
 async function bootstrap(): Promise<void> {
+  applyCachedTheme();
   seedDemoTreeState();
   // Demo-only: route the SSH relay WebSocket to a fake that streams a canned
   // shell transcript into xterm (MSW's browser WS interception isn't reliable

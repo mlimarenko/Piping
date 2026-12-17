@@ -85,6 +85,21 @@ describe("source overview", () => {
     expect(api.validateProvider).not.toHaveBeenCalled();
   });
 
+  it("distinguishes no observed run from a run that did not report coverage", async () => {
+    api.getLatestSyncJob.mockResolvedValueOnce(null);
+    renderOverview();
+
+    expect(await screen.findByText(sync.latestJobNone)).toBeInTheDocument();
+    const coverage = screen.getByText(copy.latestCoverage).nextElementSibling;
+    expect(coverage).toHaveTextContent(copy.unknown);
+
+    api.getLatestSyncJob.mockResolvedValueOnce({ ...latestRun, coverage: undefined });
+    fireEvent.click(screen.getByRole("button", { name: copy.refreshRun }));
+
+    expect(await screen.findByText(sync.runCoverageNotReported)).toBeInTheDocument();
+    expect(coverage).not.toHaveTextContent(copy.unknown);
+  });
+
   it("links the source overview to the run that read the named mapping version", async () => {
     const observedAt = "2026-01-12T00:02:00Z";
     const mappingVersion = "7007c8f9-bc2a-40ec-9d95-4d2c0a394145:2";
@@ -109,6 +124,29 @@ describe("source overview", () => {
     expect(value?.querySelector("time, a")).toBeNull();
   });
 
+  it("labels a past read of an earlier area as history on the overview", async () => {
+    const observedAt = "2026-01-12T00:02:00Z";
+    const mappingVersion = "7007c8f9-bc2a-40ec-9d95-4d2c0a394145:2";
+    const runId = "bdb70044-df33-4be9-ba35-9231b24f3378";
+    api.getLatestSyncJob.mockResolvedValue({
+      ...latestRun,
+      census: { state: "unavailable", historical: { observedAt, mappingVersion, runId } },
+    });
+    renderOverview();
+
+    expect(await screen.findByText(sync.runCoveragePartial)).toBeInTheDocument();
+    const value = screen.getByText(sync.runCensus).nextElementSibling;
+    // Current area unknown; the earlier read keeps its own area label.
+    expect(value?.textContent?.startsWith(copy.unknown)).toBe(true);
+    expect(value).toHaveTextContent(sync.runCensusHistorical);
+    expect(value?.querySelector("time")).toHaveAttribute("datetime", observedAt);
+    expect(value).toHaveTextContent(mappingVersion);
+    expect(screen.getByRole("link", { name: sync.runCensusOpenHistoricalRun })).toHaveAttribute(
+      "href", `/inventory/sync/${provider.id}/runs/${runId}?search=Fixture&sourceEnabled=false#return`,
+    );
+    expect(screen.queryByRole("link", { name: sync.runCensusOpenRun })).toBeNull();
+  });
+
   it("marks a cached run stale after a failed refresh but drops it after denial", async () => {
     renderOverview();
     const runLink = await screen.findByRole("link", { name: sync.jobStatusCompleted });
@@ -124,6 +162,7 @@ describe("source overview", () => {
     expect(await screen.findByText(copy.readForbidden)).toBeInTheDocument();
     expect(screen.queryByText(copy.staleRun)).toBeNull();
     expect(screen.queryByRole("link", { name: sync.jobStatusCompleted })).toBeNull();
+    expect(screen.getByText(copy.latestCoverage).nextElementSibling).toHaveTextContent(copy.unknown);
   });
 
   it.each([
@@ -145,5 +184,24 @@ describe("source overview", () => {
     renderOverview("not-a-uuid");
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(copy.notFound));
     expect(api.getProvider).not.toHaveBeenCalled();
+  });
+});
+
+describe("source detail connection check guard", () => {
+  const pve = {
+    ...provider,
+    providerId: "proxmox",
+    config: { base_url: "https://pve.example.com:8006", token_identity: "pve@pam!ro", ssl_verify: true },
+  };
+
+  it("uses the shared saved-preflight guard and explains the block", async () => {
+    api.getProvider.mockResolvedValue(pve);
+    renderOverview(pve.id ?? provider.id);
+
+    expect(await screen.findByText(sync.preflightRequiredForCheck)).toBeInTheDocument();
+    const check = screen.getByRole("button", { name: sync.testConnection });
+    expect(check).toBeDisabled();
+    fireEvent.click(check);
+    expect(api.validateProvider).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { Server } from "lucide-react";
 import type { ReactElement } from "react";
@@ -97,28 +97,14 @@ describe("RelatedEntitySection", () => {
     expect(screen.queryByRole("button", { name: /remove|delete|detach/i })).toBeNull();
   });
 
-  it("renders the header + button and calls onAdd when clicked", () => {
-    const onAdd = vi.fn();
-    renderInRouter(<RelatedEntitySection {...baseProps({ onAdd, addLabel: "Add device" })} />);
-    fireEvent.click(screen.getByRole("button", { name: "Add device" }));
-    expect(onAdd).toHaveBeenCalledTimes(1);
-  });
-
-  it("exposes exactly one + per section (header only, even when empty)", () => {
-    const onAdd = vi.fn();
-    renderInRouter(
-      <RelatedEntitySection {...baseProps({ items: [], onAdd, addLabel: "Add device" })} />,
-    );
-    // Single add affordance — the empty body shows text only, not a second button.
-    const adds = screen.getAllByRole("button", { name: "Add device" });
-    expect(adds).toHaveLength(1);
-    fireEvent.click(adds[0]!);
-    expect(onAdd).toHaveBeenCalledTimes(1);
-  });
-
-  it("omits the + button entirely when onAdd is undefined", () => {
-    renderInRouter(<RelatedEntitySection {...baseProps()} />);
-    expect(screen.queryByRole("button", { name: /add/i })).toBeNull();
+  it("keeps an empty writable section available but shows its action only after expansion", () => {
+    const props = baseProps({ items: [], count: 0, sectionAction: { href: "/inventory/resources/Devices/new", label: "Add device" } });
+    const { rerender } = renderInRouter(<RelatedEntitySection {...props} expandedSections={[]} />);
+    expect(screen.getByRole("button", { name: /Devices/ })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("link", { name: "Add device" })).not.toBeInTheDocument();
+    rerender(<MemoryRouter><RelatedEntitySection {...props} /></MemoryRouter>);
+    expect(screen.getByRole("link", { name: "Add device" })).toHaveAttribute("href", props.sectionAction?.href);
+    expect(screen.getByText("No devices")).toBeInTheDocument();
   });
 
   it("renders the body only when the section is expanded", () => {

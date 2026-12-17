@@ -27,6 +27,7 @@ pub use tracing::{
     attach_parent_context_from_headers, attach_parent_context_from_traceparent,
     current_trace_and_span_ids, current_traceparent, http_request_span, init_tracing,
     inject_trace_context, instrument_span, is_otel_enabled, operation_span, proxy_call_span,
+    record_http_response,
 };
 
 use crate::config;

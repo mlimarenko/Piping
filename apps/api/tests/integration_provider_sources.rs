@@ -4,6 +4,8 @@
 //! `cargo test --test integration_provider_sources -- --ignored`
 
 mod common;
+#[path = "common/isolated_app.rs"]
+mod isolated_app;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,8 +22,8 @@ use axum::{
     response::IntoResponse,
     routing::{get, patch},
 };
-use piping_backend::integrations::netbox::NetboxSchemaProvider;
 use piping_inventory_domain::config::NetboxConfig;
+use piping_sync::infrastructure::netbox::NetboxSchemaProvider;
 use reqwest::Client;
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -801,6 +803,449 @@ async fn sample_provider_record_uses_current_credential_without_reusing_schema_c
     Ok(())
 }
 
+type SourceReadResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// PIP-474: the readable source set scopes every source-owned read before its
+/// count, ranking or page.
+///
+/// The caller keeps a user-wide Inventory read and is denied exactly one source
+/// by its persisted sync domain, so the coarse collection gate still passes and
+/// only the addressed source decision can refuse it. With the denied source
+/// sorted first, its absence from the first page cannot be an offset accident.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn source_domain_deny_bounds_provider_reads_search_and_schedule_list() -> SourceReadResult {
+    let harness = isolated_app::harness("pip474_source_read", 15).await?;
+    let pool = harness.state.db_pool.clone();
+    let suffix = unique_suffix();
+    let denied_name = format!("pip474-aaa-denied-{suffix}");
+    let allowed_name = format!("pip474-bbb-allowed-{suffix}");
+    let denied_mapping_name = format!("pip474-denied-mapping-{suffix}");
+    let allowed_mapping_name = format!("pip474-allowed-mapping-{suffix}");
+
+    let (denied_provider, denied_domain) = seed_source(&pool, &denied_name).await?;
+    let (allowed_provider, allowed_domain) = seed_source(&pool, &allowed_name).await?;
+    // The constraint names the persisted domain, which stays distinct from the
+    // transport id, so the deny can only match through that stored attribute.
+    assert_ne!(denied_provider, denied_domain);
+    assert_ne!(allowed_provider, allowed_domain);
+    assert_ne!(denied_domain, allowed_domain);
+    let denied_mapping = seed_mapping(&pool, denied_provider, &denied_mapping_name).await?;
+    let allowed_mapping = seed_mapping(&pool, allowed_provider, &allowed_mapping_name).await?;
+
+    let (user, username) = seed_read_principal(&pool, "pip474-source-read").await?;
+    // The allowed schedule is seeded first, so the denied one is both the
+    // newest row and the larger uuid: it would be the only row on the first
+    // page without the source filter.
+    let allowed_schedule = seed_schedule(
+        &pool,
+        allowed_provider,
+        allowed_mapping,
+        user,
+        "*/5 * * * *",
+    )
+    .await?;
+    let denied_schedule =
+        seed_schedule(&pool, denied_provider, denied_mapping, user, "*/7 * * * *").await?;
+
+    create_source_read_policy(
+        &harness.app,
+        &harness.cookie,
+        json!({
+            "name": format!("pip474 user-wide inventory read {suffix}"),
+            "effect": "allow",
+            "actions": ["READ"],
+            "resource_types": ["inventory"],
+            "resources": ["*"],
+            "subjects": [format!("user:{user}")],
+            "enabled": true
+        }),
+    )
+    .await?;
+    let cookie = login_as_reader(&harness.app, &username).await?;
+    let before_deny = get_json(&harness.app, &cookie, "/api/v1/providers?limit=1").await?;
+    assert_eq!(before_deny["total"], json!(2));
+    assert_eq!(list_ids(&before_deny), vec![denied_provider.to_string()]);
+
+    let deny_policy = create_source_read_policy(
+        &harness.app,
+        &harness.cookie,
+        json!({
+            "name": format!("pip474 denied source domain {suffix}"),
+            "effect": "deny",
+            "actions": ["READ"],
+            "resource_types": ["inventory"],
+            "resources": [format!("inventory:source:{denied_provider}")],
+            "constraints": {"sync_domain_id": denied_domain.to_string()},
+            "subjects": [format!("user:{user}")],
+            "enabled": true
+        }),
+    )
+    .await?;
+
+    // The denied detail answers 403 and carries no source metadata.
+    let denied_path = format!("/api/v1/providers/{denied_provider}");
+    let (status, body) = request(&harness.app, "GET", &denied_path, None, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "GET {denied_path}");
+    let denied_text = String::from_utf8_lossy(&body);
+    for leaked in [denied_name.as_str(), denied_provider.to_string().as_str()] {
+        assert!(
+            !denied_text.contains(leaked),
+            "denied provider metadata leaked in {denied_path}: {denied_text}"
+        );
+    }
+
+    // A source that does not exist is still 404, not a denial.
+    let missing = Uuid::now_v7();
+    let (status, _) = request(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/providers/{missing}"),
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The allowed source keeps its exact response shape.
+    let allowed = get_json(
+        &harness.app,
+        &cookie,
+        &format!("/api/v1/providers/{allowed_provider}"),
+    )
+    .await?;
+    assert_eq!(allowed["id"], json!(allowed_provider.to_string()));
+    assert_eq!(allowed["name"], json!(allowed_name));
+    assert_eq!(allowed["provider_type"], json!("netbox"));
+    assert_eq!(allowed["config"], json!({}));
+    assert_eq!(allowed["is_enabled"], json!(true));
+    assert_eq!(
+        allowed["secret_fields"],
+        json!([
+            {"field_key": "api_token", "enabled": false, "has_value": false},
+            {"field_key": "webhook_secret", "enabled": false, "has_value": false}
+        ])
+    );
+
+    // The count, the first page and the empty tail all exclude the denied
+    // source; the denied name sorts first, so a page taken before the source
+    // decision would have shown it.
+    let first_page = get_json(&harness.app, &cookie, "/api/v1/providers?limit=1").await?;
+    assert_eq!(first_page["total"], json!(1), "{first_page}");
+    assert_eq!(list_ids(&first_page), vec![allowed_provider.to_string()]);
+    let tail = get_json(&harness.app, &cookie, "/api/v1/providers?limit=1&offset=1").await?;
+    assert_eq!(tail["total"], json!(1), "an empty tail preserves the total");
+    assert!(list_ids(&tail).is_empty());
+    let whole = get_json(&harness.app, &cookie, "/api/v1/providers").await?;
+    assert_eq!(whole["total"], json!(1), "{whole}");
+    assert_eq!(list_ids(&whole), vec![allowed_provider.to_string()]);
+
+    // Search provider and schedule rows of the denied source are neither
+    // returned nor counted; the allowed source is the positive control.
+    let denied_hits = integrations_entry(&harness.app, &cookie, &denied_name).await?;
+    assert_eq!(
+        denied_hits["total"],
+        json!(0),
+        "the denied source was counted: {denied_hits}"
+    );
+    assert!(search_ids(&denied_hits).is_empty(), "{denied_hits}");
+    let allowed_hits = integrations_entry(&harness.app, &cookie, &allowed_name).await?;
+    assert_eq!(allowed_hits["total"], json!(2), "{allowed_hits}");
+    let mut allowed_hit_ids = search_ids(&allowed_hits);
+    allowed_hit_ids.sort();
+    let mut expected_hit_ids = vec![allowed_provider.to_string(), allowed_schedule.to_string()];
+    expected_hit_ids.sort();
+    assert_eq!(allowed_hit_ids, expected_hit_ids);
+
+    // The mapping search applies the same source decision before its count.
+    let denied_mapping_hits =
+        integrations_entry(&harness.app, &cookie, &denied_mapping_name).await?;
+    assert_eq!(
+        denied_mapping_hits["total"],
+        json!(0),
+        "{denied_mapping_hits}"
+    );
+    assert!(
+        !search_ids(&denied_mapping_hits).contains(&denied_mapping.to_string()),
+        "the denied source mapping leaked: {denied_mapping_hits}"
+    );
+    assert!(search_ids(&denied_mapping_hits).is_empty());
+    let allowed_mapping_hits =
+        integrations_entry(&harness.app, &cookie, &allowed_mapping_name).await?;
+    assert_eq!(
+        allowed_mapping_hits["total"],
+        json!(1),
+        "{allowed_mapping_hits}"
+    );
+    let items = allowed_mapping_hits["items"]
+        .as_array()
+        .ok_or("mapping hits")?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        items[0]["identity"]["record_id"],
+        json!(allowed_mapping.to_string())
+    );
+    assert_eq!(
+        items[0]["destination"]["focus"],
+        json!(format!("{allowed_mapping}:1"))
+    );
+
+    // The schedule list hides the denied schedule before its limit and offset;
+    // the denied detail already refuses that source.
+    let first_schedule =
+        get_json(&harness.app, &cookie, "/api/v1/sync/pull-schedules?limit=1").await?;
+    assert_eq!(
+        first_schedule.as_array().map(Vec::len),
+        Some(1),
+        "one visible schedule: {first_schedule}"
+    );
+    assert_eq!(
+        first_schedule[0]["id"],
+        json!(allowed_schedule.to_string()),
+        "the first page must be the allowed schedule"
+    );
+    let schedules = get_json(&harness.app, &cookie, "/api/v1/sync/pull-schedules").await?;
+    assert!(
+        !schedules.to_string().contains(&denied_schedule.to_string()),
+        "the denied schedule leaked: {schedules}"
+    );
+    assert!(
+        schedules
+            .to_string()
+            .contains(&allowed_schedule.to_string()),
+        "{schedules}"
+    );
+    let denied_schedule_path = format!("/api/v1/sync/pull-schedules/{denied_schedule}");
+    let (status, _) = request(
+        &harness.app,
+        "GET",
+        &denied_schedule_path,
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "GET {denied_schedule_path}");
+    let (status, _) = request(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sync/pull-schedules/{allowed_schedule}"),
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Deleting the deny restores the same source on fresh requests, so the
+    // refusal above is the policy and not a broader failure.
+    let (status, body) = request(
+        &harness.app,
+        "DELETE",
+        &format!("/api/v1/admin/access-control/policies/{deny_policy}"),
+        None,
+        Some(&harness.cookie),
+    )
+    .await?;
+    assert!(
+        status.is_success(),
+        "deny deletion answered {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let restored = get_json(&harness.app, &cookie, &denied_path).await?;
+    assert_eq!(restored["id"], json!(denied_provider.to_string()));
+    assert_eq!(restored["name"], json!(denied_name));
+    let restored_list = get_json(&harness.app, &cookie, "/api/v1/providers?limit=1").await?;
+    assert_eq!(restored_list["total"], json!(2), "{restored_list}");
+    assert_eq!(list_ids(&restored_list), vec![denied_provider.to_string()]);
+
+    isolated_app::shutdown(harness).await
+}
+
+fn list_ids(body: &Value) -> Vec<String> {
+    body["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn search_ids(entry: &Value) -> Vec<String> {
+    entry["items"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["identity"]["record_id"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn get_json(app: &Router, cookie: &str, path: &str) -> SourceReadResult<Value> {
+    let (status, body) = request(app, "GET", path, None, Some(cookie)).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "GET {path} answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&body)?)
+}
+
+/// The `integrations` category of one portal search, defaulted to an empty
+/// entry when the provider omits a category with no rows.
+async fn integrations_entry(app: &Router, cookie: &str, term: &str) -> SourceReadResult<Value> {
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    params.append_pair("q", term);
+    params.append_pair("categories", "integrations");
+    let body = get_json(app, cookie, &format!("/api/v1/search?{}", params.finish())).await?;
+    Ok(body["categories"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["category"] == json!("integrations"))
+                .cloned()
+        })
+        .unwrap_or_else(|| json!({"category": "integrations", "total": 0, "items": []})))
+}
+
+/// An active local user sharing the fixture admin's credential hash, so the
+/// production login path issues its session cookie.
+async fn seed_read_principal(
+    pool: &sqlx::PgPool,
+    prefix: &str,
+) -> SourceReadResult<(Uuid, String)> {
+    let user = Uuid::now_v7();
+    let username = format!("{prefix}-{}", unique_suffix());
+    sqlx::query(
+        "INSERT INTO identity_user (id,username,email,status,auth_source) \
+         VALUES ($1,$2,$3,'active','local')",
+    )
+    .bind(user)
+    .bind(&username)
+    .bind(format!("{username}@test.local"))
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO auth_user_credential (user_id,password_hash,password_changed_at) \
+         SELECT $1,c.password_hash,now() FROM auth_user_credential c \
+         JOIN identity_user u ON u.id=c.user_id WHERE u.username=$2",
+    )
+    .bind(user)
+    .bind(TEST_ADMIN_USERNAME)
+    .execute(pool)
+    .await?;
+    Ok((user, username))
+}
+
+async fn login_as_reader(app: &Router, username: &str) -> SourceReadResult<String> {
+    login_and_get_cookie(app, username, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or_else(|| format!("login failed for {username}").into())
+}
+
+async fn create_source_read_policy(
+    app: &Router,
+    admin: &str,
+    body: Value,
+) -> SourceReadResult<Uuid> {
+    let payload = serde_json::to_string(&body)?;
+    let (status, bytes) = common::request_with_auth(
+        app,
+        "POST",
+        "/api/v1/admin/access-control/policies",
+        Some(&payload),
+        Some(admin),
+        None,
+    )
+    .await?;
+    if !status.is_success() {
+        return Err(format!(
+            "policy create answered {status}: {}",
+            String::from_utf8_lossy(&bytes)
+        )
+        .into());
+    }
+    let value: Value = serde_json::from_slice(&bytes)?;
+    let id = value["id"].as_str().ok_or("created policy id")?;
+    Ok(Uuid::parse_str(id)?)
+}
+
+/// A transport whose persisted domain is not its provider id.
+async fn seed_source(pool: &sqlx::PgPool, name: &str) -> SourceReadResult<(Uuid, Uuid)> {
+    let provider = Uuid::now_v7();
+    let domain = Uuid::now_v7();
+    sqlx::query(
+        r#"
+        WITH domain AS (
+            INSERT INTO sync_domain (id, name) VALUES ($1, $2) RETURNING id
+        ), source_identity AS (
+            INSERT INTO service_principal (name, slug, description, kind, owner_domain_id)
+            SELECT left($2, 150) || ' [' || replace($1::uuid::text, '-', '') || ']',
+                   'sync-' || replace($1::uuid::text, '-', ''),
+                   'Inventory source principal for sync domain ' || $1::uuid::text,
+                   'inventory_source', domain.id
+              FROM domain
+            RETURNING id
+        )
+        INSERT INTO sync_provider
+            (id, domain_id, name, provider_type, config, is_enabled, service_principal_id)
+        SELECT $3, $1, $2, 'netbox', '{}'::jsonb, true, source_identity.id
+          FROM source_identity
+        "#,
+    )
+    .bind(domain)
+    .bind(name)
+    .bind(provider)
+    .execute(pool)
+    .await?;
+    Ok((provider, domain))
+}
+
+async fn seed_mapping(pool: &sqlx::PgPool, provider: Uuid, name: &str) -> SourceReadResult<Uuid> {
+    let logical = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO mapping_configurations \
+         (logical_id, version_id, name, source_provider_id, status, direction, conflict_mode) \
+         VALUES ($1,1,$2,$3,'active','pull','source_wins')",
+    )
+    .bind(logical)
+    .bind(name)
+    .bind(provider)
+    .execute(pool)
+    .await?;
+    Ok(logical)
+}
+
+async fn seed_schedule(
+    pool: &sqlx::PgPool,
+    provider: Uuid,
+    mapping: Uuid,
+    principal_user: Uuid,
+    cron: &str,
+) -> SourceReadResult<Uuid> {
+    let schedule = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sync_pull_schedule \
+         (id, provider_id, mapping_logical_id, mapping_version_id, principal_method, \
+          principal_user_id, cron_expression, timezone, enabled) \
+          VALUES ($1,$2,$3,1,'session',$4,$5,'UTC',false)",
+    )
+    .bind(schedule)
+    .bind(provider)
+    .bind(mapping)
+    .bind(principal_user)
+    .bind(cron)
+    .execute(pool)
+    .await?;
+    Ok(schedule)
+}
+
 const SAMPLE_CACHED_CREDENTIAL: &str = "fixture-cache-reader";
 const SAMPLE_CURRENT_CREDENTIAL: &str = "fixture-sample-reader";
 
@@ -1299,4 +1744,268 @@ async fn bootstrap_subscribes_from_active_bidirectional_mapping() {
         .collect::<Vec<_>>();
     object_types.sort_unstable();
     assert_eq!(object_types, vec!["dcim.site", "tenancy.tenant"]);
+}
+
+async fn create_disabled_proxmox_provider(
+    app: &Router,
+    cookie: &str,
+    name: &str,
+) -> Result<Uuid, Box<dyn std::error::Error + Send + Sync>> {
+    let (status, body) = request(
+        app,
+        "POST",
+        "/api/v1/providers",
+        Some(
+            &json!({
+                "name": name,
+                "provider_type": "proxmox",
+                "config": {
+                    "base_url": "https://pve.invalid:8006",
+                    "token_identity": "root@pam!piping",
+                    "ssl_verify": false
+                },
+                "is_enabled": false,
+                "bootstrap": false
+            })
+            .to_string(),
+        ),
+        Some(cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "body={}",
+        String::from_utf8_lossy(&body)
+    );
+    let value: Value = serde_json::from_slice(&body)?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_str)
+        .ok_or("provider id")?;
+    Ok(Uuid::parse_str(id)?)
+}
+
+/// PIP-477: the existing source-catalogue GET returns the static PVE 9.1.1
+/// declaration without reading `/nodes` or `/cluster/resources`, without a token
+/// and without materializing rows or hidden counts.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn proxmox_source_catalogue_is_a_static_read_only_declaration() -> SourceReadResult {
+    let harness = isolated_app::harness("pip477_catalogue_declaration", 43).await?;
+    let app = &harness.app;
+    let cookie = &harness.cookie;
+    let provider_id = create_disabled_proxmox_provider(
+        app,
+        cookie,
+        &format!("pip477-proxmox-{}", unique_suffix()),
+    )
+    .await?;
+
+    let path = format!("/api/v1/providers/{provider_id}/source-catalogue?direction=pull");
+    let (status, body) = request(app, "GET", &path, None, Some(cookie)).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET {path}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let body: Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["rule_applied"], json!(false));
+    assert_eq!(body["catalogue"]["coverage"], json!("unknown"));
+
+    let resources = body["catalogue"]["resources"]
+        .as_array()
+        .ok_or("catalogue resources")?;
+    let keys: Vec<&str> = resources
+        .iter()
+        .filter_map(|resource| resource["entity"].as_str())
+        .collect();
+    for key in ["pve.nodes", "pve.qemu-vms", "pve.lxc-containers"] {
+        assert!(keys.contains(&key), "missing {key} in {keys:?}");
+    }
+
+    let qemu = resources
+        .iter()
+        .find(|resource| resource["entity"].as_str() == Some("pve.qemu-vms"))
+        .ok_or("qemu resource")?;
+    let fields = qemu["fields"].as_array().ok_or("qemu fields")?;
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|field| field["name"].as_str() == Some(name))
+            .cloned()
+    };
+    for (name, unit) in [
+        ("configured_memory_mib", "MiB"),
+        ("configured_vcpus", "cores"),
+        ("observed_mem_bytes", "bytes"),
+        ("observed_cpu_ratio", "ratio"),
+        ("observed_uptime_s", "s"),
+    ] {
+        let declared = field(name).ok_or("declared unit field")?;
+        assert_eq!(declared["unit"], json!(unit), "field {name} unit");
+        assert_eq!(declared["required"], json!(false), "field {name} optional");
+        assert_eq!(
+            declared["nullable"],
+            json!(false),
+            "field {name} rejects null"
+        );
+        assert_eq!(declared["read_only"], json!(true), "field {name} read_only");
+    }
+    let external_id = field("external_id").ok_or("external_id field")?;
+    assert_eq!(external_id["value"]["kind"], json!("scalar"));
+    assert_eq!(external_id["value"]["scalar"], json!("text"));
+    assert_eq!(external_id["required"], json!(true));
+    assert_eq!(field("name").ok_or("name field")?["required"], json!(true));
+    for optional in [
+        "status",
+        "observed_mem_bytes",
+        "observed_cpu_ratio",
+        "observed_uptime_s",
+        "template",
+        "configured_vcpus",
+        "configured_cores",
+        "configured_sockets",
+        "configured_ostype",
+    ] {
+        let declared = field(optional).ok_or("optional field")?;
+        assert_eq!(declared["required"], json!(false), "{optional} optional");
+        assert_eq!(
+            declared["nullable"],
+            json!(false),
+            "{optional} rejects null"
+        );
+    }
+    let node = field("node").ok_or("node field")?;
+    assert_eq!(node["value"]["kind"], json!("relation"));
+    assert_eq!(node["value"]["target"], json!("pve.nodes"));
+    assert_eq!(node["required"], json!(true));
+    for forbidden in [
+        "agent",
+        "guest_agent",
+        "ip",
+        "rootfs",
+        "vmgenid",
+        "smbios1",
+        "digest",
+    ] {
+        assert!(
+            field(forbidden).is_none(),
+            "declared forbidden field {forbidden}"
+        );
+    }
+    let operations = qemu["operations"].as_array().ok_or("qemu operations")?;
+    for declared in ["read_one", "read_page"] {
+        assert!(
+            operations
+                .iter()
+                .any(|operation| operation.as_str() == Some(declared)),
+            "declared QEMU operation {declared}: {operations:?}"
+        );
+    }
+    for forbidden in ["create", "update", "delete"] {
+        assert!(
+            !operations
+                .iter()
+                .any(|operation| operation.as_str() == Some(forbidden)),
+            "declared unavailable operation {forbidden}"
+        );
+    }
+    let capabilities = body["capabilities"].as_array().ok_or("capabilities")?;
+    assert_eq!(capabilities.len(), resources.len());
+    for capability in capabilities {
+        let operations = capability["operations"]
+            .as_array()
+            .ok_or("capability operations")?;
+        assert!(
+            operations.is_empty(),
+            "no confirmed effective operation for {} without credential evidence",
+            capability["entity"]
+        );
+        assert!(
+            capability["fields"]
+                .as_array()
+                .ok_or("capability fields")?
+                .is_empty(),
+            "no confirmed effective fields for {} without credential evidence",
+            capability["entity"]
+        );
+    }
+    for row_key in ["rows", "items", "total", "count"] {
+        assert!(
+            body.get(row_key).is_none(),
+            "unexpected row/count key {row_key}"
+        );
+    }
+
+    let single = format!("/api/v1/providers/{provider_id}/source-catalogue/pve.qemu-vms");
+    let (status, body) = request(app, "GET", &single, None, Some(cookie)).await?;
+    assert_eq!(status, StatusCode::OK, "GET {single}");
+    let body: Value = serde_json::from_slice(&body)?;
+    assert_eq!(body["resource"]["entity"], json!("pve.qemu-vms"));
+    Ok(())
+}
+
+/// PIP-477: the catalogue route authorizes the addressed provider before it
+/// builds or returns any provider-owned declaration. The coarse Inventory read
+/// alone must not disclose a denied source.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn source_catalogue_denies_the_addressed_provider_before_declaring() -> SourceReadResult {
+    let harness = isolated_app::harness("pip477_catalogue_read", 42).await?;
+    let pool = harness.state.db_pool.clone();
+    let suffix = unique_suffix();
+    let name = format!("pip477-catalogue-denied-{suffix}");
+    let (provider, domain) = seed_source(&pool, &name).await?;
+    let (user, username) = seed_read_principal(&pool, "pip477-catalogue").await?;
+    create_source_read_policy(
+        &harness.app,
+        &harness.cookie,
+        json!({
+            "name": format!("pip477 catalogue user-wide read {suffix}"),
+            "effect": "allow",
+            "actions": ["READ"],
+            "resource_types": ["inventory"],
+            "resources": ["*"],
+            "subjects": [format!("user:{user}")],
+            "enabled": true
+        }),
+    )
+    .await?;
+    let cookie = login_as_reader(&harness.app, &username).await?;
+    create_source_read_policy(
+        &harness.app,
+        &harness.cookie,
+        json!({
+            "name": format!("pip477 catalogue denied source {suffix}"),
+            "effect": "deny",
+            "actions": ["READ"],
+            "resource_types": ["inventory"],
+            "resources": [format!("inventory:source:{provider}")],
+            "constraints": {"sync_domain_id": domain.to_string()},
+            "subjects": [format!("user:{user}")],
+            "enabled": true
+        }),
+    )
+    .await?;
+
+    let path = format!("/api/v1/providers/{provider}/source-catalogue");
+    let (status, body) = request(&harness.app, "GET", &path, None, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "GET {path}");
+    let text = String::from_utf8_lossy(&body);
+    assert!(
+        !text.contains(&name),
+        "denied catalogue leaked provider metadata"
+    );
+
+    // The local provider decision precedes any sample transport or token read.
+    let sample_path = format!("/api/v1/providers/{provider}/sample-record?model=dcim.sites");
+    let (status, body) = request(&harness.app, "GET", &sample_path, None, Some(&cookie)).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN, "GET {sample_path}");
+    assert!(
+        !String::from_utf8_lossy(&body).contains(&name),
+        "denied sample leaked provider metadata"
+    );
+    Ok(())
 }

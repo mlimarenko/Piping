@@ -2,36 +2,36 @@ import { surfaceAccess } from "@/app/access";
 import type { CapabilityCheck, PermissionsValue } from "@/shared/auth/permissionsContext";
 
 export type PlaybooksTab =
+  | "catalog"
   | "projects"
   | "job-templates"
   | "settings"
   | "execution-environments"
   | "target-sets"
   | "assignments"
-  | "service-principals"
   | "schedules"
   | "runs";
 
 export const PLAYBOOK_TAB_ROUTES: Record<PlaybooksTab, string> = {
+  catalog: "/playbooks/catalog",
   projects: "/playbooks/projects",
   "job-templates": "/playbooks/jobs",
   settings: "/playbooks/settings",
   "execution-environments": "/playbooks/settings/execution-environments",
   "target-sets": "/playbooks/settings/target-sets",
   assignments: "/playbooks/settings/assignments",
-  "service-principals": "/playbooks/settings/service-principals",
   schedules: "/playbooks/schedules",
   runs: "/playbooks/runs",
 };
 
-/** The settings surfaces below the Settings tab. */
-export const PLAYBOOK_SETTINGS_TABS = [
+const PLAYBOOK_SETTINGS_TABS = [
+  "projects",
+  "job-templates",
   "execution-environments",
   "target-sets",
   "assignments",
-  "service-principals",
 ] as const;
-export type PlaybookSettingsTab = (typeof PLAYBOOK_SETTINGS_TABS)[number];
+type PlaybookSettingsTab = (typeof PLAYBOOK_SETTINGS_TABS)[number];
 
 /** The Settings tab and its surfaces form one settings section in the top row. */
 export function isPlaybookSettingsTab(
@@ -52,28 +52,19 @@ export interface PlaybookTabDefinition {
   gate: CapabilityCheck;
 }
 
-/**
- * The tabs below the Settings tab. Each takes its own fixed-surface entry gate
- * from `surfaceAccess`, the same predicate `app/navigation.ts` uses for the
- * setup pill.
- */
 const PLAYBOOK_SURFACE_TABS: readonly Omit<PlaybookTabDefinition, "route">[] = [
+  { tab: "catalog", labelKey: "playbooks.catalog.tab", gate: surfaceAccess.playbookCatalog },
   { tab: "projects", labelKey: "navItems.projects", gate: surfaceAccess.playbookProjects },
   { tab: "job-templates", labelKey: "navItems.jobTemplates", gate: surfaceAccess.playbookJobTemplates },
   { tab: "execution-environments", labelKey: "navItems.executionEnvironments", gate: surfaceAccess.playbookExecutionEnvironments },
   { tab: "target-sets", labelKey: "navItems.targetSets", gate: surfaceAccess.playbookTargetSets },
   { tab: "assignments", labelKey: "playbooks.page.assignments.title", gate: surfaceAccess.playbookAssignments },
-  { tab: "service-principals", labelKey: "navItems.servicePrincipals", gate: surfaceAccess.playbookServicePrincipals },
   { tab: "schedules", labelKey: "navItems.schedules", gate: surfaceAccess.playbookSchedules },
-  { tab: "runs", labelKey: "navItems.runs", gate: surfaceAccess.playbookRuns },
+  { tab: "runs", labelKey: "playbooks.page.runs.tab", gate: surfaceAccess.playbookRuns },
 ];
 
-/** The Settings tab exists while any of its four surfaces is readable. */
-const settingsTabVisible: CapabilityCheck = (permissions) =>
-  PLAYBOOK_SURFACE_TABS.some(
-    ({ tab, gate }) =>
-      PLAYBOOK_SETTINGS_TABS.some((settingsTab) => settingsTab === tab) && gate(permissions),
-  );
+export const playbookSettingsTabGate: CapabilityCheck = permissions =>
+  PLAYBOOK_SURFACE_TABS.some(({ tab, gate }) => isPlaybookSettingsTab(tab) && gate(permissions));
 
 /** Every tab of the Playbooks shell, with its route, label key and entry gate. */
 export const PLAYBOOK_TABS: readonly PlaybookTabDefinition[] = [
@@ -81,11 +72,8 @@ export const PLAYBOOK_TABS: readonly PlaybookTabDefinition[] = [
     ...definition,
     route: PLAYBOOK_TAB_ROUTES[definition.tab],
   })),
-  { tab: "settings", route: PLAYBOOK_TAB_ROUTES.settings, labelKey: "playbooks.page.settings", gate: settingsTabVisible },
+  { tab: "settings", route: PLAYBOOK_TAB_ROUTES.settings, labelKey: "playbooks.page.settings", gate: playbookSettingsTabGate },
 ];
-
-/** Entry gate of the Settings tab itself: the routed page and the overview use it. */
-export const playbookSettingsTabGate: CapabilityCheck = settingsTabVisible;
 
 /**
  * Tabs the caller may open. The tab strip renders this list and the search
@@ -97,7 +85,7 @@ export function visiblePlaybookTabs(permissions: PermissionsValue): PlaybookTabD
 
 export function playbooksTabFromPath(
   pathname: string,
-  fallback: PlaybooksTab = "projects",
+  fallback: PlaybooksTab = "catalog",
 ): PlaybooksTab {
   for (const [tab, path] of Object.entries(PLAYBOOK_TAB_ROUTES) as Array<
     [PlaybooksTab, string]
@@ -107,44 +95,34 @@ export function playbooksTabFromPath(
   return fallback;
 }
 
-/**
- * Sole builder/parser for the Runs-tab deep-link contract:
- *
- *   /playbooks/runs?group=<runGroupId>&name=<playbookName>
- *
- * Opening this URL selects the Runs tab and opens that group's RunDetailPanel
- * `name` is carried in the URL — not re-resolved on the target page — because the caller
- * (a Connections playbook tab) already knows it.
- */
 export const PLAYBOOK_RUN_GROUP_PARAM = "group";
-export const PLAYBOOK_RUN_GROUP_NAME_PARAM = "name";
 /** Row-selection parameter for one run inside the already-loaded group. */
 export const PLAYBOOK_RUN_PARAM = "run";
+export const PLAYBOOK_RUN_TEMPLATE_PARAM = "template";
+export const PLAYBOOK_RUN_SCHEDULE_PARAM = "schedule";
 
-/** Relative href to the Runs tab, focused on a specific run group. */
-export function playbookRunGroupHref(groupId: string, playbookName: string): string {
-  const params = new URLSearchParams({
-    [PLAYBOOK_RUN_GROUP_PARAM]: groupId,
-    [PLAYBOOK_RUN_GROUP_NAME_PARAM]: playbookName,
-  });
-  return `${PLAYBOOK_TAB_ROUTES.runs}?${params.toString()}`;
+export function playbookCatalogJobHref(job: Readonly<{ id: string; name: string }>): string {
+  const params = new URLSearchParams({ source: "own", search: job.name, item: job.id });
+  return `${PLAYBOOK_TAB_ROUTES.catalog}?${params}`;
+}
+
+export function playbookJobRunHistoryHref(templateId: string) {
+  const params = new URLSearchParams({ [PLAYBOOK_RUN_TEMPLATE_PARAM]: templateId });
+  return `${PLAYBOOK_TAB_ROUTES.runs}?${params}`;
+}
+
+export function playbookScheduleRunHistoryHref(scheduleId: string) {
+  const params = new URLSearchParams({ [PLAYBOOK_RUN_SCHEDULE_PARAM]: scheduleId });
+  return `${PLAYBOOK_TAB_ROUTES.runs}?${params}`;
 }
 
 /**
- * Runs-tab href for one run: the group supplies the readable history surface,
- * and `run` selects the already-loaded row. The run id never needs its own
- * lookup route or a separate detail page.
+ * The Runs tab opens one target's result after checking group membership and
+ * addressed Run Read. The group and run IDs stay together in the deep link.
  */
-export function playbookRunHref(
-  groupId: string,
-  playbookName: string,
-  runId: string,
-): string {
-  const params = new URLSearchParams({
-    [PLAYBOOK_RUN_GROUP_PARAM]: groupId,
-    [PLAYBOOK_RUN_GROUP_NAME_PARAM]: playbookName,
-    [PLAYBOOK_RUN_PARAM]: runId,
-  });
+export function playbookRunGroupHref(groupId: string, runId?: string): string {
+  const params = new URLSearchParams({ [PLAYBOOK_RUN_GROUP_PARAM]: groupId });
+  if (runId) params.set(PLAYBOOK_RUN_PARAM, runId);
   return `${PLAYBOOK_TAB_ROUTES.runs}?${params.toString()}`;
 }
 

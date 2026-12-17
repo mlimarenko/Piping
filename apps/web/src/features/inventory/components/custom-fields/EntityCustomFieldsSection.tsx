@@ -1,18 +1,18 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { Eye, EyeOff, Loader2, Lock, Plus, ShieldAlert } from "lucide-react";
-import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
 import { isUuid } from "@/shared/lib/ids";
 import { CustomFieldValidationError, customFieldValidationMessage } from "@/features/inventory/components/custom-fields/customFieldErrors";
 import { SECRET_MASK, emptyCustomFieldDraft, customFieldDraftValues, customFieldDraftErrors, buildCustomFieldDraftPayload, type DraftValue, type EntityCustomFieldDraft } from "./entityCustomFieldDraft";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Button } from "@/shared/ui-primitives/button";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
-import FormField from "@/shared/ui-shared/FormField";
+import { INPUT_ACTION, INPUT_ACTION_SPACE } from "@/shared/ui-primitives/controlSize";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import CatalogRetry from "../../CatalogRetry";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import RemovableChip from "@/shared/ui-shared/RemovableChip";
@@ -129,15 +129,14 @@ interface EntityCustomFieldsSectionProps {
   customFields: Record<string, unknown> | undefined;
   subject: CustomFieldSubject;
   creating?: boolean;
+  hideUnsupported?: boolean;
+  disabled?: boolean;
   draftState?: EntityCustomFieldDraft;
   onDraftChange?: (update: (previous: EntityCustomFieldDraft) => EntityCustomFieldDraft) => void;
+  /** Reports whether any custom field differs from its stored value. */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Imperative handle the host dialog calls on save. */
   onRegister: (handle: EntityCustomFieldsHandle | null) => void;
-}
-
-function isValidJson(raw: string): boolean {
-  if (raw.trim() === "") return true;
-  try { JSON.parse(raw); return true; } catch { return false; }
 }
 
 const EntityCustomFieldsSection = ({
@@ -146,23 +145,28 @@ const EntityCustomFieldsSection = ({
   customFields,
   subject,
   creating = false,
+  hideUnsupported = false,
+  disabled = false,
   draftState,
   onDraftChange,
+  onDirtyChange,
   onRegister,
 }: EntityCustomFieldsSectionProps) => {
   const { t } = useTranslation();
 
-  const errorsId = useId();
+  const sectionId = useId();
   const scopeToken = subject.content_type;
   const subjectJson = JSON.stringify(subject);
   const scopeQuery = useQuery({ queryKey: ["inventory-content-types"], queryFn: listContentTypes, enabled: scopeToken !== "" });
   const scope = scopeQuery.data?.find(type => type.token === scopeToken);
   const scopeSupported = !!scope?.supported_for_custom_fields && scope.capabilities?.custom_fields !== false;
-  const loadDefinitions = scopeSupported;
   const defsQuery = useQuery({
     queryKey: ["custom-fields", "editor-definitions", subjectJson],
-    queryFn: () => collectAllPages((limit, offset) => listCustomFields({ limit, offset, subject: subjectJson }), 100),
-    enabled: loadDefinitions,
+    queryFn: ({ signal }) => collectAllPages((limit, offset) => {
+      signal.throwIfAborted();
+      return listCustomFields({ limit, offset, subject: subjectJson }, signal);
+    }, 100),
+    enabled: scopeSupported,
   });
 
   const applicable = useMemo(() => {
@@ -174,40 +178,46 @@ const EntityCustomFieldsSection = ({
   const needsChoices = applicable.some(def => isChoiceFieldType(def.field_type));
   const choiceSetsQuery = useQuery({
     queryKey: ["custom-field-choice-sets", "editor-choices"],
-    queryFn: () => collectAllPages((limit, offset) => listChoiceSets({ limit, offset }), 100),
+    queryFn: ({ signal }) => collectAllPages((limit, offset) => {
+      signal.throwIfAborted();
+      return listChoiceSets({ limit, offset }, signal);
+    }, 100),
     enabled: needsChoices,
   });
   const choiceSetsById = useMemo(() => new Map((choiceSetsQuery.data ?? []).map(choice => [choice.id, choice])), [choiceSetsQuery.data]);
-  const pending = (loadDefinitions && defsQuery.isPending) || (scopeToken !== "" && scopeQuery.isPending) || (needsChoices && choiceSetsQuery.isPending);
+  const pending = (scopeSupported && defsQuery.isPending) || (scopeToken !== "" && scopeQuery.isPending) || (needsChoices && choiceSetsQuery.isPending);
   const unsupported = !scopeToken || (!scopeQuery.isPending && !scopeSupported);
   const unavailable = defsQuery.isError || scopeQuery.isError || (needsChoices && choiceSetsQuery.isError) ||
     applicable.some(def => !(FIELD_TYPES as readonly string[]).includes(def.field_type) || (isChoiceFieldType(def.field_type) && !choiceSetsById.has(def.choice_set_id ?? "")));
   const ready = !pending && !unsupported && !unavailable;
+  const notApplicable = hideUnsupported && scopeQuery.isSuccess && !scopeSupported;
+  const catalogue = !scopeSupported || scopeQuery.isError ? scopeQuery : needsChoices && !defsQuery.isError ? choiceSetsQuery : defsQuery;
 
   // Per-field draft, dirty-tracking, secret reveal state.
   const [localDraft, setLocalDraft] = useState(emptyCustomFieldDraft);
   const state = draftState ?? localDraft;
   const setDraft = onDraftChange ?? setLocalDraft;
   const draft = useMemo(() => customFieldDraftValues(applicable, customFields, state, creating), [applicable, customFields, state, creating]);
-  const errors = useMemo(() => customFieldDraftErrors(applicable, draft, state, creating, choiceSetsById), [applicable, draft, state, creating, choiceSetsById]);
+  const errors = useMemo(() => customFieldDraftErrors(applicable, draft, state, creating, choiceSetsById, customFields),
+    [applicable, draft, state, creating, choiceSetsById, customFields]);
   const [revealed, setRevealed] = useState<Record<string, string>>({});
   const [revealing, setRevealing] = useState<Set<string>>(new Set());
   const [revealDenied, setRevealDenied] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    onDirtyChange?.(state.dirty.length > 0);
+  }, [onDirtyChange, state.dirty.length]);
 
   const setValue = useCallback((name: string, value: DraftValue) => {
     setDraft(prev => ({ ...prev, values: { ...prev.values, [name]: value }, dirty: [...new Set([...prev.dirty, name])] }));
   }, [setDraft]);
 
   const buildPayload = useCallback((): Record<string, unknown> | undefined => {
+    if (notApplicable) return undefined;
     if (!ready) throw new CustomFieldValidationError("", "unavailable");
     setDraft(prev => ({ ...prev, validated: true }));
-    if (!creating) {
-      const newlyRequired = applicable.find(def => def.required && !Object.hasOwn(customFields ?? {}, def.name) && !state.dirty.includes(def.name));
-      if (newlyRequired) throw new CustomFieldValidationError(newlyRequired.label, "required");
-      if (state.dirty.length === 0) return undefined;
-    }
-    return buildCustomFieldDraftPayload(applicable, draft, state, creating, choiceSetsById);
-  }, [ready, setDraft, applicable, customFields, draft, state, creating, choiceSetsById]);
+    return buildCustomFieldDraftPayload(applicable, draft, state, creating, errors);
+  }, [notApplicable, ready, setDraft, errors, applicable, draft, state, creating]);
 
   useLayoutEffect(() => {
     onRegister({ buildPayload });
@@ -233,7 +243,7 @@ const EntityCustomFieldsSection = ({
       if (status === 403) {
         setRevealDenied((prev) => new Set(prev).add(def.name));
       } else {
-        notify("error", err instanceof Error ? err.message : t("unknownError"));
+        notify("error", t("unknownError"));
       }
     } finally {
       setRevealing((prev) => { const n = new Set(prev); n.delete(def.name); return n; });
@@ -258,61 +268,47 @@ const EntityCustomFieldsSection = ({
     return [...byGroup.entries()];
   }, [applicable]);
 
-  if (pending) {
-    return (
-      <div className="flex items-center justify-center py-4">
-        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
-  if (unsupported || unavailable) {
-    return <p role="alert" className="text-sm text-status-negative">{t("customFields.entity.definitionsUnavailable")}</p>;
-  }
-  const blockedRequired = [...errors.values()].find(error => error.reason === "uneditable");
-  if (blockedRequired && groups.length === 0) {
-    return <p role="alert" className="text-sm text-status-negative">{customFieldValidationMessage(t, blockedRequired)}</p>;
-  }
-
-  if (applicable.length === 0) {
-    return <p className="text-xs text-muted-foreground">{t("customFields.entity.noFields")}</p>;
-  }
-
-  if (groups.length === 0) {
-    return <p className="text-xs text-muted-foreground">{t("customFields.entity.noFields")}</p>;
-  }
+  if (notApplicable) return null;
+  const blockedRequired = applicable.some(def => def.ui_editable !== "yes" && errors.has(def.name));
 
   return (
-    <div className="space-y-4">
-      {blockedRequired && <p role="alert" className="text-sm text-status-negative">{customFieldValidationMessage(t, blockedRequired)}</p>}
-      {groups.map(([groupName, defs]) => (
+    <div id={sectionId} role="group" aria-label={t("customFields.title")} tabIndex={-1} className="min-w-0 space-y-3 [overflow-wrap:anywhere]">
+      {pending ? (
+        <div role="status" tabIndex={-1} className="flex items-center gap-2 text-sm text-muted-foreground">
+          <Loader2 aria-hidden className="size-4 motion-safe:animate-spin" />{t("loading")}
+        </div>
+      ) : !ready ? (
+        <p role="alert" tabIndex={-1} className="text-sm text-status-negative">{t("customFields.entity.definitionsUnavailable")}</p>
+      ) : blockedRequired ? (
+        <p role="alert" tabIndex={-1} className="text-sm text-status-negative">{t("customFields.entity.requiredFieldUnavailable")}</p>
+      ) : !groups.length && <p className="text-xs text-muted-foreground">{t("customFields.entity.noFields")}</p>}
+      <CatalogRetry catalogue={catalogue} controlId={sectionId} label={t("customFields.title")} />
+      {ready && groups.map(([groupName, defs]) => (
         <div key={groupName || "__ungrouped"} className="space-y-3">
           {groupName && (
-            <div className="text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <div className="text-sm font-semibold">
               {groupName}
             </div>
           )}
-          {defs.map((def) => (
-            <fieldset key={def.id} aria-label={def.label} aria-invalid={state.validated && errors.has(def.name)} aria-describedby={state.validated && errors.has(def.name) ? `${errorsId}-${def.id}` : undefined} className="min-w-0 flex flex-col gap-1">
-            <CustomFieldInput
-              def={def}
-              value={draft[def.name]}
-              choiceSet={def.choice_set_id ? choiceSetsById.get(def.choice_set_id) : undefined}
-              onChange={(v) => setValue(def.name, v)}
-              hasStoredSecret={
-                def.is_secret &&
-                typeof (customFields ?? {})[def.name] === "string" &&
-                (customFields ?? {})[def.name] === SECRET_MASK
-              }
-              revealedValue={revealed[def.name]}
-              revealing={revealing.has(def.name)}
-              revealDenied={revealDenied.has(def.name)}
-              canReveal={!!entityId}
-              onReveal={() => void handleReveal(def)}
-            />
-            {state.validated && errors.has(def.name) && <p id={`${errorsId}-${def.id}`} role="alert" className="text-xs text-status-negative">{customFieldValidationMessage(t, errors.get(def.name)!)}</p>}
-            </fieldset>
-          ))}
+          {defs.map((def) => {
+            const error = errors.get(def.name);
+            return <fieldset key={def.id} aria-label={def.label} className="min-w-0" disabled={disabled}>
+              <CustomFieldInput
+                def={def}
+                value={draft[def.name]}
+                error={def.ui_editable === "yes" && error && (state.validated || error.reason === "json")
+                  ? customFieldValidationMessage(t, error) : undefined}
+                choiceSet={def.choice_set_id ? choiceSetsById.get(def.choice_set_id) : undefined}
+                onChange={(v) => setValue(def.name, v)}
+                hasStoredSecret={def.is_secret && customFields?.[def.name] === SECRET_MASK}
+                revealedValue={revealed[def.name]}
+                revealing={revealing.has(def.name)}
+                revealDenied={revealDenied.has(def.name)}
+                canReveal={!!entityId}
+                onReveal={() => void handleReveal(def)}
+              />
+            </fieldset>;
+          })}
         </div>
       ))}
     </div>
@@ -322,6 +318,7 @@ const EntityCustomFieldsSection = ({
 /* ── Per-field typed input ── */
 interface CustomFieldInputProps {
   def: CustomFieldDefinition;
+  error?: string;
   value: DraftValue | undefined;
   choiceSet?: ChoiceSet;
   onChange: (value: DraftValue) => void;
@@ -334,7 +331,7 @@ interface CustomFieldInputProps {
 }
 
 const CustomFieldInput = ({
-  def, value, choiceSet, onChange, hasStoredSecret,
+  def, value, error, choiceSet, onChange, hasStoredSecret,
   revealedValue, revealing, revealDenied, canReveal, onReveal,
 }: CustomFieldInputProps) => {
   const { t } = useTranslation();
@@ -360,19 +357,17 @@ const CustomFieldInput = ({
     </>
   );
 
-  const help = def.description ? (
-    <p className="text-xs text-muted-foreground">{def.description}</p>
-  ) : null;
+  const field = { label: labelContent, required: def.required, htmlFor: controlId, help: def.description, error };
 
   // ── Secret field ──
   if (def.is_secret) {
     const showCleartext = revealedValue !== undefined;
     return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
+      <FormField {...field}>
         <div className="relative">
-          <Input
+          <FormFieldControl><Input
             id={controlId}
-            className="h-9 text-sm font-mono pr-8"
+            className={`text-sm font-mono ${INPUT_ACTION_SPACE}`}
             type={showCleartext ? "text" : "password"}
             value={showCleartext && str === "" ? revealedValue : str}
             placeholder={hasStoredSecret ? SECRET_MASK : t("customFields.entity.secretUnset")}
@@ -380,14 +375,14 @@ const CustomFieldInput = ({
             disabled={readOnly}
             autoComplete="off"
             spellCheck={false}
-          />
+          /></FormFieldControl>
           {canReveal && hasStoredSecret && !revealDenied && (
-            <Button variant="ghost"
+            <Button variant="ghost" size="icon-sm"
               type="button"
               onClick={onReveal}
               disabled={revealing}
               aria-label={showCleartext ? t("customFields.entity.hide") : t("customFields.entity.reveal")}
-              className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className={INPUT_ACTION}
             >
               {revealing ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 : showCleartext ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
@@ -410,21 +405,21 @@ const CustomFieldInput = ({
   // ── Boolean ──
   if (def.field_type === "boolean") {
     return (
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <FieldLabel required={def.required}>{labelContent}</FieldLabel>
-          {help}
-        </div>
-        <Switch checked={bool} onCheckedChange={onChange} disabled={readOnly} aria-label={def.label} />
-      </div>
+      <FormField error={error}>
+        <FormFieldControl>
+          <SwitchRow label={def.label} required={def.required}
+            description={[readOnly && t("customFields.entity.readOnly"), def.description].filter(Boolean).join(" · ")}
+            checked={bool} onCheckedChange={onChange} disabled={readOnly} />
+        </FormFieldControl>
+      </FormField>
     );
   }
 
   // ── Select (single choice) ──
   if (isChoiceFieldType(def.field_type) && !isMultiFieldType(def.field_type)) {
     return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-        <EntitySelect
+      <FormField {...field}>
+        <FormFieldControl><EntitySelect
           id={controlId}
           items={choiceItems}
           value={str}
@@ -432,8 +427,7 @@ const CustomFieldInput = ({
           placeholder={t("select")}
           disabled={readOnly}
           aria-label={def.label}
-        />
-        {help}
+        /></FormFieldControl>
       </FormField>
     );
   }
@@ -441,16 +435,15 @@ const CustomFieldInput = ({
   // ── Multiselect (choice-backed) ──
   if (def.field_type === "multiselect") {
     return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-        <MultiSelect
+      <FormField {...field}>
+        <FormFieldControl><MultiSelect
           id={controlId}
           items={choiceItems}
           value={arr}
           onValueChange={onChange}
           disabled={readOnly}
           aria-label={def.label}
-        />
-        {help}
+        /></FormFieldControl>
       </FormField>
     );
   }
@@ -461,9 +454,8 @@ const CustomFieldInput = ({
   // picker.
   if (def.field_type === "multiobject") {
     return (
-      <FormField group label={labelContent} required={def.required}>
-        <MultiUuidInput value={arr} onChange={onChange} disabled={readOnly} ariaLabel={def.label} />
-        {help}
+      <FormField {...field}>
+        <MultiUuidInput inputId={controlId} value={arr} onChange={onChange} disabled={readOnly} ariaLabel={def.label} />
       </FormField>
     );
   }
@@ -473,8 +465,8 @@ const CustomFieldInput = ({
   // resolvable client-side without a content-type listing, so we accept the id).
   if (isObjectFieldType(def.field_type)) {
     return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-        <Input
+      <FormField {...field}>
+        <FormFieldControl><Input
           id={controlId}
           className="h-9 text-sm font-mono"
           value={str}
@@ -482,50 +474,24 @@ const CustomFieldInput = ({
           placeholder={t("customFields.def.contentTypeIdPlaceholder")}
           disabled={readOnly}
           spellCheck={false}
-        />
-        {help}
+        /></FormFieldControl>
       </FormField>
     );
   }
 
-  // ── JSON ──
-  if (def.field_type === "json") {
-    const valid = isValidJson(str);
+  if (def.field_type === "longtext" || def.field_type === "json") {
+    const json = def.field_type === "json";
     return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-        <Textarea
+      <FormField {...field}>
+        <FormFieldControl><Textarea
           id={controlId}
-          className={cn(
-            "font-mono text-sm min-h-[120px] resize-y border-border",
-            !valid && "border-status-negative/40 focus-visible:ring-status-negative/40",
-          )}
-          value={str}
-          onChange={(e) => onChange(e.target.value)}
-          disabled={readOnly}
-          spellCheck={false}
-          aria-invalid={!valid}
-          aria-label={def.label}
-        />
-        {!valid ? (
-          <p className="text-xs text-status-negative">{t("customFields.entity.invalidJson")}</p>
-        ) : help}
-      </FormField>
-    );
-  }
-
-  // ── Long text ──
-  if (def.field_type === "longtext") {
-    return (
-      <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-        <Textarea
-          id={controlId}
-          className="text-sm min-h-[80px] resize-y"
+          className={json ? "min-h-[120px] resize-y font-mono text-sm" : "min-h-[80px] resize-y text-sm"}
+          spellCheck={json ? false : undefined}
           value={str}
           onChange={(e) => onChange(e.target.value)}
           disabled={readOnly}
           aria-label={def.label}
-        />
-        {help}
+        /></FormFieldControl>
       </FormField>
     );
   }
@@ -539,8 +505,8 @@ const CustomFieldInput = ({
     : "text";
 
   return (
-    <FormField label={labelContent} required={def.required} htmlFor={controlId}>
-      <Input
+    <FormField {...field}>
+      <FormFieldControl><Input
         id={controlId}
         className="h-9 text-sm"
         type={inputType}
@@ -551,21 +517,21 @@ const CustomFieldInput = ({
         disabled={readOnly}
         aria-label={def.label}
         spellCheck={inputType === "text" ? undefined : false}
-      />
-      {help}
+      /></FormFieldControl>
     </FormField>
   );
 };
 
 /* ── Multi-UUID chip entry (for multiobject values) ── */
 interface MultiUuidInputProps {
+  inputId: string;
   value: string[];
   onChange: (next: string[]) => void;
   disabled?: boolean;
   ariaLabel: string;
 }
 
-const MultiUuidInput = ({ value, onChange, disabled, ariaLabel }: MultiUuidInputProps) => {
+const MultiUuidInput = ({ inputId, value, onChange, disabled, ariaLabel }: MultiUuidInputProps) => {
   const { t } = useTranslation();
   const [input, setInput] = useState("");
   const [error, setError] = useState(false);
@@ -581,9 +547,10 @@ const MultiUuidInput = ({ value, onChange, disabled, ariaLabel }: MultiUuidInput
 
   return (
     <div className="space-y-1.5">
-      <div className="flex gap-2">
-        <Input
-          className="h-9 text-sm font-mono"
+      <div className="flex min-w-0 flex-wrap gap-2">
+        <FormFieldControl><Input
+          id={inputId}
+          className="min-w-0 flex-1 basis-44 font-mono text-sm"
           value={input}
           onChange={(e) => { setInput(e.target.value); if (error) setError(false); }}
           onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); add(); } }}
@@ -591,21 +558,24 @@ const MultiUuidInput = ({ value, onChange, disabled, ariaLabel }: MultiUuidInput
           disabled={disabled}
           spellCheck={false}
           aria-label={ariaLabel}
-        />
+          aria-invalid={error || undefined}
+          aria-describedby={error ? `${inputId}-invalid` : undefined}
+        /></FormFieldControl>
         <Button type="button" variant="outline" size="sm" className="h-9 shrink-0 gap-1" onClick={add} disabled={disabled}>
           <Plus className="h-3 w-3" /> {t("add")}
         </Button>
       </div>
-      {error && <p className="text-xs text-destructive">{t("customFields.def.errors.invalidUuid")}</p>}
+      {error && <p role="alert" id={`${inputId}-invalid`} className="text-xs text-status-negative">{t("customFields.def.errors.invalidUuid")}</p>}
       {value.length > 0 && (
-        <div className="flex flex-wrap gap-1">
+        <div data-chip-list={inputId} className="flex flex-wrap gap-1">
           {value.map((id) => (
             <RemovableChip
               key={id}
               mono
               label={`${id.slice(0, 8)}…`}
+              title={id}
               onRemove={disabled ? undefined : () => onChange(value.filter((v) => v !== id))}
-              removeLabel={t("remove")}
+              removeLabel={`${t("remove")}: ${id}`}
             />
           ))}
         </div>

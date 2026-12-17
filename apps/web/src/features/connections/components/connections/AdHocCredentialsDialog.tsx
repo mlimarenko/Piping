@@ -11,8 +11,8 @@ import {
   DialogTitle,
 } from "@/shared/ui-primitives/dialog";
 import { Button } from "@/shared/ui-primitives/button";
-import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Input } from "@/shared/ui-primitives/input";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import SecretField from "@/shared/ui-shared/SecretField";
 import { cn } from "@/shared/lib/utils";

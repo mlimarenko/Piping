@@ -1,14 +1,18 @@
 import { Link } from "react-router";
-import { Hint } from "@/shared/ui-shared/Hint";
-import { AlertTriangle, Loader2, Plus } from "lucide-react";
+import { AlertTriangle, Loader2 } from "lucide-react";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { Button } from "@/shared/ui-primitives/button";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import { cn } from "@/shared/lib/utils";
 import InspectorSection from "./InspectorSection";
 
 type Translate = (k: string, opts?: Record<string, unknown>) => string;
+
+export const SectionAction = ({ href, label }: { href: string; label: string }) => (
+  <Link to={href} className="inline-flex min-h-9 items-center text-sm text-primary hover:underline">
+    {label}
+  </Link>
+);
 
 /* ── Row ── */
 
@@ -17,9 +21,9 @@ interface RelatedEntityRowProps {
   icon: React.ElementType;
   /** Primary label — entity name. Always present. */
   label: string;
-  /** Secondary field 1 — muted, truncated (role, type, status …). */
+  /** Secondary field 1 (role, type, status …). */
   secondary1?: string;
-  /** Secondary field 2 — muted, truncated (IP, enabled/disabled …). */
+  /** Secondary field 2 (IP, enabled/disabled …). */
   secondary2?: string;
   /** Inventory deep-link. When present (and no `onActivate`) the row/label is a
    *  `<Link>`; absent → plain. */
@@ -54,7 +58,7 @@ export const RelatedEntityRow = ({
 }: RelatedEntityRowProps) => {
   const secondary = [secondary1, secondary2].filter(Boolean).join(" · ");
   const labelLinkClass =
-    "min-w-0 flex-1 truncate rounded-sm text-left text-xs font-medium text-foreground hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+    "min-w-0 flex-1 rounded-sm text-left text-xs font-medium text-foreground [overflow-wrap:anywhere] hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
   const labelNode = linkScope === "label" && onActivate ? (
     <button type="button" onClick={onActivate} className={labelLinkClass} aria-label={ariaLabel ?? label}>
       {label}
@@ -64,16 +68,16 @@ export const RelatedEntityRow = ({
       {label}
     </Link>
   ) : (
-    <span className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{label}</span>
+    <span className="min-w-0 flex-1 text-xs font-medium text-foreground [overflow-wrap:anywhere]">{label}</span>
   );
   const inner = (
-    <div className={cn("flex min-w-0 gap-2 py-1.5", details ? "items-start" : "items-center")}>
-      <Icon className={cn("h-3 w-3 shrink-0 text-muted-foreground", details && "mt-0.5 text-primary")} />
+    <div className="flex min-w-0 items-start gap-2 py-1.5 text-xs leading-4">
+      <Icon aria-hidden="true" className={cn("mt-0.5 size-3 shrink-0 text-muted-foreground", details && "text-primary")} />
       <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-start gap-2">
+        <div className="flex min-w-0 items-baseline gap-2">
           {labelNode}
           {secondary && (
-            <span className="max-w-[42%] shrink-0 truncate text-right text-xs text-muted-foreground">
+            <span className="max-w-[42%] text-right text-xs text-muted-foreground [overflow-wrap:anywhere]">
               {secondary}
             </span>
           )}
@@ -120,7 +124,7 @@ export const CopyableDetailRow = ({
   textClassName,
 }: CopyableDetailRowProps) => (
     <div
-      className="group/inspector-row grid grid-cols-[1rem_minmax(0,1fr)_2.25rem] items-start gap-1.5 text-sm leading-5 text-muted-foreground"
+      className="group/inspector-row grid grid-cols-[1rem_minmax(0,1fr)_auto] items-start gap-1.5 text-sm leading-5 text-muted-foreground"
       data-contact-detail-row
     >
       <Icon className="mt-0.5 size-4 text-muted-foreground/80" aria-hidden="true" />
@@ -153,9 +157,7 @@ const RelationError = ({ message }: { message: string }) => (
 );
 
 /**
- * Empty body for a relation section: plain muted text only. The add affordance is
- * the section header "+", so a second button here would be a duplicate control
- * with an identical accessible name — there is exactly one "+" per section.
+ * Empty body for a relation section.
  */
 const RelationEmpty = ({ text }: { text: string }) => (
   <p className="py-1 text-xs text-muted-foreground">{text}</p>
@@ -182,12 +184,10 @@ export interface RelatedEntitySectionProps<T extends { id: string }> {
   /** Renders a single RelatedEntityRow from an item T. */
   renderRow: (item: T) => React.ReactNode;
   /**
-   * When provided, a "+" button appears in the section header. Absent → no "+"
+   * When provided, an action appears inside the expanded section. Absent → no action
    * (e.g. entity UUID not yet resolved, or read-only relation).
    */
-  onAdd?: () => void;
-  /** i18n label for the "+" button aria-label/title. */
-  addLabel?: string;
+  sectionAction?: { href: string; label: string };
   /** i18n string shown when items is empty and not loading. */
   emptyText: string;
   /**
@@ -198,15 +198,14 @@ export interface RelatedEntitySectionProps<T extends { id: string }> {
    * True while the count is resolving; show a spinner instead of a number.
    */
   countLoading?: boolean;
+  keepEmpty?: boolean;
   /** Translate fn for the shared error string. */
   t: Translate;
 }
 
 /**
- * Standardised inspector relation: a collapsible section (header = title + count
- * badge + a single "+" add button; body = related-entity rows) used uniformly
- * for every attached collection — contacts, interfaces, IP addresses, devices at
- * a site, etc. Loading shows a skeleton, empty shows muted text (+ optional "+"),
+ * Standardised inspector relation: a collapsible section with an optional body
+ * action and related-entity rows. Loading shows a skeleton, empty shows muted text,
  * and a query error shows a muted inline error. There is no detach/delete affordance
  * anywhere in this component by design.
  */
@@ -220,14 +219,14 @@ const RelatedEntitySection = <T extends { id: string }>({
   loading,
   error,
   renderRow,
-  onAdd,
-  addLabel,
+  sectionAction,
   emptyText,
   count,
   countLoading = false,
+  keepEmpty = false,
   t,
 }: RelatedEntitySectionProps<T>) => {
-  if (!loading && !countLoading && !error && count === 0 && items.length === 0) return null;
+  if (!keepEmpty && !sectionAction && !loading && !countLoading && !error && count === 0 && items.length === 0) return null;
   return (
   <InspectorSection
     title={
@@ -246,21 +245,8 @@ const RelatedEntitySection = <T extends { id: string }>({
     sectionKey={sectionKey}
     expanded={expandedSections}
     onToggle={onToggle}
-    action={
-      onAdd ? (
-        <Hint content={addLabel}><Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          className="h-9 w-6 text-muted-foreground hover:text-primary"
-          onClick={onAdd}
-          aria-label={addLabel}
-        >
-          <Plus className="h-3.5 w-3.5" />
-        </Button></Hint>
-      ) : undefined
-    }
   >
+    {sectionAction && <SectionAction {...sectionAction} />}
     {loading ? (
       <RelationSkeleton />
     ) : error ? (

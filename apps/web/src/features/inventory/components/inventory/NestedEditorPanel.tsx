@@ -8,7 +8,6 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2, Save } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
 import NestedEditorSection, {
   type PrimarySelection,
@@ -24,6 +23,7 @@ import {
   type RelationSpec,
 } from "@/shared/nested-editor/descriptorFromSpec";
 import EntityCreateEditor from "@/shared/forms/EntityCreateEditor";
+import { ipAddressDraftFamily } from "@/shared/forms/entityForm";
 import type { EntityPickerOption } from "@/shared/forms/EntityPicker";
 import {
   listAllResources,
@@ -38,37 +38,21 @@ import type { InventoryEntityKey, Resource } from "@/shared/api/types";
 import { notify } from "@/shared/lib/notifications";
 import { inventoryErrorMessage } from "@/features/inventory/inventoryErrors";
 
-/**
- * Host-agnostic container for the unified nested-CRUD editor. It owns the
- * headless tree, the related-entity option loaders the config row forms need,
- * inline-create of related entities (the picker "+"), the Save action, and eager
- * loading of the root relation levels. Both hosts (the inventory
- * `ScrollableDialog` and the connections `sheet` drawer) mount this with the same
- * `relationshipsByTab` specs, so behavior is identical.
- *
- * The inventory dialog mounts it with `hideSave` and drives `save()` through the
- * imperative handle from its single footer button (one Save for the whole form);
- * the connections drawer is standalone and renders its own Save.
- */
-export interface NestedEditorPanelProps {
+interface NestedEditorPanelProps {
   /** The root inventory entity (e.g. `Devices`, `Virtual Machines`). */
   entity: InventoryEntityKey;
   /** The root row's real id. */
   rootRealId: string;
   /** When true, every edit/add/delete affordance is hidden (view-only). */
   readOnly?: boolean;
-  /** Notified after a save completes (any outcome) so the host can refresh. */
-  onSaved?: () => void;
-  /** Hide the built-in Save button (the host drives `save()` via the ref). */
-  hideSave?: boolean;
+  onDraftChange: (dirty: boolean, invalid: boolean) => void;
   /** Optional "mark primary IP" wiring, applied to the IP relation level only. */
   primarySelection?: PrimarySelection;
 }
 
-/** Imperative handle so a host (the inventory dialog) can fold the nested save
- *  into its own single Save action. */
 export interface NestedEditorPanelHandle {
   save: () => Promise<SaveResult>;
+  hasPrimaryFamilyChange: (ip4?: string | null, ip6?: string | null) => boolean;
 }
 
 /** Collect every related entity the config row forms across these specs may
@@ -87,7 +71,7 @@ function relatedEntitiesForSpecs(specs: RelationSpec[]): InventoryEntityKey[] {
 
 const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelProps>(
   function NestedEditorPanel(
-    { entity, rootRealId, readOnly = false, onSaved, hideSave = false, primarySelection },
+    { entity, rootRealId, readOnly = false, onDraftChange, primarySelection },
     ref,
   ) {
     const { t } = useTranslation();
@@ -105,10 +89,22 @@ const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelP
         fixedFields: { ...spec.fixedFields, [spec.parentFkField]: rootRealId,
           ...(entity === "Devices" ? { deviceId: rootRealId }
             : entity === "Modules" && parentDeviceId ? { deviceId: parentDeviceId } : {}) },
+        child: spec.child?.parentObjectType && (entity === "Devices" || entity === "Virtual Machines")
+          ? { ...spec.child, hostFilter: entity === "Devices" ? { device_id: rootRealId } : { virtual_machine_id: rootRealId } }
+          : spec.child,
       }));
     }, [entity, rootRealId, parentDeviceId]);
 
     const descriptors = useMemo(() => descriptorsFromSpecs(specs, t), [specs, t]);
+    const ipSpecKeys = useMemo(() => {
+      const keys = new Set<string>();
+      const walk = (spec: RelationSpec) => {
+        if (spec.rowForm.kind === "config" && spec.rowForm.entity === "IP Addresses") keys.add(spec.key);
+        if (spec.child) walk(spec.child);
+      };
+      specs.forEach(walk);
+      return keys;
+    }, [specs]);
     const tree: NestedEditorTree = useNestedEditorTree({
       rootRealId,
       relations: descriptors,
@@ -193,7 +189,9 @@ const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelP
       setCreateReq(null);
     };
 
-    const [saving, setSaving] = useState(false);
+    useEffect(() => {
+      onDraftChange(tree.isDirty, tree.hasInvalid);
+    }, [onDraftChange, tree.isDirty, tree.hasInvalid]);
 
     const runSave = useCallback(async () => {
       const result = await tree.save();
@@ -208,12 +206,9 @@ const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelP
       if (!result.ok) {
         notify("error", t("nestedEditor.partialFailure", { count: result.failed.length }));
       }
-      onSaved?.();
       return result;
-    }, [tree, specs, qc, t, onSaved]);
+    }, [tree, specs, qc, t]);
 
-    // Host-driven save (inventory dialog): run only if there is nested work, and
-    // never toast a separate success — the dialog owns the overall save feedback.
     useImperativeHandle(
       ref,
       () => ({
@@ -221,22 +216,16 @@ const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelP
           if (!tree.isDirty) return { ok: true, persisted: [], failed: [], blocked: [] };
           return runSave();
         },
+        hasPrimaryFamilyChange: (ip4, ip6) => Object.values(tree.nodes).some(node => {
+          if (!node.realId || (node.realId !== ip4 && node.realId !== ip6) ||
+            node.status === "deleted" || !ipSpecKeys.has(node.specKey)) return false;
+          const to = ipAddressDraftFamily(node.draft);
+          return to !== null && to !== ipAddressDraftFamily(node.baseline);
+        }),
       }),
       // runSave closes over the current tree; rebuild the handle when either changes.
-      [tree, runSave],
+      [ipSpecKeys, tree, runSave],
     );
-
-    const handleSaveClick = async () => {
-      if (saving) return;
-      setSaving(true);
-      try {
-        const result = await runSave();
-        if (!result.ok) return;
-        notify("success", t("nestedEditor.saved"));
-      } finally {
-        setSaving(false);
-      }
-    };
 
     if (entity === "Modules" && parentModule.isPending) return <p role="status">{t("loading")}</p>;
     if (entity === "Modules" && !parentModule.data?.deviceId) return <div role="alert" className="flex flex-col gap-2">
@@ -263,20 +252,6 @@ const NestedEditorPanel = forwardRef<NestedEditorPanelHandle, NestedEditorPanelP
             />
           );
         })}
-
-        {!readOnly && !hideSave && (
-          <div className="flex items-center justify-end gap-2 border-t border-border pt-3">
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => void handleSaveClick()}
-              disabled={saving || !tree.isDirty || tree.hasInvalid}
-            >
-              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              {t("save")}
-            </Button>
-          </div>
-        )}
 
         {createReq && (
           <EntityCreateEditor

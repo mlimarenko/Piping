@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import IpamWorkspace from "./IpamWorkspace";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import { treeRowStyle } from "@/shared/ui-shared/treeRowGeometry";
 import type * as InventoryApi from "@/features/inventory/api";
 import type { PrefixTreeNode } from "@/features/inventory/api";
 import { AllPermissions } from "@/test/permissions";
@@ -211,7 +212,7 @@ describe("IpamWorkspace", () => {
     renderWithClient(<IpamWorkspace />);
     const tree = await screen.findByRole("tree");
     const rows = within(tree).getAllByRole("treeitem");
-    expect(rows.map((row) => row.style.paddingLeft)).toEqual(["0.5rem", "2rem", "3.5rem", "5rem", "6.5rem"]);
+    expect(rows.map((row) => row.style.paddingLeft)).toEqual([0, 1, 2, 3, 4].map(depth => treeRowStyle(depth).paddingLeft));
     fireEvent.click(within(rows[2]!).getByRole("button", { name: /collapse/i }));
     expect(within(tree).getAllByRole("treeitem")).toHaveLength(3);
   });
@@ -318,12 +319,29 @@ describe("IpamWorkspace", () => {
     fireEvent.change(screen.getByLabelText("Child prefix length"), {
       target: { value: "26" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Find free prefix" }));
 
     await waitFor(() => {
       expect(apiMocks.previewNextAvailablePrefix).toHaveBeenCalledWith("root", 26);
     });
     expect(await screen.findByText("10.0.0.128/26")).toBeInTheDocument();
+    const length = screen.getByLabelText("Child prefix length");
+    fireEvent.change(length, { target: { value: "27" } });
+    expect(screen.queryByText("10.0.0.128/26")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Create from preview" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Find free prefix" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not check");
+    expect(screen.queryByText("10.0.0.128/26")).not.toBeInTheDocument();
+    fireEvent.change(length, { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Find free prefix" })).toBeDisabled();
+    fireEvent.change(length, { target: { value: "26" } });
+    apiMocks.previewNextAvailablePrefix.mockRejectedValueOnce(new Error("unavailable"));
+    fireEvent.click(screen.getByRole("button", { name: "Find free prefix" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("10.0.0.128/26")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /2001:db8::\/64/ }));
+    expect(screen.queryByRole("button", { name: "Create from preview" })).not.toBeInTheDocument();
+    expect(screen.getByText(/IPv4 only/)).toBeInTheDocument();
   });
 
   it("creates a prefix directly from the workspace planning preview", async () => {
@@ -336,7 +354,7 @@ describe("IpamWorkspace", () => {
     fireEvent.change(screen.getByLabelText("Child prefix length"), {
       target: { value: "26" },
     });
-    fireEvent.click(screen.getByRole("button", { name: /Preview/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Find free prefix" }));
     expect(await screen.findByText("10.0.0.128/26")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Create from preview" }));

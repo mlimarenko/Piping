@@ -17,7 +17,7 @@ use chrono::{Duration, Utc};
 use piping_backend::app::AppState;
 use piping_backend::contexts::playbooks::domain::{InventorySelection, PlaybookRunTriggerKind};
 use piping_backend::contexts::playbooks::infrastructure::persistence::{
-    CreateRunGroupRecord, PlaybookRepository, SqlxPlaybookRepository,
+    CreateRunGroupRecord, PlaybookRepository, RunLeaseQueue, SqlxPlaybookRepository,
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
@@ -85,7 +85,7 @@ async fn start_native_group(
     let execution = state
         .services
         .playbooks
-        .start_leased_run_group(created.run_group.id, lease_owner)
+        .start_leased_run_group(created.run_group.id, lease_owner, RunLeaseQueue::Bundled)
         .await?;
     let dispatch_id = execution
         .run_group

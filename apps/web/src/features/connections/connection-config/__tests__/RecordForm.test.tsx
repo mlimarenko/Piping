@@ -32,6 +32,15 @@ function renderForm(draft: RecordDraft, onChange = vi.fn()) {
 }
 
 describe("RecordForm — cctv protocol", () => {
+  it("uses the family label while retaining the wire identifier", () => {
+    const { onChange } = renderForm(makeDraft({ protocol: "cctv" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Family" }));
+    fireEvent.click(screen.getByRole("option", { name: "DVRIP / Sofia (XMeye)" }));
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({
+      params: expect.objectContaining({ family: "dvrip_sofia" }),
+    }));
+  });
+
   it("renders the cctv-specific fields and omits port/timeout", () => {
     renderForm(makeDraft({ protocol: "cctv" }));
 

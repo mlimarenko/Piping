@@ -76,6 +76,20 @@ describe("filter draft", () => {
 });
 
 describe("draft controls", () => {
+  it("restores applied conditions instead of clearing them again when reset", () => {
+    const selected = emptyFilterState();
+    selected.site.add("Frankfurt");
+    const { onChange } = renderFilters({ selected });
+    const reset = screen.getByRole("button", { name: "Reset draft" });
+    expect(reset).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear all" }));
+    expect(screen.queryByRole("button", { name: /Remove Site/ })).not.toBeInTheDocument();
+    fireEvent.click(reset);
+    expect(screen.getByRole("button", { name: "Remove Site: Frankfurt" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
   it("keeps Apply inert until the draft changes, then Reset makes it inert again", () => {
     const { onChange } = renderFilters();
     const apply = screen.getByRole("button", { name: "Apply" });

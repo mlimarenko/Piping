@@ -33,12 +33,14 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use piping_backend::app::AppState;
-use piping_backend::contexts::sync::domain::{
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InventoryEntity, MappingConfigDocument,
     MappingConfiguration, MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget,
     OutboundEvent, OutboundEventStatus,
 };
-use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase,
+};
 
 use common::{request, unique_suffix};
 
@@ -383,6 +385,7 @@ async fn seed_mapping(state: &AppState, document: &MappingConfigDocument) -> Tes
             &configuration,
             &document.entity_mappings,
             &document.field_mappings,
+            MappingVersionBase::NewRule,
         )
         .await?;
     Ok(())

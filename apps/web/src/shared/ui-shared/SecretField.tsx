@@ -1,8 +1,10 @@
 import { useId, useState, type CSSProperties, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Eye, EyeOff } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
+import { INPUT_ACTION, INPUT_ACTION_SPACE } from "@/shared/ui-primitives/controlSize";
 import FormField from "@/shared/ui-shared/FormField";
 import { useFormFieldState } from "@/shared/ui-shared/formFieldContext";
 
@@ -64,8 +66,7 @@ function SecretControl({
 }: SecretControlProps) {
   const { t } = useTranslation();
   const field = useFormFieldState();
-  // Shared classes for both input variants
-  const fieldBase = "w-full pr-10 font-mono text-sm";
+  const fieldBase = `w-full font-mono text-sm ${showEye ? INPUT_ACTION_SPACE : ""}`;
 
   return (
     <div className="relative">
@@ -102,19 +103,20 @@ function SecretControl({
 
       {/* Eye reveal/hide button — hidden when masked-only (loading or no perm) */}
       {showEye && (
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-sm"
           onClick={onToggleReveal}
           aria-label={revealed
             ? t("connectionConfig.fields.hideSecret")
             : t("connectionConfig.fields.revealSecret")}
-          className="absolute right-1 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
-          style={multiline ? { top: "1rem", transform: "none" } : {}}
+          className={INPUT_ACTION}
         >
           {revealed
             ? <EyeOff className="h-3.5 w-3.5" />
             : <Eye className="h-3.5 w-3.5" />}
-        </button>
+        </Button>
       )}
     </div>
   );

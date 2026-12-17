@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { useLocation, useNavigate } from "react-router";
 import { z } from "zod";
 import { isUuid } from "@/shared/lib/ids";
 import { isTargetSetReturnHref } from "./playbookEditorRoutes";
@@ -35,12 +37,13 @@ const envelopeSchema = z.object({
   targetSetId: z.string(),
   draft: z.unknown(),
   initialSelector: z.record(z.string(), z.unknown()).optional(),
+  entryIndex: z.number().int().nonnegative().optional(),
 });
 
 // The draft shape belongs to its consumer; the envelope owns the return
 // destination, its label and the id of the set the editor created.
 type FlowEnvelope = z.infer<typeof envelopeSchema>;
-type FlowReference = { targetSetReturnFlow: { flowId: string } };
+type FlowReference = z.input<typeof referenceSchema>;
 
 export type TargetSetReturnFlow<T> = {
   returnHref: string;
@@ -51,6 +54,7 @@ export type TargetSetReturnFlow<T> = {
 export type TargetSetReturnDestination = {
   returnHref: string;
   labelKey: TargetSetReturnLabelKey;
+  steps?: number;
 };
 
 export type StartTargetSetReturnFlowOptions = {
@@ -63,6 +67,19 @@ export type StartTargetSetReturnFlowOptions = {
 
 function storageKey(flowId: string): string {
   return `${STORAGE_PREFIX}:${flowId}`;
+}
+
+function readHistoryIndex(): number | undefined {
+  const value = (window.history.state as { idx?: unknown } | null)?.idx;
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function returnSteps({ entryIndex }: FlowEnvelope): number | undefined {
+  const current = readHistoryIndex();
+  if (current === undefined || entryIndex === undefined) return;
+  // Direct create or list, or create via the list. Never jump across unrelated entries.
+  const steps = current - entryIndex;
+  return steps === 1 || steps === 2 ? steps : undefined;
 }
 
 function readReference(state: unknown): FlowReference | null {
@@ -98,13 +115,33 @@ export function startTargetSetReturnFlow(
     reference && readEnvelope(reference)
       ? reference[TARGET_SET_RETURN_FLOW_STATE_KEY].flowId
       : crypto.randomUUID();
-  const envelope = envelopeSchema.parse({ returnHref, labelKey, targetSetId: "", draft, initialSelector });
+  const envelope = envelopeSchema.parse({
+    returnHref, labelKey, targetSetId: "", draft, initialSelector, entryIndex: readHistoryIndex(),
+  });
   window.sessionStorage.setItem(storageKey(flowId), JSON.stringify(envelope));
   return { [TARGET_SET_RETURN_FLOW_STATE_KEY]: { flowId } };
 }
 
-export function isTargetSetReturnFlowReference(state: unknown): boolean {
-  return readReference(state) !== null;
+export function useTargetSetReturnFlow<T>(parseDraft: (draft: unknown) => T | null) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const href = location.pathname + location.search + location.hash;
+  // Consume only the arriving reference, never the one written just before departure.
+  const [arrival] = useState(() => {
+    const flow = readTargetSetReturnFlow(location.state, parseDraft);
+    return flow?.returnHref === href ? { flow, state: location.state as unknown } : null;
+  });
+  useEffect(() => {
+    if (arrival) consumeTargetSetReturnFlow(arrival.state);
+  }, [arrival]);
+  function openTargetSets(to: string, draft: T, options?: Omit<StartTargetSetReturnFlowOptions, "state">) {
+    const state: unknown = location.state;
+    const reference = startTargetSetReturnFlow(href, draft, { ...options, state });
+    const origin = typeof state === "object" && state ? { ...state, ...reference } : reference;
+    void navigate(href, { replace: true, state: origin, preventScrollReset: true });
+    void navigate(to, { state: reference });
+  }
+  return { returnFlow: arrival?.flow, openTargetSets };
 }
 
 export function readTargetSetInitialSelector(state: unknown): Record<string, unknown> | undefined {
@@ -127,14 +164,16 @@ export function readTargetSetReturnFlow<T>(
 /** Return destination for the target-set list, which never needs the consumer draft. */
 export function readTargetSetReturnDestination(state: unknown): TargetSetReturnDestination | null {
   const envelope = readEnvelope(state);
-  return envelope?.labelKey ? { returnHref: envelope.returnHref, labelKey: envelope.labelKey } : null;
+  return envelope?.labelKey
+    ? { returnHref: envelope.returnHref, labelKey: envelope.labelKey, steps: returnSteps(envelope) }
+    : null;
 }
 
 /** Records the created set on a live flow; a consumed reference is never replaced. */
 export function updateTargetSetReturnFlowTarget(
   state: unknown,
   targetSetId?: string,
-): { state: FlowReference; returnHref: string } | null {
+): { state: FlowReference; returnHref: string; steps?: number } | null {
   const reference = readReference(state);
   if (!reference) return null;
   const envelope = readEnvelope(reference);
@@ -147,7 +186,7 @@ export function updateTargetSetReturnFlowTarget(
     storageKey(reference[TARGET_SET_RETURN_FLOW_STATE_KEY].flowId),
     JSON.stringify(next),
   );
-  return { state: reference, returnHref: next.returnHref };
+  return { state: reference, returnHref: next.returnHref, steps: returnSteps(next) };
 }
 
 export function consumeTargetSetReturnFlow(state: unknown): void {

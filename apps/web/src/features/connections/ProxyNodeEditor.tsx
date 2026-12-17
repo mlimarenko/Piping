@@ -7,10 +7,9 @@ import { AccessDenied, RequireCapability } from "@/shared/auth/permissions";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageState from "@/shared/ui-shared/PageState";
 import { Button } from "@/shared/ui-primitives/button";
-import FormField from "@/shared/ui-shared/FormField";
 import { Input } from "@/shared/ui-primitives/input";
-import { Label } from "@/shared/ui-primitives/label";
-import { Switch } from "@/shared/ui-primitives/switch";
+import FormField from "@/shared/ui-shared/FormField";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { notify } from "@/shared/lib/notifications";
 import {
   createProxyNode,
@@ -128,10 +127,7 @@ function NodeEditor({ node }: Readonly<{ node?: BackendProxyNode }>) {
           <FormField htmlFor="proxy-node-url" label={t("proxyNodes.baseUrl")} required error={errors.baseUrl}>
             <Input id="proxy-node-url" value={form.baseUrl} onChange={e => setField("baseUrl", e.target.value)} placeholder={t("proxyNodes.baseUrlPlaceholder")} className="font-mono text-[11px]" maxLength={500} />
           </FormField>
-          <div className="flex items-center gap-2 pt-1">
-            <Switch checked={form.enabled} onCheckedChange={v => setField("enabled", v)} id="node-enabled" />
-            <Label htmlFor="node-enabled">{t("enabled")}</Label>
-          </div>
+          <SwitchRow label={t("enabled")} checked={form.enabled} onCheckedChange={v => setField("enabled", v)} />
         </fieldset>
       </EntityEditorPage>
       <ProxyNodeBootstrapDialog

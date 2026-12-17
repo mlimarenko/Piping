@@ -74,7 +74,6 @@ function DeviceLiveView({
   fps,
   maxWidth,
   className,
-  overlay,
   active: activeProp = true,
 }: Readonly<{
   targetId: string;
@@ -82,7 +81,6 @@ function DeviceLiveView({
   fps?: number;
   maxWidth?: number;
   className?: string;
-  overlay?: React.ReactNode;
   active?: boolean;
 }>) {
   const { t } = useTranslation();
@@ -223,7 +221,6 @@ function DeviceLiveView({
           <ConnectionFailureOverlay failure={visibleFailure} onRetry={reconnect} />
         </div>
       )}
-      {overlay}
     </div>
   );
 }

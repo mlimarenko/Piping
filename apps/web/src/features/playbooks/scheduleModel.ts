@@ -1,10 +1,19 @@
 import { isUuid } from "@/shared/lib/ids";
 import { z } from "zod";
-import type { CreateScheduleRequest, PlaybookSchedule, PlaybookTargetSetPreview, ResolvedTarget, ScheduleTargets, UpdateScheduleRequest } from "./api";
+import type {
+  CreateSchedulePayload,
+  PlaybookSchedule,
+  PlaybookTargetSetPreview,
+  ResolvedTarget,
+  ScheduleOutboundRunner,
+  ScheduleTargets,
+  UpdateSchedulePayload,
+} from "./api";
 import { emptyScheduleForm, type ScheduleForm } from "./playbookFormModels";
 import { parseParameterValues } from "./varsSchema";
 
 export const scheduleDraftErrorDefaults = {
+  name: "Enter a name.",
   invalid: "Complete all required fields and provide a valid cron and timezone.",
   targets: "The target selection is invalid. Check the JSON and the composition.",
   parameters: "The parameter overrides must be a JSON object.",
@@ -19,7 +28,8 @@ export const scheduleTargetsErrorDefaults: Record<ScheduleTargetsError, string> 
   emptyFixed: "The fixed snapshot has no hosts.",
 };
 
-export function fixedTargetsFromPreview(preview: PlaybookTargetSetPreview): ResolvedTarget[] {
+export function fixedTargetsFromPreview(preview: PlaybookTargetSetPreview, expectedSetId: string): ResolvedTarget[] {
+  if (preview.target_set.id !== expectedSetId || preview.target_set.mode !== "static") throw new Error("Unexpected target set");
   if (preview.truncated || preview.items.length !== preview.total || !preview.items.length || preview.items.some((item) => !item.name.trim() || !isUuid(item.target_id) || !isUuid(item.source_id)) || new Set(preview.items.map((item) => item.target_id)).size !== preview.items.length) throw new Error("Incomplete or invalid target preview");
   return preview.items.map((item) => ({ hostname: item.name, target_id: item.target_id, source_id: item.source_id }));
 }
@@ -67,18 +77,19 @@ function validTimezone(timezone: string): boolean {
   }
 }
 
-export function scheduleRequest(form: ScheduleForm): CreateScheduleRequest {
+export function scheduleRequest(form: ScheduleForm): CreateSchedulePayload {
   if (!form.name.trim() || !form.jobTemplateId || form.cronExpression.trim().split(/\s+/).length !== 5 || !validTimezone(form.timezone)) throw new Error("Complete all required fields");
-  return { name: form.name.trim(), template_id: form.jobTemplateId, targets: scheduleTargets(form), cron_expression: form.cronExpression.trim(), timezone: form.timezone.trim(), misfire_policy: form.misfirePolicy, concurrency_policy: form.concurrencyPolicy, enabled: form.enabled, overrides: { extra_vars: parseParameterValues(form.extraVars) } };
+  return { name: form.name.trim(), template_id: form.jobTemplateId, targets: scheduleTargets(form), outbound_runner: form.outboundRunner, cron_expression: form.cronExpression.trim(), timezone: form.timezone.trim(), misfire_policy: form.misfirePolicy, concurrency_policy: form.concurrencyPolicy, enabled: form.enabled, overrides: { extra_vars: parseParameterValues(form.extraVars) } };
 }
 
-export function updateScheduleRequest(form: ScheduleForm): UpdateScheduleRequest {
-  const { name, targets, cron_expression, timezone, misfire_policy, concurrency_policy, enabled, overrides } = scheduleRequest(form);
-  return { name, targets, cron_expression, timezone, misfire_policy, concurrency_policy, enabled, overrides };
+export function updateScheduleRequest(form: ScheduleForm): UpdateSchedulePayload {
+  const { name, targets, outbound_runner, cron_expression, timezone, misfire_policy, concurrency_policy, enabled, overrides } = scheduleRequest(form);
+  return { name, targets, outbound_runner, cron_expression, timezone, misfire_policy, concurrency_policy, enabled, overrides };
 }
 
 export function scheduleForm(schedule: PlaybookSchedule): ScheduleForm {
-  return { ...emptyScheduleForm(), name: schedule.name, jobTemplateId: schedule.template_id, selectionMode: schedule.targets.kind === "fixed" ? "static" : "dynamic", targetSetId: schedule.targets.target_set_id ?? "", targetsJson: JSON.stringify(schedule.targets.kind === "fixed" ? schedule.targets.targets : schedule.targets.selector, null, 2), cronExpression: schedule.cron_expression, timezone: schedule.timezone, concurrencyPolicy: schedule.concurrency_policy, misfirePolicy: schedule.misfire_policy, enabled: schedule.enabled, extraVars: JSON.stringify(schedule.overrides?.extra_vars ?? {}, null, 2) };
+  const outboundRunner = (schedule as PlaybookSchedule & { outbound_runner?: ScheduleOutboundRunner | null }).outbound_runner ?? null;
+  return { ...emptyScheduleForm(), name: schedule.name, jobTemplateId: schedule.template_id, selectionMode: schedule.targets.kind === "fixed" ? "static" : "dynamic", targetSetId: schedule.targets.target_set_id ?? "", targetsJson: JSON.stringify(schedule.targets.kind === "fixed" ? schedule.targets.targets : schedule.targets.selector, null, 2), outboundRunner, cronExpression: schedule.cron_expression, timezone: schedule.timezone, concurrencyPolicy: schedule.concurrency_policy, misfirePolicy: schedule.misfire_policy, enabled: schedule.enabled, extraVars: JSON.stringify(schedule.overrides?.extra_vars ?? {}, null, 2) };
 }
 
 /** The frozen host list of a fixed snapshot, or `null` for a dynamic draft or invalid JSON. */
@@ -115,7 +126,8 @@ export function validateScheduleDraft(form: ScheduleForm): ScheduleDraftError[] 
   const errors: ScheduleDraftError[] = [];
   try { parseParameterValues(form.extraVars); } catch { errors.push("parameters"); }
   if (scheduleTargetsError(form)) errors.push("targets");
-  if (!form.name.trim() || !form.jobTemplateId || form.cronExpression.trim().split(/\s+/).length !== 5 || !validTimezone(form.timezone)) errors.push("invalid");
+  if (!form.name.trim()) errors.push("name");
+  if (!form.jobTemplateId || form.cronExpression.trim().split(/\s+/).length !== 5 || !validTimezone(form.timezone)) errors.push("invalid");
   return errors;
 }
 
@@ -125,6 +137,10 @@ const scheduleFormSchema = z.object({
   selectionMode: z.enum(["static", "dynamic"]),
   targetSetId: z.string(),
   targetsJson: z.string(),
+  outboundRunner: z
+    .object({ runner_id: z.string(), generation: z.number() })
+    .nullable()
+    .default(null),
   cronExpression: z.string(),
   timezone: z.string(),
   extraVars: z.string(),

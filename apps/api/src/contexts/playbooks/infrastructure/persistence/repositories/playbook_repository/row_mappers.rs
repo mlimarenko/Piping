@@ -8,6 +8,7 @@ use crate::contexts::playbooks::domain::{
 use piping_inventory_domain::errors::AppError;
 use sqlx::postgres::PgRow;
 use sqlx::{Postgres, Row};
+use uuid::Uuid;
 
 pub(super) fn read<T>(row: &PgRow, column: &'static str) -> Result<T, AppError>
 where
@@ -134,6 +135,9 @@ pub(super) fn schedule_from_row(row: &PgRow) -> Result<PlaybookSchedule, AppErro
         id: read(row, "id")?,
         template_id: read(row, "template_id")?,
         targets,
+        outbound_runner: read::<Option<serde_json::Value>>(row, "outbound_runner")?
+            .map(serde_json::from_value)
+            .transpose()?,
         overrides: serde_json::from_value(read(row, "overrides")?)?,
         owner_user_id,
         service_principal_id,
@@ -173,9 +177,24 @@ pub(super) fn run_group_from_row(row: &PgRow) -> Result<PlaybookRunGroup, AppErr
         .map(parse_cancel_outcome)
         .transpose()?;
     let launch_spec: LaunchSpec = serde_json::from_value(read(row, "launch_spec")?)?;
+    let template_id: Option<Uuid> = read(row, "template_id")?;
+    let project_id: Option<Uuid> = read(row, "project_id")?;
+    // The immutable spec is the trusted anchor source; a stored row must not
+    // disagree with it, and exactly one anchor must be present.
+    let anchored = match launch_spec.template_id {
+        Some(expected) => template_id == Some(expected) && project_id.is_none(),
+        None => template_id.is_none() && project_id == Some(launch_spec.project_id),
+    };
+    if !anchored {
+        return Err(AppError::Database(
+            "Stored run group anchor does not match its launch spec".into(),
+        ));
+    }
     Ok(PlaybookRunGroup {
         id: read(row, "id")?,
-        template_id: read(row, "template_id")?,
+        template_id,
+        template_name: None,
+        project_id,
         launch_spec,
         target_set_id: read(row, "target_set_id")?,
         schedule_id: read(row, "schedule_id")?,

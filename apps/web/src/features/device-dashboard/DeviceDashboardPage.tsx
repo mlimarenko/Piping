@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { MonitorCog } from "lucide-react";
+import { MonitorCog, Settings2 } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
 
 import { CctvConsole } from "@/features/device-dashboard/CctvConsole";
 import { connectionFailureFromApiError } from "@/features/connections/connectionFailure";
@@ -10,8 +11,11 @@ import {
   getConnectionTarget,
 } from "@/features/connections/api";
 import ConnectionFailureOverlay from "@/features/connections/components/connections/ConnectionFailureOverlay";
+import { connectionsHostHref } from "@/features/connections/workspaceLinks";
+import { useVideoFamilyOptions } from "@/features/connections/videoFamily";
 import { retryOn5xx } from "@/shared/api/hooks";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
+import EmptyState from "@/shared/ui-shared/EmptyState";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 
 const DeviceDashboardSkeleton = () => (
@@ -35,9 +39,17 @@ const DeviceDashboardSkeleton = () => (
  * primary way to reach the console is the connections workspace connect panel,
  * which opens it as a session tab; this route stays for deep-links and direct
  * navigation.
+ *
+ * A target without a device family is not a device the console can address: its
+ * platform carries no driver, so `capabilities` would answer
+ * `CONNECTION_UNSUPPORTED` and the retry would never help. That configuration
+ * gap is explained here and handed to the host card, where the platform and
+ * connection setup live.
  */
 const DeviceDashboardPage = () => {
   const { t } = useTranslation();
+
+  const videoFamilyOptions = useVideoFamilyOptions();
   const { targetId } = useParams<{ targetId: string }>();
   const targetQuery = useQuery({
     queryKey: [...CONNECTION_TARGETS_QUERY_KEY, targetId],
@@ -82,7 +94,7 @@ const DeviceDashboardPage = () => {
       ? t("connections.targetKind.device", "Device")
       : t("connections.targetKind.virtualMachine", "Virtual machine");
   const targetAddress = target.primaryIp ?? "—";
-  const targetFamily = target.family ?? "—";
+  const targetFamilyLabel = videoFamilyOptions.find((option) => option.value === target.family)?.label ?? "—";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -90,9 +102,29 @@ const DeviceDashboardPage = () => {
         title={target.name}
         icon={MonitorCog}
         description={`${targetAddress} · ${targetKind}`}
-        badge={targetFamily}
+        badge={targetFamilyLabel}
       />
-      <CctvConsole targetId={targetId ?? ""} className="min-h-0 flex-1" />
+      {target.family ? (
+        <CctvConsole targetId={targetId ?? ""} className="min-h-0 flex-1" />
+      ) : (
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <EmptyState
+            icon={Settings2}
+            title={t("deviceDashboard.unmanagedTitle", "Management is not configured")}
+            description={t(
+              "deviceDashboard.unmanagedDescription",
+              "This target has no device family. Assign a platform with the Linux or video device driver in the host card to open the management console.",
+            )}
+            actions={
+              <Button asChild variant="outline" size="sm">
+                <Link to={connectionsHostHref(target.id)}>
+                  {t("deviceDashboard.openHostCard", "Open host card")}
+                </Link>
+              </Button>
+            }
+          />
+        </div>
+      )}
     </div>
   );
 };

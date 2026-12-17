@@ -8,6 +8,8 @@ use piping_inventory_domain::{config, observability};
 use redis::aio::ConnectionManager;
 use sqlx::PgPool;
 
+mod recovery_token;
+
 type MainResult = Result<(), Box<dyn Error + Send + Sync>>;
 
 /// Main entry point for the Piping backend application.
@@ -21,6 +23,10 @@ type MainResult = Result<(), Box<dyn Error + Send + Sync>>;
 #[tokio::main]
 async fn main() -> MainResult {
     install_rustls_crypto_provider();
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "access-control") {
+        return recovery_token::run(args).await.map_err(Into::into);
+    }
 
     // Load configuration from config files and environment variables
     // See config::loader::load_settings() for loading order
@@ -162,7 +168,10 @@ async fn apply_migrations(db_pool: &PgPool) -> MainResult {
         "database.migration.started",
         observability::EventFields::default().with_operation("database.migrate"),
     );
-    if let Err(e) = storage::database::migrations::run_migrations(db_pool).await {
+    if let Err(e) =
+        piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(db_pool)
+            .await
+    {
         observability::log_error_event(
             "database.migration.failed",
             "migration_error",

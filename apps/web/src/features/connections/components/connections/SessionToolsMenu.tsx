@@ -19,14 +19,7 @@ import {
   Network,
 } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { cn } from "@/shared/lib/utils";
 import type { LiveSession } from "@/features/connections/ConnectionsWorkspace";
 import PortForwardDialog from "./PortForwardDialog";

@@ -36,11 +36,7 @@ export async function setObjectOwner(body: {
   );
 }
 
-export async function addObjectContact(body: {
-  object_type: string;
-  object_id: string;
-  contact_id: string;
-  role_id?: string | null;
+export async function addObjectContact(body: Omit<components["schemas"]["AddObjectContactPayload"], "priority"> & {
   priority?: ContactPriority;
 }): Promise<ContactAssignmentSummary> {
   return unwrap(
@@ -51,9 +47,7 @@ export async function addObjectContact(body: {
 }
 
 export async function deleteObjectContact(id: string): Promise<void> {
-  unwrap(
-    await apiClient.DELETE("/api/v1/inventory/responsibility/contacts/{id}", {
-      params: { path: { id } },
-    }),
-  );
+  await apiClient.DELETE("/api/v1/inventory/responsibility/contacts/{id}", {
+    params: { path: { id } },
+  });
 }

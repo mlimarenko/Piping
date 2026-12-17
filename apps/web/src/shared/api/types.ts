@@ -365,8 +365,8 @@ export interface Resource {
   l2vpnType?: string;
   importTargets?: string[];
   exportTargets?: string[];
-  primaryIp4Id?: string;
-  primaryIp6Id?: string;
+  primaryIp4Id?: string | null;
+  primaryIp6Id?: string | null;
   primaryIp4?: string;
   primaryIp6?: string;
   // IPAM gaps scalar fields.
@@ -1069,8 +1069,13 @@ export interface AuthoredTransform {
   args: Record<string, unknown>;
 }
 
-/** A saved concat that cannot be represented losslessly by the editor form. */
-export type Transform = AuthoredTransform | { operator: "concat"; canonical_json: string };
+/**
+ * A saved expression the editor form cannot represent losslessly for its
+ * operator (for example `concat` operands outside the form, a computed
+ * `date_format` source operand, non-text lookup values, unsafe literal
+ * numbers). It is shown read-only and sent back exactly as stored.
+ */
+export type Transform = AuthoredTransform | { operator: OperatorName; canonical_json: string };
 
 /** Canonical field mapping with forward + reverse two-slot model. */
 export interface FieldMapping {
@@ -1087,6 +1092,11 @@ export interface FieldMapping {
    * null means forward-only; field cannot be written back from target.
    */
   reverse_transform: Transform | null;
+  /**
+   * Authored round-trip protection. Absent on a genuinely new field means the
+   * server default, false; an existing false is kept as an explicit false.
+   */
+  round_trip_critical?: boolean;
 }
 
 /** Canonical entity mapping. */
@@ -1128,14 +1138,29 @@ export interface MappingConfiguration {
   status: MappingConfigurationStatus;
   direction: SyncDirection;
   conflict_mode: SyncConflictResolution;
-  /** Saved selector presence only; the editor neither displays nor rewrites its rules. */
-  has_selection?: boolean;
+  absence_policy?: components["schemas"]["AbsencePolicy"];
+  selection?: components["schemas"]["PullSelection"] | null;
+  /** False when numeric selection operands were parsed without lossless JSON support. */
+  selection_numbers_exact?: boolean;
   retired_at?: string;
   entity_mappings: EntityMapping[];
+  /**
+   * Exact transform operands per field mapping, only for fields whose saved
+   * transform contains numeric literals. Used only when serializing untouched
+   * transforms; never rendered or edited.
+   */
+  entity_transform_exact?: Record<string, { forward?: unknown; reverse?: unknown }>;
+  /** False when numeric transform operands were parsed without lossless JSON support. */
+  entity_mappings_numbers_exact?: boolean;
   created_at: string;
   created_by?: string;
   /** Number of in-flight sync jobs pinned to this version. */
   in_flight_job_count: number;
+  /**
+   * Newest queued or running job pinned to this exact version. `null` is an
+   * observed empty set, `undefined` is unobserved; neither proves liveness.
+   */
+  in_flight_job_id?: string | null;
 }
 
 /**
@@ -1160,12 +1185,17 @@ export interface SyncProviderSecretField {
  */
 export interface SyncProvider {
   id: string;
-  /** Provider implementation, e.g. "netbox" | "custom". */
+  /** Provider implementation, e.g. "netbox" | "custom" | "proxmox". */
   providerId: string;
   /** User-defined display name. */
   name: string;
-  /** Provider-specific connection settings (`url`, …). Secrets are write-only and omitted from the wire. */
-  config: Record<string, string>;
+  /**
+   * Provider-specific connection settings (`url`, booleans, integers, …).
+   * Secrets are write-only and omitted from the wire; a provider config may mix
+   * string, boolean and integer values, so the values stay untyped here and the
+   * owning provider definition decides how each key is read.
+   */
+  config: Record<string, unknown>;
   enabled: boolean;
   /** Write-only secret fields (`api_token`, …); presence only, never the value. */
   secretFields: SyncProviderSecretField[];

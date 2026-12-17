@@ -19,6 +19,7 @@ use piping_contracts::execution_image::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
@@ -260,6 +261,183 @@ pub(crate) struct Sandbox {
     ca_bundle: Option<Vec<u8>>,
 }
 
+const MANIFEST_TYPES: [&str; 4] = [
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+];
+
+fn manifest_url(approved: &str, image: &ConfiguredImage) -> Result<reqwest::Url, SandboxError> {
+    let probe = format!("{approved}@sha256:{}", "0".repeat(64));
+    let parsed = parse_image_reference(&probe).map_err(|_| SandboxError::InvalidConfig)?;
+    if parsed.repository != approved {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let ImageSelector::Digest(digest) = &image.selector else {
+        return Err(SandboxError::InvalidSpec);
+    };
+    if image.repository != approved {
+        return Err(SandboxError::InvalidSpec);
+    }
+    let (registry, repository) = approved
+        .split_once('/')
+        .ok_or(SandboxError::InvalidConfig)?;
+    let url = reqwest::Url::parse(&format!(
+        "https://{registry}/v2/{repository}/manifests/{digest}"
+    ))
+    .map_err(|_| SandboxError::InvalidConfig)?;
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+        return Err(SandboxError::InvalidConfig);
+    }
+    Ok(url)
+}
+
+fn token_url(value: &str) -> Result<reqwest::Url, SandboxError> {
+    let authority = value
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .ok_or(SandboxError::InvalidConfig)?;
+    let url = reqwest::Url::parse(value).map_err(|_| SandboxError::InvalidConfig)?;
+    if authority.contains('@')
+        || url.scheme() != "https"
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(SandboxError::InvalidConfig);
+    }
+    Ok(url)
+}
+
+async fn registry_token(
+    client: &reqwest::Client,
+    mut url: reqwest::Url,
+    service: &str,
+    repository: &str,
+    username: &str,
+    password: &str,
+) -> Result<reqwest::header::HeaderValue, SandboxError> {
+    if service.is_empty()
+        || service.len() > 256
+        || !service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+        || username.is_empty()
+        || username.len() > 512
+        || username.contains(':')
+        || username.chars().any(char::is_control)
+        || password.is_empty()
+        || password.len() > 8192
+        || password.chars().any(char::is_control)
+    {
+        return Err(SandboxError::InvalidConfig);
+    }
+    let (_, path) = repository
+        .split_once('/')
+        .ok_or(SandboxError::InvalidConfig)?;
+    let scope = format!("repository:{path}:pull");
+    url.query_pairs_mut()
+        .append_pair("service", service)
+        .append_pair("scope", &scope);
+    let mut response = client
+        .get(url)
+        .basic_auth(username, Some(password))
+        .send()
+        .await
+        .map_err(|_| SandboxError::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(SandboxError::Unavailable);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| SandboxError::Unavailable)?
+    {
+        if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+            return Err(SandboxError::OutputLimit);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value = serde_json::from_slice(&bytes).map_err(|_| SandboxError::Runtime)?;
+    let token = body
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or(SandboxError::Runtime)?;
+    if token.is_empty() || token.len() > 8192 || !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(SandboxError::Runtime);
+    }
+    let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| SandboxError::Runtime)?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+async fn resolve_registry_image(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    image: ConfiguredImage,
+    request: &ResolveImageRequest,
+    authorization: Option<reqwest::header::HeaderValue>,
+) -> Result<ResolveImageResponse, SandboxError> {
+    let ImageSelector::Digest(digest) = image.selector else {
+        return Err(SandboxError::InvalidSpec);
+    };
+    let mut registry_request = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, MANIFEST_TYPES.join(", "));
+    if let Some(authorization) = authorization {
+        registry_request = registry_request.header(reqwest::header::AUTHORIZATION, authorization);
+    }
+    let mut response = registry_request
+        .send()
+        .await
+        .map_err(|_| SandboxError::Unavailable)?;
+    if !response.status().is_success() {
+        return Err(SandboxError::Unavailable);
+    }
+    let media_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .ok_or(SandboxError::Runtime)?;
+    if !MANIFEST_TYPES.contains(&media_type) {
+        return Err(SandboxError::Runtime);
+    }
+    let mut hasher = Sha256::new();
+    let mut size = 0usize;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| SandboxError::Unavailable)?
+    {
+        size = size
+            .checked_add(chunk.len())
+            .ok_or(SandboxError::OutputLimit)?;
+        if size > CONTROL_OUTPUT_LIMIT {
+            return Err(SandboxError::OutputLimit);
+        }
+        hasher.update(&chunk);
+    }
+    if format!("sha256:{:x}", hasher.finalize()) != digest {
+        return Err(SandboxError::Runtime);
+    }
+    let resolved = ResolveImageResponse {
+        requested_image: request.image.clone(),
+        image: image.repository,
+        image_digest: digest,
+    };
+    resolved
+        .validate_for(request)
+        .map_err(|_| SandboxError::Runtime)?;
+    Ok(resolved)
+}
+
 fn read_ca_bundle(path: &Path, config: &SandboxConfig) -> Result<Vec<u8>, SandboxError> {
     if !path.is_absolute()
         || path
@@ -384,7 +562,34 @@ impl Sandbox {
         let configured =
             parse_image_reference(&request.image).map_err(|_| SandboxError::InvalidSpec)?;
         if self.config.runtime == Runtime::Kubernetes {
-            return Err(SandboxError::Unavailable);
+            let approved = std::env::var("PIPING_SANDBOX_APPROVED_IMAGE_REPOSITORY")
+                .map_err(|_| SandboxError::InvalidConfig)?;
+            let url = manifest_url(&approved, &configured)?;
+            let issuer = token_url(
+                &std::env::var("PIPING_SANDBOX_REGISTRY_TOKEN_URL")
+                    .map_err(|_| SandboxError::InvalidConfig)?,
+            )?;
+            let service = std::env::var("PIPING_SANDBOX_REGISTRY_TOKEN_SERVICE")
+                .map_err(|_| SandboxError::InvalidConfig)?;
+            let username = std::env::var("PIPING_SANDBOX_REGISTRY_USERNAME")
+                .map_err(|_| SandboxError::InvalidConfig)?;
+            let password = std::env::var("PIPING_SANDBOX_REGISTRY_PASSWORD")
+                .map_err(|_| SandboxError::InvalidConfig)?;
+            let client = reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .https_only(true)
+                .timeout(Duration::from_secs(25))
+                .build()
+                .map_err(|_| SandboxError::InvalidConfig)?;
+            return tokio::time::timeout_at(deadline, async {
+                let authorization =
+                    registry_token(&client, issuer, &service, &approved, &username, &password)
+                        .await?;
+                resolve_registry_image(&client, url, configured, request, Some(authorization)).await
+            })
+            .await
+            .map_err(|_| SandboxError::Timeout)?;
         }
         let reference = configured.reference();
         if request.pull_policy == ImagePullPolicy::Always {
@@ -699,19 +904,26 @@ impl Sandbox {
         Ok(object.clone())
     }
 
-    pub(crate) async fn start(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+    pub(crate) async fn start(
+        &self,
+        handle: &SandboxHandle,
+        gate: impl FnOnce() -> bool + Send,
+    ) -> Result<(), SandboxError> {
         if handle.runtime != self.config.runtime {
             return Err(SandboxError::Ownership);
         }
         if let Some(kubernetes) = &self.kubernetes {
             return kubernetes
-                .start(&handle.id)
+                .start(&handle.id, gate)
                 .await
                 .map_err(|_| SandboxError::Runtime);
         }
         let object = self.inspect(handle).await?;
         if deadline(&object)? <= now()? {
             self.terminate(handle).await?;
+            return Err(SandboxError::Timeout);
+        }
+        if !gate() {
             return Err(SandboxError::Timeout);
         }
         docker_command(
@@ -1357,6 +1569,185 @@ async fn read_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn registry_token_exchange_is_pinned_and_repository_scoped() {
+        use axum::{
+            Router,
+            http::{HeaderMap, StatusCode, Uri},
+            routing::get,
+        };
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/token")],
+                        "",
+                    )
+                }),
+            )
+            .route("/large", get(|| async { "x".repeat(65537) }))
+            .route(
+                "/token",
+                get(|uri: Uri, headers: HeaderMap| async move {
+                    let query: BTreeMap<_, _> =
+                        reqwest::Url::parse(&format!("http://localhost{uri}"))
+                            .unwrap()
+                            .query_pairs()
+                            .into_owned()
+                            .collect();
+                    if headers.get(axum::http::header::AUTHORIZATION)
+                        != Some(&axum::http::HeaderValue::from_static("Basic dTpw"))
+                        || query.get("service").map(String::as_str) != Some("container_registry")
+                        || query.get("scope").map(String::as_str)
+                            != Some("repository:team/image:pull")
+                        || query.len() != 2
+                    {
+                        return (StatusCode::UNAUTHORIZED, "{}");
+                    }
+                    (StatusCode::OK, r#"{"token":"fixture"}"#)
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let url = format!("http://{address}/token").parse().unwrap();
+        let token = registry_token(
+            &client,
+            url,
+            "container_registry",
+            "registry.example/team/image",
+            "u",
+            "p",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            token,
+            reqwest::header::HeaderValue::from_static("Bearer fixture")
+        );
+        let url = format!("http://{address}/token").parse().unwrap();
+        assert!(
+            registry_token(
+                &client,
+                url,
+                "container_registry",
+                "registry.example/other",
+                "u",
+                "p"
+            )
+            .await
+            .is_err()
+        );
+        for path in ["redirect", "large"] {
+            let url = format!("http://{address}/{path}").parse().unwrap();
+            assert!(
+                registry_token(
+                    &client,
+                    url,
+                    "container_registry",
+                    "registry.example/team/image",
+                    "u",
+                    "p"
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(token_url("http://example.test/token").is_err());
+        assert!(token_url("https://user@example.test/token").is_err());
+        assert!(token_url("https://@example.test/token").is_err());
+        assert!(token_url("https://example.test/token?scope=other").is_err());
+        assert!(token_url("https://example.test/token").is_ok());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kubernetes_registry_admission_checks_manifest_and_repository() {
+        use axum::{Router, http::StatusCode, routing::get};
+
+        let app = Router::new().route(
+            "/{case}",
+            get(
+                |axum::extract::Path(case): axum::extract::Path<String>,
+                 headers: axum::http::HeaderMap| async move {
+                    if headers.get(axum::http::header::AUTHORIZATION)
+                        != Some(&axum::http::HeaderValue::from_static("Bearer fixture"))
+                    {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [
+                                (axum::http::header::CONTENT_TYPE, "text/plain"),
+                                (axum::http::header::LOCATION, "/ok"),
+                            ],
+                            "",
+                        );
+                    }
+                    let (status, content_type, body) = match case.as_str() {
+                        "ok" => (StatusCode::OK, MANIFEST_TYPES[0], "manifest"),
+                        "wrong" => (StatusCode::OK, MANIFEST_TYPES[0], "different"),
+                        "type" => (StatusCode::OK, "text/plain", "manifest"),
+                        "redirect" => (StatusCode::FOUND, MANIFEST_TYPES[0], ""),
+                        _ => (StatusCode::NOT_FOUND, MANIFEST_TYPES[0], ""),
+                    };
+                    (
+                        status,
+                        [
+                            (axum::http::header::CONTENT_TYPE, content_type),
+                            (axum::http::header::LOCATION, "/ok"),
+                        ],
+                        body,
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let digest = format!("sha256:{:x}", Sha256::digest(b"manifest"));
+        let request = ResolveImageRequest {
+            protocol_version: 1,
+            image: format!("registry.example/team/image@{digest}"),
+            pull_policy: ImagePullPolicy::Always,
+        };
+        let image = parse_image_reference(&request.image).unwrap();
+        assert!(manifest_url("registry.example/team/image", &image).is_ok());
+        assert!(manifest_url("registry.example/team/other", &image).is_err());
+        assert!(manifest_url("https://registry.example/team/image", &image).is_err());
+        let tag = parse_image_reference("registry.example/team/image:tag").unwrap();
+        assert!(manifest_url("registry.example/team/image", &tag).is_err());
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        for case in ["ok", "wrong", "type", "redirect", "missing"] {
+            let url = format!("http://{address}/{case}").parse().unwrap();
+            let result = resolve_registry_image(
+                &client,
+                url,
+                image.clone(),
+                &request,
+                Some(reqwest::header::HeaderValue::from_static("Bearer fixture")),
+            )
+            .await;
+            assert_eq!(result.is_ok(), case == "ok", "{case}");
+        }
+        let url = format!("http://{address}/ok").parse().unwrap();
+        assert!(
+            resolve_registry_image(&client, url, image, &request, None)
+                .await
+                .is_err()
+        );
+        server.abort();
+    }
 
     #[test]
     fn installation_ca_runtime_transport_boundary() {

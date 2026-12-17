@@ -86,7 +86,7 @@ it("owns explicit error chrome, clears stale actions and recovers a render failu
     expect(screen.queryByRole("button", { name: "Crash page" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Connection action" })).toBeNull();
     fail = false;
-    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Inventory body")).toBeVisible();
     expect(within(header).getByRole("heading", { level: 1 })).toHaveTextContent("Inventory");
     expect(screen.getByRole("banner")).toBe(header);

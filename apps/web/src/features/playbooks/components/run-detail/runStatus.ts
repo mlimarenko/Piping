@@ -43,8 +43,17 @@ export function phaseLabel(
 // Elapsed — seconds → "1m 5s"; the ticking hook stays with the panel
 // ---------------------------------------------------------------------------
 
-export function formatElapsed(seconds: number): string {
+export function durationSeconds(start: string | null | undefined, end: string | null | undefined): number | undefined {
+  if (!start || !end) return undefined;
+  const seconds = Math.round((Date.parse(end) - Date.parse(start)) / 1000);
+  return Number.isFinite(seconds) ? Math.max(0, seconds) : undefined;
+}
+
+export function formatElapsed(seconds: number, locale?: string): string {
   const m = Math.floor(seconds / 60);
   const s = seconds % 60;
-  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+  const sec = new Intl.NumberFormat(locale, { style: "unit", unit: "second", unitDisplay: "narrow" }).format(s);
+  if (!m) return sec;
+  const min = new Intl.NumberFormat(locale, { style: "unit", unit: "minute", unitDisplay: "narrow" }).format(m);
+  return `${min} ${sec}`;
 }

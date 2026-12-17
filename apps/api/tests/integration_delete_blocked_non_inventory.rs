@@ -31,7 +31,7 @@ async fn migrated_pool() -> Result<PgPool, Box<dyn std::error::Error + Send + Sy
         |_| "PIPING_DATABASE__URL must be set for ignored delete-blocked integration tests",
     )?;
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|e| format!("run migrations: {e}"))?;
     Ok(pool)
@@ -131,6 +131,7 @@ async fn template_delete_blocked_by_schedule_and_absent_is_false()
         .bind(user_id).bind(format!("schedule-blocker-{suffix}")).bind(format!("schedule-blocker-{suffix}@test.local")).execute(&pool).await?;
     let schedule = repository
         .create_schedule(CreateScheduleRecord {
+            outbound_runner: None,
             overrides: Default::default(),
             template_id: workspace.template.id,
             targets: ScheduleTargets::Fixed {

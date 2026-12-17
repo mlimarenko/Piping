@@ -61,7 +61,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::contexts::playbooks::domain::{InventorySelection, LaunchOptions, ProjectEntry};
+    use crate::contexts::playbooks::domain::{LaunchInventory, LaunchOptions, ProjectEntry};
 
     #[test]
     fn snapshot_uses_only_the_pinned_revision_and_preserves_bytes() {
@@ -84,7 +84,7 @@ mod tests {
         .unwrap();
         let launch = LaunchSpec {
             catalog_capability: None,
-            template_id: Uuid::from_u128(3),
+            template_id: Some(Uuid::from_u128(3)),
             project_id,
             revision_id,
             tree_sha256: tree_sha256.clone(),
@@ -93,7 +93,7 @@ mod tests {
             image_digest: "sha256:digest".into(),
             workdir: ".".into(),
             playbook_paths: vec!["site.yml".into()],
-            inventory: InventorySelection::Native {
+            inventory: LaunchInventory::Native {
                 sources: vec!["inventory.yml".into()],
                 ssh_record_id: None,
             },
@@ -107,6 +107,7 @@ mod tests {
                 timeout_seconds: 60,
             },
             targets: vec![],
+            outbound_recipient: None,
         };
         let revision = ProjectRevision {
             project_id,

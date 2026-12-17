@@ -20,21 +20,23 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use piping_backend::app::AppState;
-use piping_backend::contexts::sync::application::lock::DomainLease;
-use piping_backend::contexts::sync::application::{CommitPrincipal, PrincipalCommitAuthorisation};
-use piping_backend::contexts::sync::domain::{
+use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
+use piping_sync::application::lock::DomainLease;
+use piping_sync::application::{CommitPrincipal, PrincipalCommitAuthorisation};
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InboundWebhookEventStatus,
     InventoryCommitAuthorisation, InventoryEntity, InventoryIdentity, LiveApplyOutcome,
     LiveEventAck, LocalInventoryCatalogView, MappingConfigDocument, MappingConfiguration,
     MappingConfigurationStatus, MappingDirection, MappingTarget, Provider, ProviderType,
     SourceEntity, SourceIdentity, SourceRecord,
 };
-use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
-use piping_backend::integrations::netbox::registry::NetboxResourceDescriptor;
-use piping_inventory_domain::errors::AppError;
-use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
+use piping_sync::infrastructure::netbox::registry::NetboxResourceDescriptor;
+use piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase,
+};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 
 use common::{request, unique_suffix};
 
@@ -167,7 +169,12 @@ async fn seed_mapping(state: &AppState, transport_id: Uuid) -> TestResult<Mappin
     state
         .repositories
         .sync_mapping_configurations
-        .insert_new_version(&configuration, &mappings, &fields)
+        .insert_new_version(
+            &configuration,
+            &mappings,
+            &fields,
+            MappingVersionBase::NewRule,
+        )
         .await?;
     let document = state
         .repositories
@@ -685,11 +692,7 @@ async fn inbound_hold_records_only_the_first_transport_and_survives_its_removal(
     assert_eq!(status, StatusCode::CREATED);
     let local: Uuid =
         serde_json::from_value(serde_json::from_slice::<Value>(&body)?["id"].clone())?;
-    let identity = InventoryIdentity {
-        domain_id: domain,
-        entity: InventoryEntity::Site,
-        external_id: "942".into(),
-    };
+    let identity = InventoryIdentity::for_entity(domain, InventoryEntity::Site, "942".into());
     sqlx::query(
         "INSERT INTO sync_inventory_binding (domain_id,source_entity,external_id,target_entity,local_id)
          VALUES ($1,$2,$3,$4,$5)",
@@ -733,11 +736,15 @@ async fn inbound_hold_records_only_the_first_transport_and_survives_its_removal(
     let read_link = || request(&harness.app, "GET", &link, None, Some(&harness.cookie));
     let (status, body) = read_link().await?;
     assert_eq!(status, StatusCode::OK);
+    let provider_name: String = sqlx::query_scalar("SELECT name FROM sync_provider WHERE id=$1")
+        .bind(transport)
+        .fetch_one(pool)
+        .await?;
     assert_eq!(
         serde_json::from_slice::<Value>(&body)?,
-        json!({
-            "provider_id": transport, "conflict_id": conflict_id,
-        })
+        json!([{
+            "provider_id": transport, "conflict_id": conflict_id, "provider_name": provider_name,
+        }])
     );
 
     let providers = SqlxProviderRepository::new(pool.clone());

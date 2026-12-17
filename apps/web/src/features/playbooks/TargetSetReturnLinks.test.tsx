@@ -11,6 +11,9 @@ import ScheduleEditorPage from "./ScheduleEditorPage";
 import { TARGET_SET_RETURN_LABELS } from "./targetSetReturnFlow";
 
 const api = vi.hoisted(() => ({ list: vi.fn(), getJob: vi.fn(), updateJob: vi.fn(), createJob: vi.fn(), getSchedule: vi.fn(), updateSchedule: vi.fn(), createSchedule: vi.fn() }));
+vi.mock("@/shared/site-runners/selectableSiteRunners", () => ({
+  useSelectableSiteRunners: () => ({ data: [], isPending: false, isError: false, error: undefined, refetch: vi.fn() }),
+}));
 vi.mock("./api", () => ({
   listProjects: api.list, listPlaybookTargetSets: api.list, listExecutionEnvironments: api.list,
   listJobTemplates: api.list,

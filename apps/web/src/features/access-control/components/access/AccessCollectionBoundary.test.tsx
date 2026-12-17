@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import en from "@/shared/i18n/locales/en";
 
 import { render } from "@/test/pageChrome";
 import { AccessCollectionBoundary } from "./AccessCollectionBoundary";
@@ -147,7 +148,7 @@ describe("AccessCollectionBoundary", () => {
     renderSection(reader([capability("READ", "USER")]), client);
 
     await waitFor(() =>
-      expect(screen.getByText("You don't have access to this section")).toBeInTheDocument(),
+      expect(screen.getByText(en.accessDenied.title)).toBeInTheDocument(),
     );
     expect(apiMock.listAllUsers).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("users-table")).toBeNull();
@@ -165,7 +166,8 @@ describe("AccessCollectionBoundary", () => {
     renderSection(reader([capability("READ", "USER")]));
 
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Failed to load data"));
-    expect(screen.getByRole("alert")).toHaveTextContent("Backend exploded");
+    expect(screen.getByRole("alert")).toHaveTextContent("Something went wrong while loading this list.");
+    expect(screen.queryByText("Backend exploded")).not.toBeInTheDocument();
     expect(screen.getByTestId("names-users")).toHaveTextContent(/^$/);
     expect(screen.queryByTestId("users-table")).toBeNull();
     expect(screen.queryByText("No results found")).toBeNull();
@@ -204,7 +206,7 @@ describe("AccessCollectionBoundary", () => {
     // The permitted collection keeps both its data and its section.
     expect(screen.getByTestId("users-table")).toHaveTextContent("alice");
     expect(screen.getByTestId("names-users")).toHaveTextContent("alice");
-    expect(screen.queryByText("You don't have access to this section")).toBeNull();
+    expect(screen.queryByText(en.accessDenied.title)).toBeNull();
     // Revoking one collection neither refetches nor rewrites the others.
     expect(apiMock.listAllUsers).toHaveBeenCalledTimes(1);
     expect(apiMock.listAllRoles).toHaveBeenCalledTimes(1);

@@ -6,6 +6,8 @@ import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "@/features/inventory/useInventoryRowActionFocus";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import { useApiMutation } from "@/shared/api/hooks";
 import type { ApiError } from "@/shared/api/client";
 import { notify } from "@/shared/lib/notifications";
@@ -22,7 +24,6 @@ import {
   CONFIG_CONTEXT_BINDINGS_TABLE_CONFIG,
   buildConfigContextBindingsFilterParams,
 } from "@/features/inventory/configContextBindingsTableConfig";
-import { Button } from "@/shared/ui-primitives/button";
 import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import EntitySelect, { type EntityOption } from "@/shared/ui-shared/EntitySelect";
@@ -35,7 +36,7 @@ import {
 import EntityOptionLabel from "@/shared/ui-shared/EntityOptionLabel";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel,
-  AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogContent, AlertDialogDescription,
   AlertDialogHeader, AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
 
@@ -348,7 +349,7 @@ const ConfigContextScopeBindings = ({ contextId, contextActive = true }: ConfigC
         render: (binding) => canUpdate ? (
           <RowActions label={`${t("actions")}: ${scopeTypeLabel(binding.scope_type)} · ${resolveName(binding.scope_type, binding.scope_id) || binding.scope_id}`} {...triggerProps(binding.id)}>
             <DropdownMenuItem
-              variant="destructive"
+              data-variant="destructive"
               disabled={deleteMutation.isPending}
               onSelect={() => requestRemoval(binding)}
             >
@@ -487,7 +488,7 @@ const ConfigContextScopeBindings = ({ contextId, contextActive = true }: ConfigC
                   : "configContexts.scope.removeUncertainDescription")}
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter>
+            <DialogFooter>
               <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -501,7 +502,7 @@ const ConfigContextScopeBindings = ({ contextId, contextActive = true }: ConfigC
                   ? "configContexts.scope.removeLastConfirm"
                   : "configContexts.scope.removeUncertainConfirm")}
               </AlertDialogAction>
-            </AlertDialogFooter>
+            </DialogFooter>
           </AlertDialogContent>
         </AlertDialog>
       )}

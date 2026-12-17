@@ -31,6 +31,11 @@ describe("SectionTabs", () => {
     fireEvent.keyDown(groups, { key: "Home" });
     await waitFor(() => expect(users).toHaveFocus());
     expect(screen.getByRole("tabpanel")).toHaveTextContent("User directory");
+
+    fireEvent.keyDown(users, { key: "End" });
+    await waitFor(() => expect(groups).toHaveFocus());
+    expect(groups).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("Group directory");
   });
 
   it("forwards the tablist accessible name and standard TabsList attributes", () => {

@@ -566,8 +566,12 @@ where
     pub async fn create_role_assignment(
         &self,
         assignment: RoleAssignment,
+        recovery: Option<crate::access_control::domain::role_assignment::RecoveryRoleUse>,
     ) -> Result<RoleAssignment, AppError> {
-        let created = self.role_assignments.create_assignment(assignment).await?;
+        let created = self
+            .role_assignments
+            .create_assignment(assignment, recovery)
+            .await?;
         if let Some(user_id) = created.user_id {
             self.invalidate_policy_cache_for_user_best_effort(user_id)
                 .await;

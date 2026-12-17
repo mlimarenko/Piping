@@ -1,8 +1,7 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useApiMutation } from "@/shared/api/hooks";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { surfaceAccess } from "@/app/access";
 import { ACCESS_CONTROL_ROUTE } from "@/features/access-control/accessDirectorySections";
@@ -10,9 +9,13 @@ import type { SyncProvider } from "@/shared/api/types";
 import type { Column, DataTableFilterOption, DataTableSortState } from "@/shared/ui-shared/DataTable";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import DataTable from "@/shared/ui-shared/DataTable";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import FormField from "@/shared/ui-shared/FormField";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import InspectorPane from "@/shared/ui-shared/InspectorPane";
+import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
+import { useWorkspaceWidth } from "@/shared/ui-shared/useWorkspaceWidth";
+import { Hint } from "@/shared/ui-shared/Hint";
 import PageState from "@/shared/ui-shared/PageState";
 import {
   createProvider as apiCreateProvider,
@@ -31,12 +34,13 @@ import DefinitionGrid from "@/shared/ui-shared/DefinitionGrid";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { Switch, SwitchRow } from "@/shared/ui-primitives/switch";
 import { cn } from "@/shared/lib/utils";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
 import { useIsMobile } from "@/shared/hooks/use-mobile";
 import { SEARCH_SEED_PARAM } from "@/shared/hooks/useSearchSeed";
+import { useUrlInput } from "@/shared/search/useSearchParam";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import {
   mapDataTableSortKey,
@@ -44,8 +48,8 @@ import {
   sanitizeDataTableSortState,
 } from "@/shared/ui-shared/tableState";
 import {
-  Trash2, RefreshCw, Play, Plus, Loader2, Save,
-  Eye, EyeOff, Globe, Plug, X,
+  Trash2, RefreshCw, Play, Plus, Loader2, ArrowRight,
+  Eye, EyeOff, Globe, Plug, X, Server,
   ChevronRight, Database,
 } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
@@ -60,7 +64,7 @@ import {
 } from "./syncSections";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import type { SearchableSelectOption } from "@/shared/ui-shared/SearchableSelect";
-import { listMappingConfigurations, isRunnableMappingConfiguration } from "@/features/inventory/sync-mapping-api";
+import { getSourceCatalogue, isRunnableMappingConfiguration, listMappingConfigurations, sourceCatalogueQueryKey } from "@/features/inventory/sync-mapping-api";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import type { SourceServicePrincipal } from "./sync-api";
@@ -70,14 +74,47 @@ import { latestSyncJobQuery, syncRunHistoryKey, SyncRunStatus } from "./SyncSour
 /* ── Provider registry ── */
 const PROVIDER_FILTER_PARAMS = { providerType: "sourceType", enabled: "sourceEnabled" } as const;
 
+type Translate = ReturnType<typeof useTranslation>["t"];
+
+type ProviderFieldType = "text" | "url" | "integer" | "boolean";
+
+interface ProviderDefField {
+  key: string;
+  label: string;
+  placeholder: string;
+  secret?: boolean;
+  required?: boolean;
+  /** How the stored config value is read, validated and sent; `text` by default. */
+  type?: ProviderFieldType;
+  /** Value shown when the wire carries no key yet (for example TLS verification). */
+  defaultValue?: string;
+  min?: number;
+  max?: number;
+  /**
+   * This key and its partner are set together. The config PATCH only inserts
+   * keys, so a stored pair is changed, never removed.
+   */
+  pairWith?: string;
+}
+
 interface ProviderDef {
   id: string;
   name: string;
   icon: React.ElementType;
   color: string;
   description: string;
-  fields: { key: string; label: string; placeholder: string; secret?: boolean; required?: boolean; inputType?: "url" }[];
-  remoteEntities: string[];
+  fields: ProviderDefField[];
+  /** A new source of this type starts disabled; enabling stays a separate action. */
+  createDisabled?: boolean;
+  /** The explicit connection check needs a stored preflight node and VM id. */
+  checkNeedsPreflight?: boolean;
+  /** Config keys whose change requires a fresh write-only credential. */
+  trustBoundaryKeys?: readonly string[];
+  /**
+   * The transport declares no supported run/import path in this UI yet, so no
+   * activation or run control is offered.
+   */
+  activationSupported?: boolean;
 }
 
 function useProviders(): ProviderDef[] {
@@ -90,16 +127,29 @@ function useProviders(): ProviderDef[] {
       color: "text-status-positive",
       description: t("inventory.sync.providerNetboxDescription"),
       fields: [
-        { key: "base_url", label: t("inventory.sync.netboxUrl"), placeholder: "https://netbox.example.com", required: true, inputType: "url" },
+        { key: "base_url", label: t("inventory.sync.netboxUrl"), placeholder: "https://netbox.example.com", required: true, type: "url" },
         { key: "api_token", label: t("inventory.sync.apiToken"), placeholder: "your-api-token-here", secret: true, required: true },
       ],
-      remoteEntities: [
-        "dcim.device", "dcim.site", "dcim.region", "dcim.device-role", "dcim.platform",
-        "dcim.interface", "dcim.rack", "dcim.manufacturer",
-        "virtualization.virtual-machine", "virtualization.cluster", "virtualization.vminterface",
-        "tenancy.tenant", "tenancy.tenant-group",
-        "ipam.ip-address", "ipam.prefix", "ipam.vlan", "ipam.vrf",
-        "extras.tag", "extras.custom-field",
+    },
+    {
+      id: "proxmox",
+      name: "Proxmox VE",
+      icon: Server,
+      color: "text-status-warning",
+      description: t("inventory.sync.providerProxmoxDescription"),
+      createDisabled: true,
+      activationSupported: false,
+      checkNeedsPreflight: true,
+      // The backend refuses a PVE endpoint/identity change without a fresh token;
+      // a TLS trust change is treated the same way here.
+      trustBoundaryKeys: ["base_url", "token_identity", "ssl_verify"],
+      fields: [
+        { key: "base_url", label: t("inventory.sync.proxmoxUrl"), placeholder: "https://pve.example.com:8006", required: true, type: "url" },
+        { key: "token_identity", label: t("inventory.sync.proxmoxTokenIdentity"), placeholder: "user@realm!tokenid", required: true },
+        { key: "api_token", label: t("inventory.sync.proxmoxTokenSecret"), placeholder: "token-secret", secret: true, required: true },
+        { key: "ssl_verify", label: t("inventory.sync.verifySsl"), placeholder: "", type: "boolean", defaultValue: "true" },
+        { key: "preflight_node", label: t("inventory.sync.proxmoxPreflightNode"), placeholder: "node1", pairWith: "preflight_vmid" },
+        { key: "preflight_vmid", label: t("inventory.sync.proxmoxPreflightVmid"), placeholder: "100", type: "integer", min: 100, max: 999_999_999, pairWith: "preflight_node" },
       ],
     },
     {
@@ -109,16 +159,151 @@ function useProviders(): ProviderDef[] {
       color: "text-status-info",
       description: t("inventory.sync.providerCustomDescription"),
       fields: [
-        { key: "base_url", label: t("inventory.sync.baseUrl"), placeholder: "https://api.example.com", required: true, inputType: "url" },
+        { key: "base_url", label: t("inventory.sync.baseUrl"), placeholder: "https://api.example.com", required: true, type: "url" },
         { key: "api_token", label: t("inventory.sync.bearerToken"), placeholder: "token", secret: true },
         { key: "auth_header", label: t("inventory.sync.authHeader"), placeholder: "Authorization" },
       ],
-      remoteEntities: ["resource"],
     },
   ];
 }
 
-const SyncPage = () => {
+/* ── Provider config values ── */
+function fieldText(field: ProviderDefField, value: unknown): string {
+  if (field.type === "boolean") return value === false ? "false" : "true";
+  if (field.type === "integer") return typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+  return typeof value === "string" ? value : "";
+}
+
+/** Seed pending edits from the wire config; secrets are always left blank. */
+function initialFieldDrafts(def: ProviderDef, config: Record<string, unknown>): Record<string, string> {
+  const initial: Record<string, string> = {};
+  for (const field of def.fields) {
+    if (field.secret) continue;
+    initial[field.key] = field.key in config ? fieldText(field, config[field.key]) : (field.defaultValue ?? "");
+  }
+  return initial;
+}
+
+function fieldWireValue(field: ProviderDefField, raw: string): unknown {
+  if (field.type === "boolean") return raw !== "false";
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  if (field.type === "integer") return Number(trimmed);
+  return trimmed;
+}
+
+/** The full config for a new source: typed values, and no blank secret. */
+function providerConfigFromDrafts(
+  def: ProviderDef,
+  drafts: Record<string, string>,
+  secrets: Record<string, string>,
+): Record<string, unknown> {
+  const config: Record<string, unknown> = {};
+  for (const field of def.fields) {
+    if (field.secret) {
+      const secret = (secrets[field.key] ?? "").trim();
+      if (secret) config[field.key] = secret;
+      continue;
+    }
+    const value = fieldWireValue(field, drafts[field.key] ?? "");
+    if (value !== undefined) config[field.key] = value;
+  }
+  return config;
+}
+
+/**
+ * Only real edits become the PATCH: an unchanged value is omitted so an
+ * unrelated key is not rewritten, and a blank secret keeps the stored one.
+ */
+function providerConfigPatch(
+  def: ProviderDef,
+  drafts: Record<string, string>,
+  secrets: Record<string, string>,
+  stored: Record<string, unknown>,
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = {};
+  for (const field of def.fields) {
+    if (field.secret) {
+      const secret = (secrets[field.key] ?? "").trim();
+      if (secret) patch[field.key] = secret;
+      continue;
+    }
+    const raw = drafts[field.key] ?? "";
+    if (field.type === "boolean") {
+      const next = raw !== "false";
+      const current = stored[field.key] !== false;
+      if (next !== current) patch[field.key] = next;
+      continue;
+    }
+    if (field.type === "integer") {
+      const next = fieldWireValue(field, raw);
+      const current = typeof stored[field.key] === "number" ? stored[field.key] : undefined;
+      if (next !== current && next !== undefined) patch[field.key] = next;
+      continue;
+    }
+    const next = raw.trim();
+    const storedValue = stored[field.key];
+    const current = typeof storedValue === "string" ? storedValue.trim() : "";
+    if (next !== current) patch[field.key] = next;
+  }
+  return patch;
+}
+
+interface ProviderDraftContext {
+  /** Stored config, when editing; absent on create. */
+  stored?: Record<string, unknown>;
+  secrets?: Record<string, string>;
+  /** Whether the stored write-only secret already satisfies a required field. */
+  secretStored?: (key: string) => boolean;
+}
+
+function validateProviderDrafts(
+  def: ProviderDef,
+  drafts: Record<string, string>,
+  t: Translate,
+  context: ProviderDraftContext = {},
+): Record<string, string> {
+  const errors: Record<string, string> = {};
+  for (const field of def.fields) {
+    if (field.secret) {
+      const required = field.required && !(context.secretStored?.(field.key) ?? false);
+      if (required && !(context.secrets?.[field.key] ?? "").trim()) errors[field.key] = t("required");
+      continue;
+    }
+    const raw = (drafts[field.key] ?? "").trim();
+    if (field.required && !raw) {
+      errors[field.key] = t("required");
+      continue;
+    }
+    if (field.type === "integer" && raw) {
+      const value = Number(raw);
+      const min = field.min ?? 0;
+      const max = field.max ?? Number.MAX_SAFE_INTEGER;
+      if (!Number.isSafeInteger(value) || value < min || value > max) {
+        errors[field.key] = t("inventory.sync.fieldIntegerInvalid", { min, max });
+      }
+    }
+  }
+  for (const field of def.fields) {
+    if (!field.pairWith) continue;
+    const partner = def.fields.find((candidate) => candidate.key === field.pairWith);
+    if (!partner) continue;
+    const raw = (drafts[field.key] ?? "").trim();
+    const other = (drafts[partner.key] ?? "").trim();
+    const message = raw && other ? null
+      : raw || other ? t("inventory.sync.preflightPairRequired")
+        : context.stored && (context.stored[field.key] !== undefined || context.stored[partner.key] !== undefined)
+          ? t("inventory.sync.preflightPairCannotRemove")
+          : null;
+    if (message) {
+      errors[field.key] ??= message;
+      errors[partner.key] ??= message;
+    }
+  }
+  return errors;
+}
+
+const SyncPageSession = () => {
   const { t } = useTranslation();
   const location = useLocation();
   const navigate = useNavigate();
@@ -126,22 +311,24 @@ const SyncPage = () => {
   const qc = useQueryClient();
   const mobile = useIsMobile();
   const [paneWidth, setPaneWidth] = useState(384);
+  const { workspace, workspaceWidth } = useWorkspaceWidth();
+  const stacked = workspaceWidth !== null && workspaceWidth < paneWidth + 400;
   const filterInput = useRef<HTMLInputElement>(null);
-  const rowTrigger = useRef<HTMLTableRowElement>(null);
+  const { capture, restoreFocus, onCloseAutoFocus } = useCollectionPreviewFocus(filterInput);
   const [searchParams] = useSearchParams();
 
   // View-but-not-edit: hide/lock mutation affordances the caller can't use.
   // Backend guards (ResourceType::Inventory): create_provider→Create,
   // update_provider→Update, delete_provider→Delete, validate_provider &
   // create_sync_job→Execute.
-  const { can, scopeKey } = usePermissions();
+  const { can, scopeKey, userId } = usePermissions();
   const canCreate = can("CREATE", "INVENTORY");
   const canUpdate = can("UPDATE", "INVENTORY");
   const canDelete = can("DELETE", "INVENTORY");
   const canExecute = can("EXECUTE", "INVENTORY");
   const { value: pageSize, setValue: setPageSize } = useTablePageSize();
-  const search = searchParams.get(SEARCH_SEED_PARAM) ?? "";
-  const debouncedSearch = useDebouncedValue(search);
+  const committedSearch = searchParams.get(SEARCH_SEED_PARAM) ?? "";
+  const debouncedSearch = useDebouncedValue(committedSearch);
   const pageParam = searchParams.get("sourcePage");
   const page = pageParam && /^\d{1,6}$/.test(pageParam) ? Number(pageParam) : 0;
   const [sortKey, sortDir] = (searchParams.get("sourceSort") ?? "").split(":");
@@ -234,86 +421,200 @@ const SyncPage = () => {
     }
     void navigate({ pathname: location.pathname, search: next.toString(), hash: location.hash }, { replace });
   };
+  const [search, setSearch] = useUrlInput(committedSearch, value => updateTableUrl(SEARCH_SEED_PARAM, value, true, true));
   const closeInspector = () => {
     // At the desktop entry URL an unselected list previews the first row.
     // An explicit clear must not immediately reopen that automatic preview.
     void navigate(syncProviderNavigation(location, mobile ? null : ""));
-    if (!mobile) restoreInspectorFocus();
-  };
-  const restoreInspectorFocus = () => {
-    if (rowTrigger.current?.isConnected) rowTrigger.current.focus();
-    else filterInput.current?.focus();
+    if (!mobile) restoreFocus();
   };
   const invalidate = () => qc.invalidateQueries({ queryKey: ["sync", "providers"] });
 
-  const createMutation = useApiMutation({
-    mutationFn: (body: Omit<SyncProvider, "id" | "secretFields">) =>
-      apiCreateProvider(body),
-    onSuccess: (created) => {
-      void invalidate();
-      void navigate(syncProviderNavigation(location, created.id), { replace: true });
-      setShowAddDialog(false);
-      notify("success", t("inventory.sync.providerAdded", { name: created.name }));
-    },
-    onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.createFailed")),
-  });
+  // This session owns one principal. The page wrapper keys it by identity, so a
+  // principal change unmounts this instance: pending requests are aborted, the
+  // dialog and the secret die with it, and a late response can neither act on a
+  // new session nor revive when the previous identity returns.
+  const identity = `${userId ?? "anonymous"}@${scopeKey}`;
+  const aliveRef = useRef(true);
+  const inFlight = useRef(new Set<AbortController>());
+  useEffect(() => {
+    // StrictMode runs setup -> cleanup -> setup. The second setup must make this
+    // instance live again; a permanent boolean would leave it dead.
+    aliveRef.current = true;
+    const controllers = inFlight.current;
+    return () => {
+      aliveRef.current = false;
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
+    };
+  }, []);
+  const beginRequest = () => {
+    const controller = new AbortController();
+    inFlight.current.add(controller);
+    return controller;
+  };
+  const endRequest = (controller: AbortController) => {
+    inFlight.current.delete(controller);
+  };
+  // Every operation owns a revocable token. Cancel revokes only its own
+  // operation; the create dialog and the inspector are separate boundaries.
+  type SourceOperation = { revoked: boolean };
+  const createOperation = useRef<SourceOperation | null>(null);
+  const saveOperation = useRef<SourceOperation | null>(null);
+  const runOperation = useRef<SourceOperation | null>(null);
+  const deleteOperation = useRef<SourceOperation | null>(null);
+  const toggleOperations = useRef(new Map<string, SourceOperation>());
+  const [creating, setCreating] = useState(false);
+  const [savingConfig, setSavingConfig] = useState(false);
+  const [togglingIds, setTogglingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [deletingProviderId, setDeletingProviderId] = useState<string | null>(null);
+  const [runPending, setRunPending] = useState(false);
+  const isOperationCurrent = (operation: SourceOperation) => aliveRef.current && !operation.revoked;
+  // One atomic terminal per operation: only the owner clears its own token and
+  // pending state, in every terminal branch including success.
+  const finishOperation = (
+    owner: { current: SourceOperation | null },
+    operation: SourceOperation,
+    clear: () => void,
+  ) => {
+    if (owner.current !== operation) return;
+    owner.current = null;
+    if (aliveRef.current) clear();
+  };
 
-  const updateMutation = useApiMutation({
-    mutationFn: ({ id, body }: { id: string; body: Partial<SyncProvider> }) =>
-      apiUpdateProvider(id, body),
-    onSuccess: (provider, variables) => {
-      void invalidate();
-      qc.setQueryData(syncProviderQueryKey(provider.id, scopeKey), provider);
-      // Only the connection-settings form persists `config`; the enable/disable
-      // toggle is a separate, single-field action that must not claim a
-      // "configuration saved" result.
-      if (variables.body.config) {
-        notify("success", t("inventory.sync.configSaved"));
-      }
-    },
-    onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.updateFailed")),
-  });
-
-  const deleteMutation = useApiMutation({
-    mutationFn: (id: string) => apiDeleteProvider(id),
-    onSuccess: (_result, id) => {
+  const deleteProvider = async (id: string) => {
+    const operation: SourceOperation = { revoked: false };
+    deleteOperation.current = operation;
+    const request = beginRequest();
+    setDeletingProviderId(id);
+    try {
+      await apiDeleteProvider(id, request.signal);
+      if (!isOperationCurrent(operation)) return;
       void invalidate();
       qc.removeQueries({ queryKey: syncProviderQueryKey(id, scopeKey), exact: true });
       notify("success", t("inventory.sync.providerRemoved"));
-    },
-    onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.deleteFailed")),
-  });
+    } catch {
+      if (isOperationCurrent(operation)) notify("error", t("inventory.sync.deleteFailed"));
+    } finally {
+      endRequest(request);
+      finishOperation(deleteOperation, operation, () => setDeletingProviderId((current) => current === id ? null : current));
+    }
+  };
 
-  const runSyncMutation = useApiMutation({
-    mutationFn: ({ providerId, mappingRef }: { providerId: string; mappingRef: string }) =>
-      apiCreateSyncJob(providerId, mappingRef),
-    onSuccess: (_job, { providerId }) => {
+  const runSync = async (providerId: string, mappingRef: string) => {
+    const operation: SourceOperation = { revoked: false };
+    runOperation.current = operation;
+    const request = beginRequest();
+    setRunPending(true);
+    try {
+      await apiCreateSyncJob(providerId, mappingRef, request.signal);
+      if (!isOperationCurrent(operation)) return;
       notify("success", t("inventory.sync.syncStarted"));
       void invalidate();
       void qc.invalidateQueries({ queryKey: ["sync", "latest-job"] });
       void qc.invalidateQueries({ queryKey: syncRunHistoryKey(providerId) });
-    },
-    onError: (err: ApiError) => notify("error", err.message || t("inventory.sync.syncFailed")),
-  });
-
-  const addProvider = (providerId: string, name: string, config: Record<string, string>) => {
-    createMutation.mutate({
-      providerId,
-      name,
-      config,
-      enabled: true,
-    });
+    } catch {
+      if (isOperationCurrent(operation)) notify("error", t("inventory.sync.syncFailed"));
+    } finally {
+      endRequest(request);
+      finishOperation(runOperation, operation, () => setRunPending(false));
+    }
   };
 
-  const updateProviderLocal = (id: string, patch: Partial<SyncProvider>) => {
-    updateMutation.mutate({ id, body: patch });
+  /**
+   * Submit a new source with its write-only secret.
+   *
+   * The credential lives only in the editor's form state and this one request:
+   * no mutation/query entry ever holds it. A session refresh must not replay the
+   * write under a later cookie (`noReplayFetch` in the API owner).
+   */
+  const addProvider = async (
+    providerId: string,
+    name: string,
+    config: Record<string, unknown>,
+    enabled: boolean,
+  ): Promise<boolean> => {
+    const operation: SourceOperation = { revoked: false };
+    createOperation.current = operation;
+    const request = beginRequest();
+    setCreating(true);
+    try {
+      const created = await apiCreateProvider({ providerId, name, config, enabled }, request.signal);
+      if (!isOperationCurrent(operation) || createOperation.current !== operation) return false;
+      void invalidate();
+      void navigate(syncProviderNavigation(location, created.id), { replace: true });
+      setShowAddDialog(false);
+      notify("success", t("inventory.sync.providerAdded", { name: created.name }));
+      return true;
+    } catch {
+      if (isOperationCurrent(operation)) notify("error", t("inventory.sync.createFailed"));
+      return false;
+    } finally {
+      endRequest(request);
+      finishOperation(createOperation, operation, () => setCreating(false));
+    }
   };
 
-  const saveProviderConnection = (id: string, config: Record<string, string>) =>
-    updateMutation.mutateAsync({ id, body: { config } });
+  const cancelCreate = () => {
+    // Only the create boundary is revoked; an inspector save keeps running.
+    if (createOperation.current) createOperation.current.revoked = true;
+    createOperation.current = null;
+    setCreating(false);
+    setShowAddDialog(false);
+  };
 
-  const deleteProvider = (id: string) => {
-    deleteMutation.mutate(id);
+  const updateProviderLocal = async (id: string, enabled: boolean) => {
+    const operation: SourceOperation = { revoked: false };
+    toggleOperations.current.set(id, operation);
+    const request = beginRequest();
+    setTogglingIds((current) => new Set(current).add(id));
+    try {
+      const provider = await apiUpdateProvider(id, { enabled }, request.signal);
+      if (!isOperationCurrent(operation)) return;
+      void invalidate();
+      qc.setQueryData(syncProviderQueryKey(id, scopeKey), provider);
+    } catch {
+      if (isOperationCurrent(operation)) notify("error", t("inventory.sync.updateFailed"));
+    } finally {
+      endRequest(request);
+      // Only this provider's own terminal releases its lock; another pending
+      // toggle keeps its pending state until it finishes.
+      if (toggleOperations.current.get(id) === operation) {
+        toggleOperations.current.delete(id);
+        if (aliveRef.current) {
+          setTogglingIds((current) => {
+            if (!current.has(id)) return current;
+            const next = new Set(current);
+            next.delete(id);
+            return next;
+          });
+        }
+      }
+    }
+  };
+
+  /** Persist connection settings; the secret stays out of every cache entry. */
+  const saveProviderConnection = async (id: string, config: Record<string, unknown>) => {
+    const operation: SourceOperation = { revoked: false };
+    saveOperation.current = operation;
+    const request = beginRequest();
+    setSavingConfig(true);
+    try {
+      const provider = await apiUpdateProvider(id, { config }, request.signal);
+      if (!isOperationCurrent(operation)) return provider;
+      void invalidate();
+      qc.setQueryData(syncProviderQueryKey(id, scopeKey), provider);
+      notify("success", t("inventory.sync.configSaved"));
+      return provider;
+    } catch (err) {
+      if (isOperationCurrent(operation)) {
+        notify("error", t("inventory.sync.updateFailed"));
+      }
+      throw err;
+    } finally {
+      endRequest(request);
+      finishOperation(saveOperation, operation, () => setSavingConfig(false));
+    }
   };
 
   const providerTypeOptions = useMemo<DataTableFilterOption[]>(
@@ -344,19 +645,18 @@ const SyncPage = () => {
         label: t("name"),
         sortable: true,
         getSortValue: (provider) => provider.name,
-        render: (provider) => {
-          const def = providerDefs.find((entry) => entry.id === provider.providerId);
-          return (
-            <div className="flex min-w-0 items-center gap-2.5">
-              <div className="flex size-9 shrink-0 items-center justify-center rounded-md surface-inset">
-                {def ? <def.icon className={cn("h-3.5 w-3.5", def.color)} /> : <Plug className="h-3.5 w-3.5 text-muted-foreground" />}
-              </div>
-              <div className="min-w-0">
-                <div className="truncate text-xs font-medium text-foreground">{provider.name}</div>
-              </div>
-            </div>
-          );
-        },
+        render: (provider) => (
+          <CatalogNameButton
+            aria-expanded={selected?.id === provider.id}
+            onClick={event => {
+              capture(event.currentTarget);
+              qc.setQueryData(syncProviderQueryKey(provider.id, scopeKey), provider);
+              void navigate(syncProviderNavigation(location, provider.id));
+            }}
+          >
+            {provider.name}
+          </CatalogNameButton>
+        ),
       },
       {
         key: "providerType",
@@ -388,7 +688,7 @@ const SyncPage = () => {
         ),
       },
     ],
-    [enabledOptions, providerDefs, providerTypeOptions, t],
+    [capture, enabledOptions, location, navigate, providerDefs, providerTypeOptions, qc, scopeKey, selected?.id, t],
   );
   const lookupStatus = providerLookupQuery.error instanceof ApiError ? providerLookupQuery.error.status : undefined;
   const lookupDenied = listDenied || lookupStatus === 401 || lookupStatus === 403;
@@ -397,12 +697,12 @@ const SyncPage = () => {
   const showInspector = selected || providerResolving || providerUnavailable;
 
   return (
-    <div className="flex min-w-0 flex-col gap-6">
+    <div ref={workspace} className={cn("flex min-w-0 flex-col gap-4", !stacked && "md:h-full")}>
       <PageChrome title={t("inventory.sync.title")} description={t("inventory.sync.description")}
         actions={
           canCreate ? (
-            <Button size="sm" className="h-9 text-sm gap-1" onClick={() => setShowAddDialog(true)}>
-              <Plus className="h-3 w-3" /> {t("inventory.sync.addProvider")}
+            <Button variant={selected ? "outline" : "default"} onClick={() => setShowAddDialog(true)}>
+              <Plus className="size-4" aria-hidden /> {t("inventory.sync.addProvider")}
             </Button>
           ) : undefined
         }
@@ -411,21 +711,18 @@ const SyncPage = () => {
       <SectionLinks label={t("inventory.sync.sectionsLabel")} activeValue="providers"
         items={syncSectionLinks(t, { providers: providerList?.total }, location, "providers", explicitProviderId ?? undefined)} />
 
-      <div className="flex min-w-0 flex-col items-start gap-6 md:flex-row">
+      <div className={cn("flex min-w-0 gap-4", stacked ? "flex-col" : "min-h-[320px] flex-1")}>
         <DataTable
           tableId="inventory.syncProviders"
-          className="max-h-[60vh] min-h-0 min-w-0 w-full flex-1"
+          className={cn("w-full", !stacked && "max-h-full flex-1 self-start")}
+          rowViewport={stacked ? "bounded" : undefined}
           columns={columns}
           data={providers}
           getRowKey={(provider) => provider.id}
           selectedRow={selected ?? null}
-          onRowClick={(provider, row) => {
-            rowTrigger.current = row;
-            qc.setQueryData(syncProviderQueryKey(provider.id, scopeKey), provider);
-            return navigate(syncProviderNavigation(location, provider.id));
-          }}
           loading={providersQuery.isPending}
-          error={providersQuery.isError ? t(listDenied ? "inventory.sync.sourceDetail.readForbidden" : "inventory.sync.loadFailed") : undefined}
+          error={providersQuery.isError}
+          errorDescription={t(listDenied ? "inventory.sync.sourceDetail.readForbidden" : "inventory.sync.loadFailed")}
           onRetry={listDenied ? undefined : () => providersQuery.refetch()}
           sortState={sanitizedSortState}
           onSortChange={(next: DataTableSortState | null) => updateTableUrl("sourceSort", next ? `${next.key}:${next.dir}` : "")}
@@ -448,15 +745,13 @@ const SyncPage = () => {
             <EmptyState
               icon={Plug}
               title={search || Object.keys(sanitizedColumnFilters).length ? t("noResults") : t("inventory.sync.noProvidersConfigured")}
-              actionLabel={canCreate && !search && !Object.keys(sanitizedColumnFilters).length ? t("inventory.sync.addProvider") : undefined}
-              onAction={() => setShowAddDialog(true)}
             />
           }
           toolbar={
             <SearchInput
               ref={filterInput}
               value={search}
-              onValueChange={(value) => updateTableUrl(SEARCH_SEED_PARAM, value, true, true)}
+              onValueChange={setSearch}
               placeholder={t("inventory.sync.searchProviders")}
               containerClassName="mr-auto"
             />
@@ -470,40 +765,48 @@ const SyncPage = () => {
             onResize={setPaneWidth}
             overlay={false}
             mobile={mobile}
+            stacked={stacked}
             outsideFilter={!!selected && !!explicitProviderId && !listedProvider && !!providerList}
             onClose={closeInspector}
-            onCloseAutoFocus={(event) => { event.preventDefault(); restoreInspectorFocus(); }}
+            onCloseAutoFocus={onCloseAutoFocus}
           >
-            <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border p-2">
-              {selected && <Button asChild variant="ghost" size="sm">
-                <Link to={syncSourceDetailHref(selected.id, "overview", location)}>{t("inventory.sync.sourceDetail.open")}</Link>
-              </Button>}
-              <Button variant="ghost" size="icon" className="ml-auto" aria-label={t("close")} onClick={closeInspector}>
+            <div className="@container/source-tools flex shrink-0 items-center gap-[4px] border-b border-border p-[8px]">
+              {selected && <>
+                <Hint content={t("inventory.sync.sourceDetail.open")}>
+                  <Button asChild variant="ghost" size="sm" className="min-w-0 px-[8px]">
+                    <Link to={syncSourceDetailHref(selected.id, "overview", location)} aria-label={t("inventory.sync.sourceDetail.open")}>
+                      <ArrowRight className="size-4 @min-[16rem]/source-tools:hidden" aria-hidden />
+                      <span className="@max-[16rem]/source-tools:hidden">{t("inventory.sync.sourceDetail.open")}</span>
+                    </Link>
+                  </Button>
+                </Hint>
+                <Button size="icon-sm" variant="ghost" className="ml-auto size-[44px] shrink-0" disabled={savingConfig}
+                  onClick={() => {
+                    if (listedProvider || !explicitProviderId) void providersQuery.refetch();
+                    else void providerLookupQuery.refetch();
+                  }} aria-label={t("refresh")}>
+                  <RefreshCw className="size-4" aria-hidden />
+                </Button>
+              </>}
+              <Button variant="ghost" size="icon-sm" className={cn("size-[44px] shrink-0", !selected && "ml-auto")} aria-label={t("close")} onClick={closeInspector}>
                 <X className="size-4" aria-hidden />
               </Button>
             </div>
-            <div className="flex min-h-0 min-w-0 flex-col overflow-y-auto p-3">
+            <div className="flex min-h-0 min-w-0 flex-col overflow-y-auto p-3 [overflow-wrap:anywhere]">
               {selected && selectedDef ? (
                 <ProviderInspector
-                  key={selected.id}
+                  key={`${selected.id}:${identity}`}
                   provider={selected}
                   def={selectedDef}
                   canUpdate={canUpdate}
                   canDelete={canDelete}
                   canExecute={canExecute}
-                  saving={updateMutation.isPending}
-                  running={runSyncMutation.isPending}
+                  saving={savingConfig || togglingIds.has(selected.id) || deletingProviderId === selected.id}
+                  running={runPending}
                   onSave={(config) => saveProviderConnection(selected.id, config)}
-                  onToggleEnabled={(enabled) => updateProviderLocal(selected.id, { enabled })}
+                  onToggleEnabled={(enabled) => updateProviderLocal(selected.id, enabled)}
                   onDelete={() => deleteProvider(selected.id)}
-                  onRefresh={() => {
-                    if (listedProvider || !explicitProviderId) void providersQuery.refetch();
-                    else void providerLookupQuery.refetch();
-                  }}
-                  onRunSync={(mappingRef) => runSyncMutation.mutate({
-                    providerId: selected.id,
-                    mappingRef,
-                  })}
+                  onRunSync={(mappingRef) => { void runSync(selected.id, mappingRef); }}
                 />
               ) : providerResolving ? <PageState kind="loading" /> : providerUnavailable && (
                 <PageState
@@ -521,41 +824,48 @@ const SyncPage = () => {
         )}
       </div>
 
-      <SyncProviderEditor open={showAddDialog} onOpenChange={setShowAddDialog} onAdd={addProvider} />
+      <SyncProviderEditor key={identity} open={showAddDialog}
+        onOpenChange={(next) => { if (next) setShowAddDialog(true); else cancelCreate(); }}
+        onAdd={addProvider} creating={creating} />
     </div>
   );
 };
 
 /* ── Provider Inspector ── */
-const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, saving, running, onSave, onToggleEnabled, onDelete, onRefresh, onRunSync }: {
+/**
+ * A principal change is a new owner: the session below is remounted with a new
+ * key, so its dialog, secret, pending operation and subscriptions cannot survive
+ * or revive under another identity.
+ */
+const SyncPage = () => {
+  const { userId, scopeKey } = usePermissions();
+  return <SyncPageSession key={`${userId ?? "anonymous"}@${scopeKey}`} />;
+};
+
+export default SyncPage;
+
+const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, saving, running, onSave, onToggleEnabled, onDelete, onRunSync }: {
   provider: SyncProvider; def: ProviderDef;
   canUpdate: boolean;
   canDelete: boolean;
   canExecute: boolean;
   saving: boolean;
   running: boolean;
-  onSave: (config: Record<string, string>) => Promise<unknown>;
+  onSave: (config: Record<string, unknown>) => Promise<unknown>;
   onToggleEnabled: (enabled: boolean) => void;
   onDelete: () => void;
-  onRefresh: () => void;
   onRunSync: (mappingRef: string) => void;
 }) => {
   const { t } = useTranslation();
-  const { scopeKey } = usePermissions();
+  const { can, scopeKey } = usePermissions();
   // Pending edits, seeded once per selected provider (the parent remounts this
   // inspector with `key={provider.id}`). Non-secret fields prefill from the wire
   // config; secret fields always start blank because the wire never returns the
   // stored value, and an unchanged blank must not overwrite it.
-  const [draft, setDraft] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const field of def.fields) {
-      if (!field.secret) initial[field.key] = provider.config[field.key] ?? "";
-    }
-    return initial;
-  });
+  const [draft, setDraft] = useState<Record<string, string>>(() => initialFieldDrafts(def, provider.config));
   const [secretDrafts, setSecretDrafts] = useState<Record<string, string>>({});
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
-  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [showErrors, setShowErrors] = useState(false);
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   // A sync job pins one immutable mapping configuration version. The picker
@@ -565,6 +875,7 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
   const mappingConfigsQuery = useQuery({
     queryKey: ["sync", "mapping-configurations", provider.id, scopeKey],
     queryFn: () => listMappingConfigurations({ provider_id: provider.id, limit: 200, offset: 0 }),
+    enabled: def.activationSupported !== false,
   });
   const mappingConfigs = mappingConfigsQuery.data?.items ?? [];
   // Only the supported job shape is runnable: an active config that pulls into
@@ -589,70 +900,78 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
   // Only meaningful edits become the PATCH body: a blank secret is omitted so
   // the backend merge keeps the stored write-only value, and an unchanged field
   // is omitted so an unrelated config key is never overwritten.
-  const buildPatch = (): Record<string, string> => {
-    const patch: Record<string, string> = {};
-    for (const field of def.fields) {
-      if (field.secret) {
-        const value = (secretDrafts[field.key] ?? "").trim();
-        if (value) patch[field.key] = value;
-      } else {
-        const value = draft[field.key] ?? "";
-        if (value !== (provider.config[field.key] ?? "")) patch[field.key] = value;
-      }
-    }
-    return patch;
+  const patch = providerConfigPatch(def, draft, secretDrafts, provider.config);
+  const hasChanges = Object.keys(patch).length > 0 || def.fields.some(field =>
+    field.type === "integer" && provider.config[field.key] !== undefined && !draft[field.key]?.trim());
+  const pendingSettings = hasChanges || saving;
+  const resetSettings = () => {
+    setDraft(initialFieldDrafts(def, provider.config));
+    setSecretDrafts({});
+    setRevealed({});
+    setShowErrors(false);
+    const first = def.fields[0];
+    if (first) inputRefs.current[first.key]?.focus();
   };
-  const patch = buildPatch();
-  const hasChanges = Object.keys(patch).length > 0;
+
+  // A trust-boundary change must carry a fresh token: the backend refuses a PVE
+  // base_url/token_identity change without one, and a TLS trust change is treated
+  // the same. A same-boundary edit may keep the stored secret blank.
+  const trustBoundaryChanged = (def.trustBoundaryKeys ?? []).some((key) => {
+    const field = def.fields.find((candidate) => candidate.key === key);
+    if (!field) return false;
+    if (field.type === "boolean") {
+      return (fieldWireValue(field, draft[key] ?? "") !== false) !== (provider.config[key] !== false);
+    }
+    const nextValue = fieldWireValue(field, draft[key] ?? "");
+    const storedValue = provider.config[key];
+    if (typeof nextValue === "number" || typeof storedValue === "number") return nextValue !== storedValue;
+    return (typeof nextValue === "string" ? nextValue : "") !== (typeof storedValue === "string" ? storedValue : "");
+  });
+  const requiresFreshSecret = trustBoundaryChanged && (secretDrafts.api_token ?? "").trim().length === 0;
 
   const validate = (): Record<string, string> => {
-    const next: Record<string, string> = {};
-    for (const field of def.fields) {
-      const value = field.secret
-        ? (secretDrafts[field.key] ?? "").trim()
-        : (draft[field.key] ?? "").trim();
-      // A required secret is satisfied by an already-stored value; a blank input
-      // means "keep it", not "clear it".
-      const required = field.required && !(field.secret && secretHasValue(field.key));
-      if (required && !value) next[field.key] = t("required");
-    }
+    const next = validateProviderDrafts(def, draft, t, {
+      stored: provider.config,
+      secrets: secretDrafts,
+      secretStored: secretHasValue,
+    });
+    if (requiresFreshSecret) next.api_token ??= t("inventory.sync.freshTokenRequired");
     return next;
   };
 
+  const errors: Record<string, string> = showErrors ? validate() : {};
   const handleSave = async () => {
+    if (!hasChanges || saving) return;
     const nextErrors = validate();
-    setErrors(nextErrors);
+    setShowErrors(true);
     const firstInvalid = def.fields.find((field) => nextErrors[field.key]);
     if (firstInvalid) {
       inputRefs.current[firstInvalid.key]?.focus();
       return;
     }
-    if (!hasChanges) return;
     try {
       await onSave(patch);
-      // The stored secret now has a value; drop the entered one from state.
+      setShowErrors(false);
       setSecretDrafts({});
+      setRevealed({});
     } catch {
       // The parent mutation reports the failure through a toast.
     }
   };
-
-  const visibleEntities = def.remoteEntities.slice(0, 8);
-  const hiddenEntityCount = Math.max(0, def.remoteEntities.length - visibleEntities.length);
 
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <ProviderHeaderCard
         provider={provider}
         def={def}
-        canUpdate={canUpdate}
+        canUpdate={canUpdate && def.activationSupported !== false}
         saving={saving}
         onToggleEnabled={onToggleEnabled}
       />
 
       <SourcePrincipalPanel key={scopeKey} providerId={provider.id} />
 
-      <FormSection title={t("inventory.sync.connectionSettings")} description={t("inventory.sync.connectionSettingsDescription")}>
+      <FormSection title={t("inventory.sync.connectionSettings")} contentClassName="space-y-3 pt-0">
         <div className="flex flex-col gap-3">
           {def.fields.map((field) => {
             const inputId = `sync-provider-field-${provider.id}-${field.key}`;
@@ -664,11 +983,12 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
                 errorId={errorId}
                 field={field}
                 error={errors[field.key]}
-                canUpdate={canUpdate}
+                canUpdate={canUpdate && !saving}
                 draftValue={draft[field.key] ?? ""}
                 secretValue={secretDrafts[field.key] ?? ""}
                 revealed={revealed[field.key] ?? false}
                 hasStoredSecret={field.secret === true && secretHasValue(field.key)}
+                replaceSecret={field.key === "api_token" && trustBoundaryChanged}
                 onDraftChange={(value) => setDraft((prev) => ({ ...prev, [field.key]: value }))}
                 onSecretChange={(value) => setSecretDrafts((prev) => ({ ...prev, [field.key]: value }))}
                 onToggleReveal={() => setRevealed((prev) => ({ ...prev, [field.key]: !prev[field.key] }))}
@@ -677,56 +997,41 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
             );
           })}
         </div>
-        <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2">
-          {canUpdate && (
-            <Button
-              type="button"
-              size="sm"
-              className="h-9 min-w-[7rem] flex-1 gap-1.5 text-sm"
-              disabled={saving || !hasChanges}
-              onClick={handleSave}
-            >
-              {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              {t("save")}
-            </Button>
-          )}
-          {canExecute && <SyncConnectionCheck key={scopeKey} providerId={provider.id} canExecute={canExecute} />}
-          <Button size="icon" variant="outline" className="size-9" onClick={onRefresh} aria-label={t("refresh")}>
-            <RefreshCw className="h-3.5 w-3.5" />
+        {canUpdate && <div className="flex flex-wrap items-center gap-2">
+          {hasChanges && <Button type="button" size="sm" variant="outline" disabled={saving} onClick={resetSettings}>
+            {t("inventory.sync.revertSettings")}
+          </Button>}
+          <Button type="button" size="sm" variant={hasChanges ? "default" : "outline"}
+            disabled={saving || !hasChanges} onClick={handleSave}>
+            {saving && <Loader2 className="size-4 animate-spin" aria-hidden />}
+            {t("save")}
           </Button>
-        </div>
+        </div>}
+        {canExecute && <SyncConnectionCheck key={`${scopeKey}:${saving}`} provider={provider} canExecute={canExecute}
+          blockedReason={pendingSettings ? t("inventory.sync.pendingSettings") : undefined} />}
       </FormSection>
 
-      <RunSyncCard
-        providerId={provider.id}
-        canExecute={canExecute}
-        mappingConfigsPending={mappingConfigsQuery.isPending}
-        mappingConfigsError={mappingConfigsQuery.isError}
-        onRetryMappingConfigs={() => { void mappingConfigsQuery.refetch(); }}
-        mappingConfigsEmpty={mappingConfigs.length === 0}
-        mappingItems={mappingItems}
-        mappingRef={mappingRef}
-        onMappingRefChange={setMappingRef}
-        hasSelectedMapping={selectedMapping != null}
-        selectedMappingRunnable={selectedMappingRunnable}
-        hasRunnableMapping={hasRunnableMapping}
-        running={running}
-        onRunSync={onRunSync}
-      />
+      {def.activationSupported !== false && (
+        <RunSyncCard
+          providerId={provider.id}
+          canExecute={canExecute}
+          mappingConfigsPending={mappingConfigsQuery.isPending}
+          mappingConfigsError={mappingConfigsQuery.isError}
+          onRetryMappingConfigs={() => { void mappingConfigsQuery.refetch(); }}
+          mappingConfigsEmpty={mappingConfigs.length === 0}
+          mappingItems={mappingItems}
+          mappingRef={mappingRef}
+          onMappingRefChange={setMappingRef}
+          selectedMappingRunnable={selectedMappingRunnable}
+          pendingSettings={pendingSettings}
+          hasRunnableMapping={hasRunnableMapping}
+          running={running}
+          onRunSync={onRunSync}
+        />
+      )}
 
       <FormSection title={t("inventory.sync.sourceEntities")} description={t("inventory.sync.sourceEntitiesDescription")}>
-        <div className="flex flex-wrap gap-1.5">
-          {visibleEntities.map((entity) => (
-            <span key={entity} className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
-              {entity}
-            </span>
-          ))}
-          {hiddenEntityCount > 0 ? (
-            <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
-              {t("inventory.sync.moreEntities", { count: hiddenEntityCount })}
-            </span>
-          ) : null}
-        </div>
+        <SourceEntitiesSection providerId={provider.id} canRead={can("READ", "INVENTORY")} />
       </FormSection>
 
       {canDelete && (
@@ -739,6 +1044,62 @@ const ProviderInspector = ({ provider, def, canUpdate, canDelete, canExecute, sa
     </div>
   );
 };
+
+/* ── Declared source entities ── */
+const SOURCE_ENTITIES_VISIBLE = 8;
+
+/**
+ * What the opened source declares, from the provider's own catalogue.
+ *
+ * Exactly one read for the selected provider; nothing is fetched for providers
+ * that are not open. A refusal, an unknown coverage or an empty declaration is
+ * shown as that, never replaced by a local list, count or sample.
+ */
+function SourceEntitiesSection({ providerId, canRead }: { providerId: string; canRead: boolean }) {
+  const { t } = useTranslation();
+  const { scopeKey } = usePermissions();
+  const query = useQuery({
+    // One owner for the catalogue identity: provider, direction and the
+    // authorization revision. A different principal never reads this entry.
+    queryKey: sourceCatalogueQueryKey(providerId, "pull", scopeKey),
+    queryFn: () => getSourceCatalogue(providerId, "pull"),
+    enabled: canRead,
+    retry: false,
+  });
+  if (!canRead) return <p role="status">{t("inventory.sync.sourceEntitiesForbidden")}</p>;
+  if (query.isPending) return <p role="status">{t("inventory.sync.sourceEntitiesLoading")}</p>;
+  if (query.isError) {
+    const denied = query.error instanceof ApiError && (query.error.status === 401 || query.error.status === 403);
+    return <p role="alert">{t(denied ? "inventory.sync.sourceEntitiesForbidden" : "inventory.sync.sourceEntitiesUnavailable")}</p>;
+  }
+  const entities = [...new Set(query.data.resources.map((resource) => resource.entity))];
+  if (entities.length === 0) return <p role="status">{t("inventory.sync.sourceEntitiesUnknown")}</p>;
+  const visible = entities.slice(0, SOURCE_ENTITIES_VISIBLE);
+  const hidden = entities.length - visible.length;
+  const noReadOperations = query.data.capabilities.every((capability) => capability.operations.length === 0);
+  return (
+    <>
+      <div className="flex flex-wrap gap-1.5">
+        {visible.map((entity) => (
+          <span key={entity} className="rounded border border-border bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+            {entity}
+          </span>
+        ))}
+        {hidden > 0 ? (
+          <span className="rounded border border-border bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+            {t("inventory.sync.moreEntities", { count: hidden })}
+          </span>
+        ) : null}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        {t("inventory.sync.sourceEntitiesCoverage", { coverage: t(`inventory.sync.sourceCoverage.${query.data.coverage}`) })}
+      </p>
+      {noReadOperations ? (
+        <p className="text-xs text-muted-foreground">{t("inventory.sync.sourceEntitiesNoReadOperations")}</p>
+      ) : null}
+    </>
+  );
+}
 
 function SourcePrincipalPanel({ providerId }: { providerId: string }) {
   const { t } = useTranslation();
@@ -755,16 +1116,48 @@ function SourcePrincipalPanel({ providerId }: { providerId: string }) {
     enabled,
     retry: false,
   });
-  const mutation = useMutation({
-    mutationFn: (status: SourceServicePrincipal["status"]) => updateSourcePrincipal(providerId, { status }),
-    onMutate: () => qc.cancelQueries({ queryKey, exact: true }),
-    onSuccess: (data) => { qc.setQueryData(queryKey, data); },
-    onError: (error) => {
+  // The principal write belongs to this panel instance: a late response after
+  // unmount or a principal change writes nothing and reports nothing.
+  const aliveRef = useRef(true);
+  const inFlight = useRef(new Set<AbortController>());
+  useEffect(() => {
+    aliveRef.current = true;
+    const controllers = inFlight.current;
+    return () => {
+      aliveRef.current = false;
+      for (const controller of controllers) controller.abort();
+      controllers.clear();
+    };
+  }, []);
+  const [busy, setBusy] = useState(false);
+  const [updateFailed, setUpdateFailed] = useState(false);
+  const principalOperation = useRef<{ revoked: boolean } | null>(null);
+  const changeStatus = async (next: SourceServicePrincipal["status"]) => {
+    const operation = { revoked: false };
+    principalOperation.current = operation;
+    const controller = new AbortController();
+    inFlight.current.add(controller);
+    setBusy(true);
+    setUpdateFailed(false);
+    void qc.cancelQueries({ queryKey, exact: true });
+    try {
+      const data = await updateSourcePrincipal(providerId, { status: next }, controller.signal);
+      if (!aliveRef.current) return;
+      qc.setQueryData(queryKey, data);
+    } catch (error) {
+      if (!aliveRef.current) return;
+      setUpdateFailed(true);
       if (error instanceof ApiError && [403, 404, 409].includes(error.status)) {
         void qc.invalidateQueries({ queryKey, exact: true });
       }
-    },
-  });
+    } finally {
+      inFlight.current.delete(controller);
+      if (principalOperation.current === operation) {
+        principalOperation.current = null;
+        if (aliveRef.current) setBusy(false);
+      }
+    }
+  };
   if (!enabled) return null;
   const principal = query.isError ? undefined : query.data;
   const denied = query.error instanceof ApiError && query.error.status === 403;
@@ -773,6 +1166,7 @@ function SourcePrincipalPanel({ providerId }: { providerId: string }) {
     <FormSection
       title={t("inventory.sync.principalTitle")}
       description={t("inventory.sync.principalDescription")}
+      contentClassName="flex flex-col items-start gap-2 pt-0"
       action={status && (
         <span aria-live="polite">
           <StatusChip
@@ -786,20 +1180,23 @@ function SourcePrincipalPanel({ providerId }: { providerId: string }) {
         <p role="alert">{t(denied ? "inventory.sync.principalDenied" : "inventory.sync.principalLoadFailed")}</p>
       ) : principal && (
         <>
-          <DefinitionGrid singleColumn fields={[
-            { label: t("inventory.sync.principalId"), value: principal.service_principal_id },
-            { label: t("inventory.sync.principalDomain"), value: principal.domain_id },
-          ]} />
+          <details className="max-w-full text-sm">
+            <summary className="cursor-pointer py-2 max-md:min-h-[44px]">{t("inventory.sync.principalIds")}</summary>
+            <DefinitionGrid singleColumn fields={[
+              { label: t("inventory.sync.principalId"), value: principal.service_principal_id },
+              { label: t("inventory.sync.principalDomain"), value: principal.domain_id },
+            ]} />
+          </details>
           {surfaceAccess.accessRules(permissions) && <Link className="text-sm text-primary underline" to={ACCESS_CONTROL_ROUTE}>{t("inventory.sync.principalPolicies")}</Link>}
           {principal.can_update && status !== "revoked" && (
             <div className="flex flex-wrap gap-2">
-              <Button type="button" size="lg" variant="outline" disabled={mutation.isPending} onClick={() => mutation.mutate(status === "active" ? "disabled" : "active")}>
+              <Button type="button" size="lg" variant="outline" disabled={busy} onClick={() => { void changeStatus(status === "active" ? "disabled" : "active"); }}>
                 {t(status === "active" ? "inventory.sync.principalPause" : "inventory.sync.principalResume")}
               </Button>
-              <Button ref={revokeButton} type="button" size="lg" variant="destructive" disabled={mutation.isPending} onClick={() => setConfirmOpen(true)}>{t("inventory.sync.principalRevoke")}</Button>
+              <Button ref={revokeButton} type="button" size="lg" variant="destructive" disabled={busy} onClick={() => setConfirmOpen(true)}>{t("inventory.sync.principalRevoke")}</Button>
             </div>
           )}
-          {mutation.isError && <p role="alert">{t("inventory.sync.principalUpdateFailed")}</p>}
+          {updateFailed && <p role="alert">{t("inventory.sync.principalUpdateFailed")}</p>}
           <ConfirmDeleteDialog open={confirmOpen} onOpenChange={setConfirmOpen}
             title={t("inventory.sync.principalRevokeTitle")} description={t("inventory.sync.principalRevokeDescription")}
             cancelLabel={t("cancel")} confirmLabel={t("inventory.sync.principalRevoke")}
@@ -809,7 +1206,7 @@ function SourcePrincipalPanel({ providerId }: { providerId: string }) {
                 revokeButton.current.focus();
               }
             }}
-            confirmProps={{ onClick: () => mutation.mutate("revoked"), disabled: mutation.isPending }} />
+            confirmProps={{ onClick: () => { void changeStatus("revoked"); }, disabled: busy }} />
         </>
       )}
     </FormSection>
@@ -832,39 +1229,21 @@ const ProviderHeaderCard = ({
 }) => {
   const { t } = useTranslation();
   return (
-    <FormSection title={t("inventory.sync.inspectorTitle")}>
-      <div className="flex flex-col gap-4">
-        <div className="flex items-start gap-3">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-border bg-primary/10">
-            <def.icon className={cn("h-5 w-5", def.color)} />
-          </div>
-          <div className="min-w-0 flex-1">
-            <h3 className="truncate text-sm font-semibold leading-tight text-foreground">
-              {provider.name}
-            </h3>
-            <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-muted-foreground">
-              {def.description}
-            </p>
-          </div>
-          <EnabledBadge enabled={provider.enabled} />
+    <FormSection title={t("inventory.sync.inspectorTitle")} contentClassName="pt-0">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="min-w-0">
+          <h3 className="text-sm font-medium">{provider.name}</h3>
+          <p className="text-xs text-muted-foreground">{def.name}</p>
         </div>
-
-        <DefinitionGrid fields={[
-          { label: t("inventory.sync.providerType"), value: def.name },
-          { label: t("enabled"), value: (
-              <div className="flex items-center justify-between gap-2">
-                <span>{provider.enabled ? t("enabled") : t("disabled")}</span>
-                {canUpdate && (
-                  <Switch
-                    checked={provider.enabled}
-                    disabled={saving}
-                    onCheckedChange={onToggleEnabled}
-                    aria-label={t("inventory.sync.toggleProvider")}
-                  />
-                )}
-              </div>
-            ) },
-        ]} />
+        <div className="flex flex-wrap items-center gap-2 text-sm">
+          <span>{provider.enabled ? t("enabled") : t("disabled")}</span>
+          {canUpdate && <Switch
+            checked={provider.enabled}
+            disabled={saving}
+            onCheckedChange={onToggleEnabled}
+            aria-label={t("inventory.sync.toggleProvider")}
+          />}
+        </div>
       </div>
     </FormSection>
   );
@@ -898,14 +1277,14 @@ const ProviderSecretInput = ({
         id={inputId}
         ref={inputRef}
         type={revealed ? "text" : "password"}
-        className="h-9 min-w-0 flex-1 border-border text-sm"
+        className="h-9 min-w-0 flex-1 text-sm"
         value={secretValue}
         onChange={(e) => onSecretChange(e.target.value)}
-        placeholder={hasStoredSecret ? t("inventory.sync.secretKeepPlaceholder") : field.placeholder}
+        placeholder={hasStoredSecret ? undefined : field.placeholder}
         autoComplete="new-password"
         readOnly={!canUpdate}
         aria-invalid={error ? true : undefined}
-        aria-describedby={error ? errorId : undefined}
+        aria-describedby={error ? errorId : `${inputId}-hint`}
       />
       {secretValue.length > 0 && (
         <Button
@@ -934,17 +1313,22 @@ const ProviderConfigField = ({
   secretValue,
   revealed,
   hasStoredSecret,
+  replaceSecret,
   onDraftChange,
   onSecretChange,
   onToggleReveal,
   inputRef,
-}: ProviderConfigFieldProps) => {
+}: ProviderConfigFieldProps & { replaceSecret: boolean }) => {
   const { t } = useTranslation();
+  if (!field.secret && field.type === "boolean") {
+    return <SwitchRow label={field.label} checked={draftValue !== "false"} disabled={!canUpdate}
+      onCheckedChange={checked => onDraftChange(String(checked))} />;
+  }
   return (
     <FormField
       label={field.label}
       htmlFor={inputId}
-      required={field.required}
+      required={field.required && (!hasStoredSecret || replaceSecret)}
     >
       {field.secret ? (
         <ProviderSecretInput
@@ -957,8 +1341,9 @@ const ProviderConfigField = ({
         <Input
           id={inputId}
           ref={inputRef}
-          type={field.inputType ?? "text"}
-          className="h-9 border-border text-sm"
+          type={field.type === "url" ? "url" : "text"}
+          inputMode={field.type === "integer" ? "numeric" : undefined}
+          className="h-9 text-sm"
           value={draftValue}
           onChange={(e) => onDraftChange(e.target.value)}
           placeholder={field.placeholder}
@@ -968,9 +1353,11 @@ const ProviderConfigField = ({
           aria-describedby={error ? errorId : undefined}
         />
       )}
-      {field.secret && (
-        <p className="text-xs leading-4 text-muted-foreground">
-          {hasStoredSecret ? t("inventory.sync.secretHasValue") : t("inventory.sync.secretMissing")}
+      {field.secret && !error && (
+        <p id={`${inputId}-hint`} className="text-xs leading-4 text-muted-foreground">
+          {replaceSecret ? t("inventory.sync.freshTokenRequired") : hasStoredSecret
+            ? t(canUpdate ? "inventory.sync.secretKeepHint" : "inventory.sync.secretHasValue")
+            : t("inventory.sync.secretMissing")}
         </p>
       )}
       {error && (
@@ -981,29 +1368,6 @@ const ProviderConfigField = ({
 };
 
 /* ── Run Sync ── */
-const MappingRefHint = ({
-  hasRunnableMapping,
-  hasSelectedMapping,
-  mappingRef,
-}: {
-  hasRunnableMapping: boolean;
-  hasSelectedMapping: boolean;
-  mappingRef: string;
-}) => {
-  const { t } = useTranslation();
-  if (!hasRunnableMapping) {
-    return <p className="text-xs text-muted-foreground">{t("inventory.sync.runnableConfigurationRequired")}</p>;
-  }
-  if (hasSelectedMapping) {
-    return (
-      <p className="text-xs text-muted-foreground">
-        {t("inventory.sync.mappingRefHelp", { ref: mappingRef })}
-      </p>
-    );
-  }
-  return null;
-};
-
 const LatestJobPanel = ({ providerId }: { providerId: string }) => {
   const { t } = useTranslation();
   const location = useLocation();
@@ -1036,8 +1400,8 @@ const RunSyncCard = ({
   mappingItems,
   mappingRef,
   onMappingRefChange,
-  hasSelectedMapping,
   selectedMappingRunnable,
+  pendingSettings,
   hasRunnableMapping,
   running,
   onRunSync,
@@ -1051,14 +1415,16 @@ const RunSyncCard = ({
   mappingItems: SearchableSelectOption[];
   mappingRef: string;
   onMappingRefChange: (value: string) => void;
-  hasSelectedMapping: boolean;
   selectedMappingRunnable: boolean;
+  pendingSettings: boolean;
   hasRunnableMapping: boolean;
   running: boolean;
   onRunSync: (mappingRef: string) => void;
 }) => {
   const { t } = useTranslation();
   const { can } = usePermissions();
+  const runHint = !hasRunnableMapping ? t("inventory.sync.runnableConfigurationRequired")
+    : pendingSettings && selectedMappingRunnable ? t("inventory.sync.runAfterSaving") : null;
   let content: React.ReactNode;
   if (!canExecute) {
     content = null;
@@ -1109,26 +1475,28 @@ const RunSyncCard = ({
             emptyText={t("inventory.sync.noMappingConfigurations")}
           />
         </div>
+        {runHint && <p id={`sync-pending-${providerId}`} className="text-sm text-muted-foreground">{runHint}</p>}
         <Button
           size="sm"
-          className="h-9 w-fit gap-1.5 text-sm"
-          disabled={!selectedMappingRunnable || running}
-          onClick={() => { if (selectedMappingRunnable) onRunSync(mappingRef); }}
+          variant={selectedMappingRunnable && !pendingSettings ? "default" : "outline"}
+          className="w-fit"
+          disabled={!selectedMappingRunnable || pendingSettings || running}
+          aria-describedby={runHint ? `sync-pending-${providerId}` : undefined}
+          onClick={() => { if (selectedMappingRunnable && !pendingSettings && !running) onRunSync(mappingRef); }}
         >
           {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
           {t("inventory.sync.syncNow")}
         </Button>
-        <MappingRefHint
-          hasRunnableMapping={hasRunnableMapping}
-          hasSelectedMapping={hasSelectedMapping}
-          mappingRef={mappingRef}
-        />
+        {selectedMappingRunnable && <details className="text-xs text-muted-foreground">
+          <summary className="w-fit cursor-pointer py-2 max-md:min-h-[44px]">{t("inventory.sync.mappingRefHelp")}</summary>
+          <code className="select-all hyphens-none">{mappingRef}</code>
+        </details>}
       </div>
     );
   }
 
   return (
-    <FormSection title={t("inventory.sync.runSync")} description={t("inventory.sync.runSyncDescription")}>
+    <FormSection title={t("inventory.sync.runSync")} contentClassName="space-y-3 pt-0">
       {content}
       <LatestJobPanel providerId={providerId} />
     </FormSection>
@@ -1136,20 +1504,52 @@ const RunSyncCard = ({
 };
 
 /* ── Add Provider Editor ── */
-const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
+const SyncProviderEditor = ({ open, onOpenChange, onAdd, creating }: {
   open: boolean; onOpenChange: (v: boolean) => void;
-  onAdd: (providerId: string, name: string, config: Record<string, string>) => void;
+  onAdd: (providerId: string, name: string, config: Record<string, unknown>, enabled: boolean) => Promise<boolean>;
+  creating: boolean;
 }) => {
   const { t } = useTranslation();
   const providerDefs = useProviders();
   const [step, setStep] = useState<"select" | "configure">("select");
   const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
   const [name, setName] = useState("");
-  const [config, setConfig] = useState<Record<string, string>>({});
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({});
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
 
   const def = providerDefs.find(d => d.id === selectedProvider);
-  const reset = () => { setStep("select"); setSelectedProvider(null); setName(""); setConfig({}); };
+  const reset = () => {
+    setStep("select"); setSelectedProvider(null); setName("");
+    setDraft({}); setSecrets({}); setShowSecrets({}); setErrors({});
+  };
+  const choose = (provider: ProviderDef) => {
+    setSelectedProvider(provider.id);
+    setStep("configure");
+    setName(`${provider.name} ${t("inventory.sync.instanceSuffix")}`);
+    // Start from the definition's defaults: TLS verification stays on unless the
+    // operator turns it off, and no wire value is invented for connection data.
+    setDraft(initialFieldDrafts(provider, {}));
+    setSecrets({});
+    setErrors({});
+  };
+  const submit = async () => {
+    if (!def || creating) return;
+    const nextErrors = validateProviderDrafts(def, draft, t, { secrets });
+    setErrors(nextErrors);
+    const firstInvalid = def.fields.find(field => nextErrors[field.key]);
+    if (firstInvalid) {
+      inputRefs.current[firstInvalid.key]?.focus();
+      return;
+    }
+    // The plaintext lives only in this form until the request settles. On
+    // success the whole draft (including the secret) is dropped; on failure it
+    // stays so the operator can correct and resubmit.
+    const created = await onAdd(def.id, name.trim(), providerConfigFromDrafts(def, draft, secrets), !def.createDisabled);
+    if (created) reset();
+  };
 
   return (
     <EntityEditorHost
@@ -1168,19 +1568,20 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
           <div className="flex-1" />
           <Button data-editor-cancel variant="outline" size="sm" className="h-9 text-sm" onClick={() => { reset(); onOpenChange(false); }}>{t("cancel")}</Button>
           {step === "configure" && (
-            <Button size="sm" className="h-9 text-sm gap-1" disabled={!name.trim()}
-              onClick={() => { onAdd(selectedProvider!, name, config); reset(); }}>
-              <Plus className="h-3 w-3" /> {t("inventory.sync.addProvider")}
+            <Button size="sm" className="h-9 text-sm gap-1" disabled={!name.trim() || creating}
+              onClick={() => { void submit(); }}>
+              {creating ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
+              {t("inventory.sync.addProvider")}
             </Button>
           )}
         </>
       }
     >
       <div className="min-w-0">
-      {step === "select" ? (
+        {step === "select" ? (
           <div className="grid gap-2">
             {providerDefs.map(p => (
-              <Button variant="ghost" type="button" key={p.id} onClick={() => { setSelectedProvider(p.id); setStep("configure"); setName(`${p.name} ${t("inventory.sync.instanceSuffix")}`); }}
+              <Button variant="ghost" type="button" key={p.id} onClick={() => choose(p)}
                 className="h-auto w-full justify-start gap-3 whitespace-normal rounded-lg border border-border p-3 text-left transition-colors hover:border-primary hover:bg-accent group">
                 <div className="size-10 shrink-0 rounded-lg surface-inset flex items-center justify-center">
                   <p.icon className={cn("h-5 w-5", p.color)} />
@@ -1199,13 +1600,20 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
               <Input id="sync-provider-new-name" className="h-9 text-sm border-border" value={name} onChange={e => setName(e.target.value)} autoComplete="off" />
             </FormField>
             {def.fields.map(f => {
+              if (!f.secret && f.type === "boolean") {
+                return <SwitchRow key={f.key} label={f.label} checked={(draft[f.key] ?? f.defaultValue) !== "false"}
+                  onCheckedChange={checked => setDraft(p => ({ ...p, [f.key]: String(checked) }))} />;
+              }
               const inputId = `sync-provider-new-${f.key}`;
+              const errorId = `${inputId}-error`;
               return (
                 <FormField key={f.key} label={f.label} htmlFor={inputId} required={f.required}>
                   {f.secret ? (
                     <div className="flex gap-1">
                       <Input id={inputId} type={showSecrets[f.key] ? "text" : "password"} className="h-9 text-sm flex-1 border-border"
-                        value={config[f.key] ?? ""} onChange={e => setConfig(p => ({ ...p, [f.key]: e.target.value }))} placeholder={f.placeholder} autoComplete="new-password" />
+                        value={secrets[f.key] ?? ""} onChange={e => setSecrets(p => ({ ...p, [f.key]: e.target.value }))}
+                        placeholder={f.placeholder} autoComplete="new-password"
+                        aria-invalid={errors[f.key] ? true : undefined} aria-describedby={errors[f.key] ? errorId : undefined} />
                       <Button
                         variant="outline"
                         size="icon"
@@ -1218,9 +1626,17 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
                       </Button>
                     </div>
                   ) : (
-                    <Input id={inputId} type={f.inputType ?? "text"} className="h-9 text-sm border-border" value={config[f.key] ?? ""}
-                      onChange={e => setConfig(p => ({ ...p, [f.key]: e.target.value }))} placeholder={f.placeholder} autoComplete="off" />
+                    <Input id={inputId} ref={(node) => { inputRefs.current[f.key] = node; }}
+                      type={f.type === "url" ? "url" : "text"}
+                      inputMode={f.type === "integer" ? "numeric" : undefined}
+                      className="h-9 text-sm border-border" value={draft[f.key] ?? ""}
+                      onChange={e => setDraft(p => ({ ...p, [f.key]: e.target.value }))} placeholder={f.placeholder} autoComplete="off"
+                      aria-invalid={errors[f.key] ? true : undefined} aria-describedby={errors[f.key] ? errorId : undefined} />
                   )}
+                  {f.pairWith && !errors[f.key] ? (
+                    <p className="text-xs leading-4 text-muted-foreground">{t("inventory.sync.preflightHint")}</p>
+                  ) : null}
+                  {errors[f.key] ? <p id={errorId} className="text-xs text-destructive">{errors[f.key]}</p> : null}
                 </FormField>
               );
             })}
@@ -1230,22 +1646,3 @@ const SyncProviderEditor = ({ open, onOpenChange, onAdd }: {
     </EntityEditorHost>
   );
 };
-
-/* ── Shared ── */
-// The only provider state the API returns is `is_enabled`. There is no
-// transport status until the backend last-job API exists, so the inspector
-// shows the truthful configured state instead of a fabricated one.
-const EnabledBadge = ({ enabled }: { enabled: boolean }) => {
-  const { t } = useTranslation();
-  return (
-    <div className="flex items-center gap-1.5">
-      <span
-        aria-hidden="true"
-        className={cn("h-1.5 w-1.5 rounded-full", enabled ? "bg-status-positive" : "bg-muted-foreground/50")}
-      />
-      <span className="text-xs text-muted-foreground">{enabled ? t("enabled") : t("disabled")}</span>
-    </div>
-  );
-};
-
-export default SyncPage;

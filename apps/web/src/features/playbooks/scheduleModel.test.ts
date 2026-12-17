@@ -14,6 +14,7 @@ describe("schedule draft validation", () => {
     const form = { ...emptyScheduleForm(), name: "Nightly", jobTemplateId: "job", targetsJson: '[{"hostname":"node","target_id":"11111111-1111-4111-8111-111111111111"}]' };
     expect(validateScheduleDraft(form)).toEqual([]);
     expect(validateScheduleDraft({ ...form, jobTemplateId: "", timezone: "Not/AZone", cronExpression: "* *" })).toHaveLength(1);
+    expect(validateScheduleDraft({ ...form, name: "   " })).toEqual(["name"]);
   });
 
   it("reports an invalid target selection as its own draft error", () => {

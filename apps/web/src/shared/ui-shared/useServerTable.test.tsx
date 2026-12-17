@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useServerTable, type ServerTableListParams } from "./useServerTable";
+import type { TableSnapshot } from "./tableState";
 import type { Paginated } from "@/shared/api/types";
 
 interface Item {
@@ -241,11 +242,13 @@ describe("useServerTable", () => {
   });
 });
 
-function SeedHarness() {
+function SeedHarness({ initialState }: { initialState?: TableSnapshot }) {
   const table = useServerTable<Item, ItemParams>({
     listFn: mocks.listFn,
     queryKey: ["seeded-items"],
     sortKeys: ["name"],
+    filterColumns: [{ colKey: "status", param: "status", serialize: values => values.join(",") }],
+    initialState,
   });
   const location = useLocation();
   const navigate = useNavigate();
@@ -270,12 +273,12 @@ function SeedHarness() {
   );
 }
 
-function renderSeeded(initialEntry: string) {
+function renderSeeded(initialEntry: string, initialState?: TableSnapshot) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[initialEntry]}>
-        <SeedHarness />
+        <SeedHarness initialState={initialState} />
       </MemoryRouter>
     </QueryClientProvider>,
   );
@@ -299,6 +302,22 @@ describe("useServerTable search seed", () => {
       ),
     );
     expect(screen.getByLabelText("seed search")).toHaveValue("Ops Admin");
+  });
+
+  it("uses the restored page and query instead of replaying the old seed, then accepts a new seed", async () => {
+    renderSeeded("?search=Original", {
+      page: 2, search: "Edited", sort: { key: "name", dir: "desc" },
+      columnFilters: { status: ["active"], unknown: ["ignored"] },
+    });
+    await waitFor(() => expect(mocks.listFn).toHaveBeenCalledTimes(1));
+    expect(mocks.listFn).toHaveBeenCalledWith({
+      search: "Edited", sort: "name", order: "desc", status: "active", limit: 25, offset: 50,
+    });
+    expect(screen.getByLabelText("seed search")).toHaveValue("Edited");
+    fireEvent.click(screen.getByRole("button", { name: "seed next" }));
+    await waitFor(() => expect(mocks.listFn).toHaveBeenLastCalledWith({
+      search: "Other team", sort: "name", order: "desc", status: "active", limit: 25, offset: 0,
+    }));
   });
 
   it("re-applies a changed seed at page 0 and keeps the other URL parameters", async () => {

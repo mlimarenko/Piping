@@ -9,7 +9,7 @@
  * their foregrounds, focus rings and sidebar selection.
  * Neutral surfaces/text and the semantic status colors (ok/warn/err/info) are
  * intentionally left untouched: a brand color must not turn "error" red into
- * the brand hue. The base design tokens live in `src/index.css` as HSL-channel
+ * the brand hue. The base design tokens live in `theme.css` as HSL-channel
  * triplets consumed via `hsl(var(--token))`, so an override is just a new
  * triplet string under the right theme selector.
  */
@@ -41,7 +41,7 @@ export const PALETTE_PRESETS: readonly PalettePreset[] = [
   { id: "cyan", label: "Cyan", base: { h: 190, s: 85, l: 47 } },
 ] as const;
 
-/** Initial color-picker and stock favicon base; stock UI tokens belong to index.css. */
+/** Initial color-picker and stock favicon base; stock UI tokens belong to theme.css. */
 export const DEFAULT_BASE: Hsl = PALETTE_PRESETS[0]!.base;
 
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
@@ -124,7 +124,7 @@ const renderVars = (vars: Record<string, string>): string =>
     .map(([k, v]) => `  ${k}: ${v};`)
     .join("\n");
 
-/** Match index.css: light tokens on the root, dark tokens only with .dark. */
+/** Match theme.css: light tokens on the root, dark tokens only with .dark. */
 export function paletteToCss(palette: DerivedPalette): string {
   return [
     ":root {\n" + renderVars(palette.light) + "\n}",
@@ -135,7 +135,7 @@ export function paletteToCss(palette: DerivedPalette): string {
 /**
  * Apply a derived palette by injecting (or updating) a single `<style>` element
  * in the document head. Idempotent — call again to replace. Pass `null` to
- * remove the override and fall back to the stock `index.css` tokens.
+ * remove the override and restore the stock tokens.
  */
 export function applyPalette(palette: DerivedPalette | null): void {
   if (typeof document === "undefined") return;

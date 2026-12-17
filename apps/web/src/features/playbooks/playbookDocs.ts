@@ -3,6 +3,7 @@ import type { PlaybooksTab } from "./playbookNavigation";
 
 /** The documentation page that describes each automation tab. */
 export const PLAYBOOK_TAB_DOCS: Record<PlaybooksTab, { slug: AutomationDocSlug; hash?: AutomationDocHash }> = {
+  catalog: { slug: "automation" },
   projects: { slug: "repositories" },
   "job-templates": { slug: "jobs-and-runs" },
   runs: { slug: "jobs-and-runs", hash: "results" },
@@ -10,6 +11,5 @@ export const PLAYBOOK_TAB_DOCS: Record<PlaybooksTab, { slug: AutomationDocSlug; 
   "execution-environments": { slug: "jobs-and-runs", hash: "execution-environments" },
   "target-sets": { slug: "targets" },
   assignments: { slug: "targets", hash: "assignments" },
-  "service-principals": { slug: "automation" },
   settings: { slug: "automation" },
 };

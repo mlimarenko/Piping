@@ -11,7 +11,9 @@ use super::super::visibility_sql::{VisibilityColumns, push_visibility_expr};
 use crate::access_control::domain::{Action, VisibilityPredicate};
 use crate::custom_fields::domain::ApplicabilitySqlSubject;
 use crate::errors::AppError;
+use crate::inventory::application::ipam_service::{PrimaryIpHostKind, PrimaryIpUpdate};
 use crate::inventory::application::{InventoryMutationAuthorizer, IpamService};
+use crate::inventory::domain::host_comments::{append_comment_segment, normalize_append_segment};
 use crate::inventory::domain::{Device, DeviceListView};
 use crate::shared::list_query::WhereState;
 use crate::shared::list_query::{ListValueType, push_list_ordering};
@@ -188,6 +190,8 @@ struct DeviceMutationPreimage {
     platform_id: Option<Uuid>,
     rack_id: Option<Uuid>,
     status: String,
+    tags: Vec<String>,
+    comments: String,
 }
 
 async fn load_device_preimage(
@@ -195,8 +199,8 @@ async fn load_device_preimage(
     device_id: Uuid,
 ) -> Result<Option<DeviceMutationPreimage>, AppError> {
     sqlx::query_as::<_, DeviceMutationPreimage>(
-        "SELECT site_id, tenant_id, role_id, device_type_id, platform_id, rack_id, status \
-         FROM dcim_device WHERE id = $1 FOR UPDATE",
+        "SELECT site_id, tenant_id, role_id, device_type_id, platform_id, rack_id, status, tags, \
+         comments FROM dcim_device WHERE id = $1 FOR UPDATE",
     )
     .bind(device_id)
     .fetch_optional(&mut **transaction)
@@ -507,7 +511,10 @@ impl SqlxDeviceRepository {
     /// emitted at all, so editing a device cannot erase them. Primary IP is
     /// likewise omitted because `IpamService::set_primary_ip_for_device_in_transaction` owns
     /// that update.
-    fn build_update_query(device: &Device) -> Result<QueryBuilder<Postgres>, AppError> {
+    fn build_update_query(
+        device: &Device,
+        tags: Option<&[String]>,
+    ) -> Result<QueryBuilder<Postgres>, AppError> {
         let site_id = device
             .site_id
             .ok_or_else(|| AppError::Validation("Site is required for device".to_string()))?;
@@ -563,6 +570,10 @@ impl SqlxDeviceRepository {
         builder.push(", custom_field_data = COALESCE(");
         builder.push_bind(device.custom_fields.clone());
         builder.push(", custom_field_data)");
+        if let Some(tags) = tags {
+            builder.push(", tags = ");
+            builder.push_bind(tags.to_vec());
+        }
 
         builder.push(" WHERE id = ");
         builder.push_bind(device.id);
@@ -1010,8 +1021,15 @@ impl DeviceRepository for SqlxDeviceRepository {
         ipam: &IpamService,
         authorize: &mut dyn InventoryMutationAuthorizer,
     ) -> Result<Option<Uuid>, AppError> {
-        self.update_with_secret_intents(device, Vec::new(), primary_ip, ipam, authorize)
-            .await
+        self.update_with_secret_intents(
+            device,
+            None,
+            Vec::new(),
+            PrimaryIpUpdate::default(),
+            ipam,
+            authorize,
+        )
+        .await
     }
 
     async fn delete(
@@ -1085,8 +1103,9 @@ impl SqlxDeviceRepository {
     pub async fn update_with_secret_intents(
         &self,
         device: &Device,
+        tags: Option<&[String]>,
         inputs: Vec<crate::secrets::application::ApplySecretFieldIntentInput>,
-        primary_ip: Option<&str>,
+        primary_ip: PrimaryIpUpdate<'_>,
         ipam: &IpamService,
         authorize: &mut dyn InventoryMutationAuthorizer,
     ) -> Result<Option<Uuid>, AppError> {
@@ -1131,14 +1150,26 @@ impl SqlxDeviceRepository {
             )
             .await?;
         validate_rack_placement_in_tx(&mut tx, device).await?;
-        Self::build_update_query(device)?
+        let effective_tags = match tags {
+            Some(supplied) => Some(
+                crate::inventory::application::tag_authorization::retain_unreadable_memberships(
+                    &mut tx,
+                    supplied,
+                    &preimage.tags,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        Self::build_update_query(device, effective_tags.as_deref())?
             .build()
             .execute(&mut *tx)
             .await
             .map_err(crate::errors::classify_sqlx_error_owned)?;
         let primary_ip_receipt = ipam
-            .set_primary_ip_for_device_in_transaction(
+            .apply_primary_ip_update_in_transaction(
                 &mut tx,
+                PrimaryIpHostKind::Device,
                 device.id,
                 device.tenant_id,
                 primary_ip,
@@ -1187,6 +1218,66 @@ impl SqlxDeviceRepository {
             .await?;
         tx.commit().await?;
         Ok(primary_ip_receipt.primary_ip_id())
+    }
+
+    /// Append one comment segment to the canonical `dcim_device.comments` text.
+    ///
+    /// The writer opens the same mutation transaction and hardware-graph lock as
+    /// every other Device write, then locks the row (`FOR UPDATE`) before the
+    /// decisions, so a concurrent append waits for that lock and both segments
+    /// survive in the order the lock was granted. Only `comments` is written:
+    /// primary IP links, tags, custom-field data and local context keep their
+    /// stored values.
+    ///
+    /// The reply carries the stored text, so `Read` on this record is required
+    /// alongside `Update`; both are re-derived on the locked preimage before
+    /// commit. Returns the stored text after the append, or `None` when the row
+    /// is gone.
+    pub async fn append_comments(
+        &self,
+        device_id: Uuid,
+        segment: &str,
+        authorize: &mut dyn InventoryMutationAuthorizer,
+    ) -> Result<Option<String>, AppError> {
+        let segment = normalize_append_segment(segment)?;
+        let mut tx = self.begin_mutation().await?;
+        let preimage = match load_device_preimage(&mut tx, device_id).await? {
+            Some(preimage) => preimage,
+            None => return Ok(None),
+        };
+        let comments = append_comment_segment(&preimage.comments, &segment);
+        let attributes = device_policy_attributes(
+            preimage.site_id,
+            preimage.role_id,
+            preimage.tenant_id,
+            &preimage.status,
+        );
+        // The reply carries the stored comment text, so the caller needs Read on
+        // this record as well as Update. Both decisions are taken on the locked
+        // preimage before the write, so a refused Read leaves the text untouched.
+        authorize
+            .authorize(tx.as_mut(), Action::Read, device_id, attributes.clone())
+            .await?;
+        authorize
+            .authorize(tx.as_mut(), Action::Update, device_id, attributes.clone())
+            .await?;
+        sqlx::query("UPDATE dcim_device SET comments = $2 WHERE id = $1")
+            .bind(device_id)
+            .bind(&comments)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::errors::classify_sqlx_error_owned)?;
+        // The row write can outlive the first decisions; re-derive current
+        // authority for both legs on the locked preimage immediately before
+        // commit.
+        authorize
+            .authorize(tx.as_mut(), Action::Read, device_id, attributes.clone())
+            .await?;
+        authorize
+            .authorize(tx.as_mut(), Action::Update, device_id, attributes)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(comments))
     }
 
     pub async fn create_with_secret_intents(
@@ -1460,7 +1551,8 @@ mod tests {
             ..Device::default()
         };
 
-        let builder = SqlxDeviceRepository::build_update_query(&update).expect("build update");
+        let builder =
+            SqlxDeviceRepository::build_update_query(&update, None).expect("build update");
         let sql = builder.sql();
         let sql = sql.as_str();
 
@@ -1508,6 +1600,36 @@ mod tests {
         assert!(
             !sql.contains("renamed-device"),
             "values must stay bound: {sql}"
+        );
+    }
+
+    #[test]
+    fn update_sql_writes_tags_only_when_the_request_supplied_them() {
+        let update = Device {
+            id: Uuid::from_u128(1),
+            name: "tagged-device".to_string(),
+            site_id: Some(Uuid::from_u128(2)),
+            role_id: Some(Uuid::from_u128(3)),
+            device_type_id: Some(Uuid::from_u128(4)),
+            ..Device::default()
+        };
+        let omitted = SqlxDeviceRepository::build_update_query(&update, None)
+            .expect("build update")
+            .sql();
+        let omitted = omitted.as_str();
+        assert!(
+            !omitted.contains("tags = "),
+            "omitted tags must stay untouched"
+        );
+
+        let tags = vec![Uuid::from_u128(9).to_string()];
+        let supplied = SqlxDeviceRepository::build_update_query(&update, Some(&tags))
+            .expect("build update")
+            .sql();
+        let supplied = supplied.as_str();
+        assert!(
+            supplied.contains("tags = "),
+            "supplied tags must be written"
         );
     }
 

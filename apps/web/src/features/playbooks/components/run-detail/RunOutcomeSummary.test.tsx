@@ -41,14 +41,14 @@ describe("run outcome attribution", () => {
     const historical = { ...base, server_verified_ingest: false };
     const spoof = { ...base, id: "event-2", event_type: "runner_on_ok", server_verified_ingest: false, payload: { ...base.payload, server_verified_ingest: true } };
     render(<RunOutcomeSummary events={[historical, spoof]} loading={false} failed={false} />);
-    expect(screen.getByText(/No server-recorded inventory write/)).toBeInTheDocument();
+    expect(screen.queryByRole("region")).not.toBeInTheDocument();
     expect(screen.queryByText("Write · server-recorded")).not.toBeInTheDocument();
   });
 
   it.each(["true", 1, {}])("rejects malformed truthy provenance %s without overwriting a verified receipt", (provenance) => {
     const malformed = { ...base, id: "event-2", server_verified_ingest: provenance, host: "spoofed", payload: { groups: "invalid" } } as unknown as PlaybookRunEvent;
     const view = render(<RunOutcomeSummary events={[malformed]} loading={false} failed={false} />);
-    expect(screen.getByText(/No server-recorded inventory write/)).toBeInTheDocument();
+    expect(screen.queryByRole("region")).not.toBeInTheDocument();
     expect(screen.queryByText("Write · server-recorded")).not.toBeInTheDocument();
     view.rerender(<RunOutcomeSummary events={[base, malformed]} loading={false} failed={false} />);
     expect(screen.getByText("Host test-host")).toBeInTheDocument();
@@ -58,7 +58,7 @@ describe("run outcome attribution", () => {
 
   it("handles preview, missing and malformed receipts without claiming success", () => {
     const view = render(<RunOutcomeSummary events={[]} loading={false} failed={false} />);
-    expect(screen.getByText(/A preview does not write inventory/)).toBeInTheDocument();
+    expect(screen.queryByRole("region")).not.toBeInTheDocument();
     view.rerender(<RunOutcomeSummary events={[{ ...base, payload: { groups: "not an array" } }]} loading={false} failed={false} />);
     expect(screen.getByText(/could not be read/)).toBeInTheDocument();
     expect(screen.queryByText("Succeeded")).not.toBeInTheDocument();

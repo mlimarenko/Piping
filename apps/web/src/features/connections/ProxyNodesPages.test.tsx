@@ -199,7 +199,8 @@ describe("proxy pages", () => {
     fireEvent.click(document.querySelector('[data-column-sort-key="baseUrl"]')!);
     await waitFor(() => expect(api.listProxyNodes).toHaveBeenLastCalledWith(expect.objectContaining({sort: "base_url", offset: 0})));
     expect(api.listProxyNodeAssignments).toHaveBeenCalledTimes(assignmentsCount);
-    fireEvent.change(screen.getByRole("combobox", {name: "Rows per page"}), {target: {value: "50"}});
+    fireEvent.keyDown(screen.getByRole("combobox", {name: "Rows per page"}), {key: "Enter"});
+    fireEvent.click(await screen.findByRole("option", {name: "50"}));
     expect(api.setPageSize).toHaveBeenCalledWith(50);
     fireEvent.click(screen.getByRole("link", {name: /^Routing assignments/}));
     expect(within(screen.getByRole("banner")).getByRole("link", {name: "Add assignment"})).toHaveAttribute("href", "/connections/proxies/assignments/new");
@@ -208,10 +209,11 @@ describe("proxy pages", () => {
     fireEvent.click(document.querySelector('[data-column-sort-key="proxy"]')!);
     await waitFor(() => expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({sort: "proxy_node_id", offset: 0, limit: 10})));
     fireEvent.click(document.querySelector('[data-column-filter-key="scope_type"]')!);
-    fireEvent.click(await screen.findByRole("button", {name: "Global"}));
+    fireEvent.click(await screen.findByRole("checkbox", {name: "Global"}));
     await waitFor(() => expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({scope_type: "global", offset: 0})));
     expect(api.listProxyNodes.mock.lastCall?.[0]).not.toHaveProperty("scope_type");
-    fireEvent.change(screen.getByRole("combobox", {name: "Rows per page"}), {target: {value: "50"}});
+    fireEvent.keyDown(screen.getByRole("combobox", {name: "Rows per page"}), {key: "Enter"});
+    fireEvent.click(await screen.findByRole("option", {name: "50"}));
     await waitFor(() => expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({limit: 50, offset: 0})));
     expect(api.setPageSize).toHaveBeenCalledTimes(1);
   });
@@ -341,7 +343,7 @@ describe("proxy pages", () => {
     if (state === "empty") api.listProxyNodes.mockResolvedValue({ items: [], total: 0, limit: 25, offset: 0 });
     if (state === "error") api.listProxyNodes.mockRejectedValue(new Error("fixture unavailable"));
     renderPages(state === "missing" ? "/connections/proxies/assignments/missing/edit" : "/connections/proxies/assignments/new");
-    const message = state === "empty" ? "Add a proxy node before creating routing assignments"
+    const message = state === "empty" ? "Assignments become available once a proxy node exists"
       : state === "missing" ? "Proxy node not found" : "Failed to load proxy nodes";
     await screen.findByText(message);
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
@@ -402,14 +404,15 @@ describe("proxy pages", () => {
     renderPages("/connections/proxies");
     const nodeLink = await screen.findByRole("link", {name: "edge-proxy"});
     const nodes = within(nodeLink.closest('[data-table-id="connections.proxies"]') as HTMLElement);
-    fireEvent.change(nodes.getByRole("combobox", {name: "Rows per page"}), {target: {value: "50"}});
+    fireEvent.keyDown(nodes.getByRole("combobox", {name: "Rows per page"}), {key: "Enter"});
+    fireEvent.click(await screen.findByRole("option", {name: "50"}));
     fireEvent.click(nodes.getByRole("button", {name: "Next page"}));
     await waitFor(() => expect(api.listProxyNodes).toHaveBeenCalledWith(expect.objectContaining({offset: 50})));
     expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({offset: 0}));
     fireEvent.click(nodes.getByRole("button", {name: "Name"}));
     await waitFor(() => expect(api.listProxyNodes).toHaveBeenLastCalledWith(expect.objectContaining({sort: "name", order: "asc", offset: 0})));
     fireEvent.click(nodes.getByRole("button", {name: "Filter: Status"}));
-    fireEvent.click(await screen.findByRole("button", {name: "Enabled"}));
+    fireEvent.click(await screen.findByRole("checkbox", {name: "Enabled"}));
     await waitFor(() => expect(api.listProxyNodes).toHaveBeenLastCalledWith(expect.objectContaining({enabled: "true"})));
     expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({enabled: undefined}));
     fireEvent.click(nodes.getByRole("button", {name: "Filter: Status"}));
@@ -420,7 +423,7 @@ describe("proxy pages", () => {
     fireEvent.click(assignments.getByRole("button", {name: "Weight"}));
     await waitFor(() => expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({sort: "weight", order: "asc", offset: 0})));
     fireEvent.click(assignments.getByRole("button", {name: "Filter: Scope"}));
-    fireEvent.click(await screen.findByRole("button", {name: "Global"}));
+    fireEvent.click(await screen.findByRole("checkbox", {name: "Global"}));
     await waitFor(() => expect(api.listProxyNodeAssignments).toHaveBeenLastCalledWith(expect.objectContaining({scope_type: "global", sort: "weight"})));
     expect(api.listProxyNodes).toHaveBeenLastCalledWith(expect.objectContaining({enabled: "true", sort: "name"}));
   });
@@ -444,7 +447,7 @@ describe("proxy pages", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Continue editing"}));
     expect(name).toHaveValue("Edited proxy");
     fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Discard"}));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Leave without saving"}));
     await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/connections/proxies"));
   });
 

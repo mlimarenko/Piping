@@ -4,7 +4,6 @@ import { Link } from "react-router";
 import { cn } from "@/shared/lib/utils";
 import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import InspectorFieldLabel from "@/shared/ui-shared/InspectorFieldLabel";
-import { hostValue } from "./hostPresentation";
 
 /** Simplified `TFunction` shape threaded through the inspector's read-only rows. */
 type Translate = (k: string, opts?: Record<string, unknown>) => string;
@@ -14,45 +13,33 @@ export interface InspectorFieldRowProps {
   label: string;
   help?: string;
   value?: string | null;
+  showEmpty?: boolean;
   mono?: boolean;
-  /** Renders the value as an inventory edit deep-link (read-only operators). */
   href?: string | null;
-  /** When set, the value is a button opening the in-workspace edit form. */
-  onActivate?: () => void;
   t: Translate;
 }
 
-/**
- * Read-only field row: `icon + label + help` on the left (via the shared
- * {@link InspectorFieldLabel}) and the value (link/button/text) plus a copy
- * affordance on the right. Replaces the parallel `InfoRow` (ConnectionInspector)
- * and `LinkedRow` (TreeNodeInspector) renderers.
- */
-export const InspectorFieldRow = ({ icon: Icon, label, help, value, mono, href, onActivate, t }: InspectorFieldRowProps) => (
-  <div className="group/inspector-row grid grid-cols-[minmax(0,42%)_minmax(0,1fr)] items-start gap-2 text-sm py-1">
+export const InspectorFieldRow = ({ icon, label, help, value, showEmpty, mono, href, t }: InspectorFieldRowProps) => {
+  const populated = Boolean(value?.trim());
+  if (!populated && !showEmpty) return null;
+  return (
+  <div className="group/inspector-row grid grid-cols-[minmax(4.5rem,32%)_minmax(0,1fr)] items-baseline gap-x-2 py-0.5 text-sm leading-5 @max-[15.5rem]:grid-cols-1">
     <div className="min-w-0 text-muted-foreground">
-      <InspectorFieldLabel icon={Icon} label={label} help={help} iconClassName="h-2.5 w-2.5" />
+      <InspectorFieldLabel icon={icon} label={label} help={help} />
     </div>
-    <div className="flex min-w-0 items-start justify-end gap-1.5">
-      {onActivate ? (
-        <Hint content={t("connections.inspector.openEdit")}><button
-          type="button"
-          onClick={onActivate}
-          className={cn("min-w-0 min-h-6 whitespace-pre-wrap [overflow-wrap:anywhere] rounded-sm text-right text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", mono && "font-mono text-xs")}
-        >
-          {hostValue(value)}
-        </button></Hint>
-      ) : href ? (
+    <div className="flex min-w-0 items-baseline gap-1">
+      {href && populated ? (
         <Hint content={t("connections.inspector.openInInventory")}><Link
           to={href}
-          className={cn("min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-right text-primary hover:underline", mono && "font-mono text-xs")}
+          className={cn("min-w-0 flex-1 whitespace-pre-wrap text-primary underline-offset-2 [overflow-wrap:anywhere] hover:underline focus-visible:underline", mono && "font-mono text-xs")}
         >
-          {hostValue(value)}
+          {value}
         </Link></Hint>
       ) : (
-        <span className={cn("min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere] text-right text-foreground", mono && "font-mono text-xs")}>{hostValue(value)}</span>
+        <span className={cn("min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]", !populated && "text-muted-foreground", mono && populated && "font-mono text-xs")}>{populated ? value : t("hostCardLayout.notSet")}</span>
       )}
-      <InspectorCopyButton label={label} value={value} />
+      {populated && <InspectorCopyButton label={label} value={value} />}
     </div>
   </div>
-);
+  );
+};

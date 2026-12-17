@@ -1,22 +1,18 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
-import { Plus, RefreshCw, Loader2 } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
 import { ApiError } from "@/shared/api/client";
 import { usePermissions } from "@/shared/auth/permissionsContext";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogFooter,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import { Button } from "@/shared/ui-primitives/button";
-import { Input } from "@/shared/ui-primitives/input";
+import { RadioGroup, RadioGroupItem } from "@/shared/ui-primitives/radio-group";
 import { cn } from "@/shared/lib/utils";
-import FormField from "@/shared/ui-shared/FormField";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
+import SearchInput from "@/shared/ui-shared/SearchInput";
+import CatalogRetry from "@/features/inventory/CatalogRetry";
 import type { EntityMapping, MappingTarget, SyncDirection } from "@/shared/api/types";
 import {
   effectiveOperations,
@@ -24,6 +20,7 @@ import {
   isReadable,
   listLocalInventoryResources,
   localInventoryResourcesQueryKey,
+  sourceCatalogueQueryKey,
   type SourceCatalogue,
   type SourceCatalogueResource,
   type SourceOperation,
@@ -32,6 +29,7 @@ import {
 interface AddEntityDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   providerId: string;
   target: MappingTarget;
   /** Mapping direction the capability is evaluated for; a pull read never needs a remote write. */
@@ -46,6 +44,8 @@ const OPERATION_LABEL_KEY: Record<SourceOperation, string> = {
   update: "sync.mapping.operationUpdate",
   delete: "sync.mapping.operationDelete",
 };
+
+type CatalogueState = "loading" | "refreshing" | "error" | "ready";
 
 /**
  * Adds an entity mapping.
@@ -63,6 +63,7 @@ const OPERATION_LABEL_KEY: Record<SourceOperation, string> = {
 const AddEntityDialog = ({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   providerId,
   target,
   direction,
@@ -75,9 +76,10 @@ const AddEntityDialog = ({
   const [sourceEntity, setSourceEntity] = useState("");
   const [targetEntity, setTargetEntity] = useState("");
   const [search, setSearch] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
 
   const sourceQuery = useQuery({
-    queryKey: ["sync", "source-catalogue", providerId, direction],
+    queryKey: sourceCatalogueQueryKey(providerId, direction, scopeKey),
     queryFn: () => getSourceCatalogue(providerId, direction),
     enabled: open && isLocalInventory && Boolean(providerId),
   });
@@ -90,12 +92,11 @@ const AddEntityDialog = ({
 
   // A retained cache entry after a failed or in-flight refetch is not a current
   // answer: neither the grant nor the target model list may be presented as one.
-  type CatalogueState = "loading" | "refreshing" | "error" | "ready";
   const sourceState: CatalogueState = sourceQuery.isPending
     ? "loading"
     : sourceQuery.isError
       ? "error"
-      : sourceQuery.isFetching
+      : sourceQuery.fetchStatus !== "idle"
         ? "refreshing"
         : "ready";
   const targetState: CatalogueState = !canReadNativeCatalogue || targetCatalogueQuery.isError
@@ -136,7 +137,7 @@ const AddEntityDialog = ({
 
   const selectedResource =
     catalogue?.resources.find((resource) => resource.entity === sourceEntity) ?? null;
-  const selectedReadable = catalogue !== null && isReadable(catalogue, sourceEntity);
+  const selectedReadable = !!selectedResource && catalogue !== null && isReadable(catalogue, sourceEntity);
   // One guard for both the disabled state and the add handler: the source grant
   // must be current, and the chosen model must exist in the current metadata.
   const targetModelCurrent = targetState === "ready" && targetModels.includes(targetEntity);
@@ -154,11 +155,16 @@ const AddEntityDialog = ({
     setSearch("");
   };
 
-  const handleSelect = (resource: SourceCatalogueResource) => {
-    setSourceEntity(resource.entity);
-    // The hint belongs to the native catalogue; without one the model stays
-    // unset and the user must choose it explicitly.
-    setTargetEntity(nativeHint(resource.entity));
+  const handleSelect = (entity: string) => {
+    if (entity === sourceEntity) return;
+    setSourceEntity(entity);
+    setTargetEntity(nativeHint(entity));
+  };
+
+  const clearSelection = () => {
+    setSourceEntity("");
+    setTargetEntity("");
+    searchRef.current?.focus();
   };
 
   const handleAdd = () => {
@@ -178,8 +184,6 @@ const AddEntityDialog = ({
     onOpenChange(false);
   };
 
-  const canAdd = !addBlocked;
-
   return (
     <Dialog
       open={open}
@@ -188,10 +192,9 @@ const AddEntityDialog = ({
         onOpenChange(v);
       }}
     >
-      <DialogContent className="max-w-md surface border-border" description={t("sync.mapping.addEntityDialogDescription", "Map a source entity to a Piping resource type.")}>
+      <DialogContent className="max-w-md surface border-border" onCloseAutoFocus={onCloseAutoFocus} description={t("sync.mapping.addEntityDialogDescription", "Map a source entity to a Piping resource type.")}>
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-sm">
-            <Plus className="h-4 w-4 text-primary" />
+          <DialogTitle className="text-sm">
             {t("sync.mapping.addEntityDialogTitle", "Add entity mapping")}
           </DialogTitle>
         </DialogHeader>
@@ -205,27 +208,23 @@ const AddEntityDialog = ({
           </p>
         ) : (
           <div className="space-y-3">
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {t(
-                "sync.mapping.addEntityDialogHelp",
-                "Choose the object type from the source system. The target model is filled automatically and can be adjusted before saving.",
-              )}
-            </p>
-            <div>
-              <FormField
-                label={t("sync.mapping.sourceEntityLabel", "Source entity")}
-                htmlFor="sync-mapping-entity-search"
-                required
-                labelClassName="text-xs font-medium text-muted-foreground"
-              >
-                <Input
+            <FormField
+              label={t("sync.mapping.sourceEntityLabel", "Source entity")}
+              htmlFor="sync-mapping-entity-search"
+              required
+              labelClassName="text-xs font-medium text-muted-foreground"
+            >
+              <FormFieldControl>
+                <SearchInput
+                  ref={searchRef}
                   id="sync-mapping-entity-search"
-                  className="h-9 text-sm border-border mb-1.5"
-                  placeholder={t("sync.mapping.searchEntityPlaceholder", "Search entity types…")}
+                  containerClassName="sm:w-full"
+                  placeholder={t("sync.mapping.searchEntityPlaceholder")}
                   value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  onValueChange={setSearch}
+                  clearLabel={t("sync.mapping.clearEntitySearch", "Clear entity search")}
                 />
-              </FormField>
+              </FormFieldControl>
               <SourceEntityCatalog
                 query={sourceQuery}
                 state={sourceState}
@@ -233,66 +232,41 @@ const AddEntityDialog = ({
                 filtered={filtered}
                 selected={sourceEntity}
                 onSelect={handleSelect}
-                onRetry={() => { void sourceQuery.refetch(); }}
               />
-            </div>
+              <CatalogRetry catalogue={sourceQuery} controlId="sync-mapping-entity-search" label={t("sync.mapping.sourceEntityLabel")} />
+            </FormField>
 
-            {(selectedResource || sourceState !== "ready") && (
-              <ResourceCapability
+            {selectedResource && catalogue && (
+              <SelectedSourceSummary
                 resource={selectedResource}
                 catalogue={catalogue}
-                state={sourceState}
+                filteredOut={!filtered.includes(selectedResource)}
+                onClear={clearSelection}
               />
             )}
 
             {targetState === "error" ? (
-              <div className="flex flex-col items-center gap-2 py-3">
-                <p className="text-xs text-destructive">
-                  {t("sync.mapping.catalogLoadFailed", "Could not load the local inventory catalogue.")}
-                </p>
-                {canReadNativeCatalogue && <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="h-9 gap-1.5 text-sm"
-                  onClick={() => { void targetCatalogueQuery.refetch(); }}
-                >
-                  <RefreshCw className="h-3 w-3" />
-                  {t("retry")}
-                </Button>}
-              </div>
+              <p id="sync-mapping-target-entity" role="alert" className="text-sm text-status-negative">
+                {t("sync.mapping.catalogLoadFailed")}
+              </p>
+            ) : targetState === "ready" && !targetModels.length ? (
+              <p id="sync-mapping-target-entity" tabIndex={-1} role="status" className="text-sm text-muted-foreground">{t("sync.mapping.targetModelsEmpty")}</p>
             ) : (
-              <>
-                <FormSelect
-                  id="sync-mapping-target-entity"
-                  label={t("sync.mapping.targetEntityLabel", "Target entity (Piping model)")}
-                  required
-                  value={targetModelCurrent ? targetEntity : ""}
-                  onValueChange={setTargetEntity}
-                  disabled={targetModels.length === 0 || targetCatalogueQuery.isPending}
-                  placeholder={t("sync.mapping.targetModelPlaceholder", "Choose a Piping model")}
-                  labelClassName="text-xs font-medium text-muted-foreground"
-                  triggerClassName="border-input/30"
-                  options={targetModels.map((model) => ({ value: model, label: model }))}
-                />
-                {sourceEntity && !targetEntity && (
-                  <p className="text-xs text-status-warning">
-                    {t(
-                      "sync.mapping.targetModelRequired",
-                      "Choose the Piping model this source entity is written into.",
-                    )}
-                  </p>
-                )}
-                {targetModelMissing && (
-                  <p className="text-xs text-status-warning">
-                    {t(
-                      "sync.mapping.targetModelUnavailable",
-                      "The chosen Piping model is not in the current native catalogue. Choose it again.",
-                    )}
-                  </p>
-                )}
-              </>
+              <FormSelect
+                id="sync-mapping-target-entity"
+                label={t("sync.mapping.targetEntityLabel")}
+                required
+                value={targetModelCurrent ? targetEntity : ""}
+                onValueChange={setTargetEntity}
+                disabled={targetModels.length === 0 || targetCatalogueQuery.isPending}
+                placeholder={t(targetState === "ready" ? "sync.mapping.targetModelPlaceholder" : "loading")}
+                labelClassName="text-xs font-medium text-muted-foreground"
+                help={t("sync.mapping.targetModelHelp")}
+                error={targetModelMissing ? t("sync.mapping.targetModelUnavailable") : undefined}
+                options={targetModels.map((model) => ({ value: model, label: model }))}
+              />
             )}
+            {canReadNativeCatalogue && <CatalogRetry catalogue={targetCatalogueQuery} controlId="sync-mapping-target-entity" label={t("sync.mapping.targetEntityLabel")} />}
           </div>
         )}
 
@@ -311,11 +285,11 @@ const AddEntityDialog = ({
           {isLocalInventory && (
             <Button
               size="sm"
-              className="h-9 text-sm gap-1"
-              disabled={!canAdd}
+              className="h-9 text-sm"
+              disabled={addBlocked}
               onClick={handleAdd}
             >
-              <Plus className="h-3 w-3" /> {t("add")}
+              {t("add")}
             </Button>
           )}
         </DialogFooter>
@@ -336,21 +310,19 @@ const SourceEntityCatalog = ({
   filtered,
   selected,
   onSelect,
-  onRetry,
 }: {
   query: { error: unknown };
-  state: "loading" | "refreshing" | "error" | "ready";
+  state: CatalogueState;
   catalogue: SourceCatalogue | null;
   filtered: SourceCatalogueResource[];
   selected: string;
-  onSelect: (resource: SourceCatalogueResource) => void;
-  onRetry: () => void;
+  onSelect: (entity: string) => void;
 }) => {
   const { t } = useTranslation();
   if (state === "loading" || state === "refreshing") {
     return (
-      <p className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground">
-        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+      <p role="status" className="flex items-center justify-center gap-2 py-3 text-xs text-muted-foreground">
+        <Loader2 className="size-3.5 shrink-0 motion-safe:animate-spin" aria-hidden />
         {state === "loading"
           ? t("sync.mapping.sourceCatalogueLoading", "Loading the provider's source catalogue…")
           : t(
@@ -363,143 +335,85 @@ const SourceEntityCatalog = ({
   if (state === "error" || !catalogue) {
     const forbidden = query.error instanceof ApiError && query.error.status === 403;
     return (
-      <div className="flex flex-col items-center gap-2 py-3">
-        <p className="text-xs text-destructive">
-          {forbidden
-            ? t(
-                "sync.mapping.sourceCatalogueForbidden",
-                "You do not have access to this provider's source catalogue.",
-              )
-            : t(
-                "sync.mapping.sourceCatalogueLoadFailed",
-                "Could not load the provider's source catalogue.",
-              )}
-        </p>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          className="h-9 gap-1.5 text-sm"
-          onClick={onRetry}
-        >
-          <RefreshCw className="h-3 w-3" />
-          {t("retry")}
-        </Button>
-      </div>
+      <p role="alert" className="text-sm text-status-negative">
+        {t(forbidden ? "sync.mapping.sourceCatalogueForbidden" : "sync.mapping.sourceCatalogueLoadFailed")}
+      </p>
     );
   }
   if (catalogue.resources.length === 0) {
     return (
-      <p className="rounded-md border border-border bg-card px-3 py-3 text-xs text-muted-foreground">
+      <p role="status" className="text-sm text-muted-foreground">
         {t(
           "sync.mapping.sourceCatalogueEmpty",
           "The provider declared no source resources (coverage: {{coverage}}).",
-          { coverage: catalogue.coverage },
+          { coverage: t(`inventory.sync.sourceCoverage.${catalogue.coverage}`) },
         )}
       </p>
     );
   }
+  if (!filtered.length) {
+    return <p role="status" className="text-sm text-muted-foreground">{t("sync.mapping.noEntityTypesFound")}</p>;
+  }
   return (
-    <div className="max-h-48 overflow-y-auto rounded-md border border-border bg-card">
-      {filtered.length === 0 && (
-        <p className="text-xs text-muted-foreground text-center py-3">
-          {t("sync.mapping.noEntityTypesFound", "No entity types found.")}
-        </p>
-      )}
-      {filtered.map((resource) => {
-        const operations = effectiveOperations(catalogue, resource.entity);
-        const readable = operations.includes("read_one") || operations.includes("read_page");
+    <RadioGroup aria-label={t("sync.mapping.sourceEntityLabel")} value={selected} onValueChange={onSelect}
+      className="max-h-48 gap-0 overflow-y-auto rounded-md bg-background">
+      {filtered.map(({ entity }) => {
+        const readable = isReadable(catalogue, entity);
         return (
-          <Button variant="ghost"
-            key={resource.entity}
-            type="button"
-            disabled={!readable}
-            className={cn(
-              "h-auto min-h-9 w-full flex-wrap justify-start whitespace-normal text-left px-3 py-2 text-sm hover:bg-accent transition-colors",
-              selected === resource.entity && "bg-accent font-medium text-foreground",
-              selected !== resource.entity && "text-muted-foreground",
-            )}
-            onClick={() => onSelect(resource)}
-          >
-            <span className="font-mono">{resource.entity}</span>
-            <span className="w-full text-xs text-muted-foreground">
-              {readable
-                ? t("sync.mapping.sourceEntityReadAllowed", "Read permitted: {{operations}}", {
-                    operations: operations.map((operation) => t(OPERATION_LABEL_KEY[operation])).join(", "),
-                  })
-                : t(
-                    "sync.mapping.sourceEntityReadForbidden",
-                    "This provider does not permit reading {{entity}}.",
-                    { entity: resource.entity },
-                  )}
+          <label key={entity} className={cn(
+            "flex min-h-9 min-w-0 items-center gap-2 px-3 py-2 text-sm pointer-coarse:min-h-[44px]",
+            readable ? "cursor-pointer hover:bg-muted" : "text-muted-foreground",
+            selected === entity && "bg-accent",
+          )}>
+            <RadioGroupItem value={entity} disabled={!readable} className="shrink-0" />
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              <span className="font-mono">{entity}</span>
+              {!readable && <span className="block text-xs">{t("sync.mapping.sourceEntityNoRead")}</span>}
             </span>
-          </Button>
+          </label>
         );
       })}
-    </div>
+    </RadioGroup>
   );
 };
 
-/** Declared shape of the selected source resource, next to what the server actually granted. */
-const ResourceCapability = ({
+/** The explicit selection, kept visible when the active filter hides its list row. */
+const SelectedSourceSummary = ({
   resource,
   catalogue,
-  state,
+  filteredOut,
+  onClear,
 }: {
-  resource: SourceCatalogueResource | null;
-  catalogue: SourceCatalogue | null;
-  state: "loading" | "refreshing" | "error" | "ready";
+  resource: SourceCatalogueResource;
+  catalogue: SourceCatalogue;
+  filteredOut: boolean;
+  onClear: () => void;
 }) => {
   const { t } = useTranslation();
-  if (state !== "ready" || !catalogue) {
-    return (
-      <div className="rounded-md border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
-        {state === "error"
-          ? t(
-              "sync.mapping.sourceCapabilityFailed",
-              "The effective capability could not be refreshed, so no operation is presented as permitted.",
-            )
-          : t(
-              "sync.mapping.sourceCapabilityPending",
-              "Re-evaluating the effective capability for this provider.",
-            )}
-      </div>
-    );
-  }
-  if (!resource) return null;
   const operations = effectiveOperations(catalogue, resource.entity);
+  const operationList = operations.length > 0
+    ? operations.map((operation) => t(OPERATION_LABEL_KEY[operation])).join(", ")
+    : t("sync.mapping.sourceEffectiveOperationsNone", "none");
   return (
-    <div className="rounded-md border border-border bg-background px-3 py-2 text-xs text-muted-foreground">
-      <p>
-        {t("sync.mapping.sourceEffectiveOperations", "Permitted operations: {{operations}}.", {
-          operations: operations.length > 0
-            ? operations.map((operation) => t(OPERATION_LABEL_KEY[operation])).join(", ")
-            : t("sync.mapping.sourceEffectiveOperationsNone", "none"),
-        })}
-      </p>
-      <p>
-        {t("sync.mapping.sourceCoverage", "Coverage: {{coverage}}.", {
-          coverage: catalogue.coverage,
-        })}{" "}
-        {t("sync.mapping.fieldCount", "{{count}} fields", { count: resource.fields.length })}
-      </p>
-      {resource.unmappedOperations.length > 0 && (
+    <div className="flex min-w-0 items-start gap-2 text-xs text-muted-foreground">
+      <div className="min-w-0 flex-1 space-y-0.5 [overflow-wrap:anywhere]">
+        {filteredOut && <p role="status" className="text-foreground">
+          <span>{t("sync.mapping.selectedSourceEntity")}</span>{" "}<span className="font-mono">{resource.entity}</span>
+        </p>}
+        <p>{t("sync.mapping.sourceEffectiveOperations", { operations: operationList })}</p>
         <p>
-          {t(
-            "sync.mapping.sourceUnmappedOperations",
-            "Adapter-only operations, not granted: {{operations}}.",
-            { operations: resource.unmappedOperations.join(", ") },
-          )}
+          {t("sync.mapping.sourceCoverage", { coverage: t(`inventory.sync.sourceCoverage.${catalogue.coverage}`) })}{" "}
+          {t("sync.mapping.fieldCount", { count: resource.fields.length })}
         </p>
-      )}
-      {catalogue.ruleApplied && (
-        <p>
-          {t(
-            "sync.mapping.sourceRuleApplied",
-            "An active field rule narrowed these operations and fields.",
-          )}
-        </p>
-      )}
+        {resource.unmappedOperations.length > 0 && (
+          <p>{t("sync.mapping.sourceUnmappedOperations", { operations: resource.unmappedOperations.join(", ") })}</p>
+        )}
+        {catalogue.ruleApplied && <p>{t("sync.mapping.sourceRuleApplied")}</p>}
+      </div>
+      <Button type="button" variant="ghost" size="icon-sm" className="shrink-0"
+        aria-label={t("sync.mapping.clearSourceSelection")} onClick={onClear}>
+        <X className="size-4" aria-hidden />
+      </Button>
     </div>
   );
 };

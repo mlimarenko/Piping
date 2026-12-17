@@ -26,10 +26,17 @@ x-piping-runtime-env: &piping-runtime-env
   PIPING_PROXY__SSH_FILE_TRANSFER__MAX_SIDECARS_PER_SESSION: ${PIPING_PROXY_SSH_FILE_TRANSFER_MAX_SIDECARS_PER_SESSION:-2}
   PIPING_SECRETS__CIPHER_KEY_B64: ${PIPING_SECRETS__CIPHER_KEY_B64:?PIPING_SECRETS__CIPHER_KEY_B64 must be set (base64 32-byte key)}
   PIPING_ANSIBLE_RUNNER__BASE_URL: ${PIPING_ANSIBLE_RUNNER__BASE_URL:-http://ansible-runner:8080}
+  PIPING_ANSIBLE_RUNNER__OUTBOUND_ORIGIN: ${PIPING_ANSIBLE_RUNNER__OUTBOUND_ORIGIN:-}
+  # Stock Compose runs one local supervisor; 0 disables local dispatch.
+  PIPING_ANSIBLE_RUNNER__LOCAL_REPLICAS: ${PIPING_ANSIBLE_RUNNER_REPLICAS:-1}
+  # The packaged catalog uses the exact runner release reference, never a
+  # separately configured execution image.
+  PIPING_ANSIBLE_RUNNER__BUNDLED_IMAGE: ${PIPING_ANSIBLE_RUNNER_IMAGE:?Set PIPING_ANSIBLE_RUNNER_IMAGE}
   PIPING_ANSIBLE_RUNNER__SHARED_SECRET: ${PIPING_ANSIBLE_RUNNER__SHARED_SECRET:-dev-ansible-runner-secret}
   PIPING_OFFICIAL_CATALOG__REFRESH_ENABLED: ${PIPING_OFFICIAL_CATALOG_REFRESH_ENABLED:-true}
-  # The runner must call the backend over the Compose network, not localhost.
-  PIPING_PLAYBOOK_RUNTIME__SELF_CALLBACK_BASE_URL: ${PIPING_PLAYBOOK_RUNTIME__SELF_CALLBACK_BASE_URL:-http://backend:7000}
+  # Runner callbacks must use HTTPS; this private listener is reachable from
+  # both the control plane and the packaged job network.
+  PIPING_PLAYBOOK_RUNTIME__SELF_CALLBACK_BASE_URL: ${PIPING_PLAYBOOK_RUNTIME__SELF_CALLBACK_BASE_URL:-https://ansible-callback:8443}
   PIPING_AUTH__LOCAL_ENABLED: ${PIPING_AUTH_LOCAL_ENABLED:-true}
   PIPING_AUTH__PASSWORD_PEPPER: ${PIPING_AUTH_PASSWORD_PEPPER:?PIPING_AUTH_PASSWORD_PEPPER must be set}
   # Production startup requires a strong emergency administrator password.
@@ -94,6 +101,73 @@ x-piping-resources-large: &piping-resources-large
   reservations:
     cpus: "0.50"
     memory: 1G
+
+# Private HTTPS listener for Ansible job writeback. Jobs reach only these exact
+# backend surfaces; the control-plane network is not reachable from the job
+# network, and nginx is never a forward proxy.
+x-piping-callback-nginx-conf: &piping-callback-nginx-conf |
+  user nginx;
+  pid /tmp/nginx.pid;
+  events {
+      worker_connections 256;
+  }
+  http {
+      include /etc/nginx/mime.types;
+      default_type application/octet-stream;
+      server_tokens off;
+      absolute_redirect off;
+      access_log /dev/stdout;
+      error_log /dev/stderr warn;
+      resolver 127.0.0.11 ipv6=off valid=30s;
+      map $$http_upgrade $$connection_upgrade {
+          default upgrade;
+          ""      close;
+      }
+      map $$http_x_forwarded_proto $$forwarded_proto {
+          default https;
+      }
+      upstream piping_callback_backend {
+          zone piping_callback_backend 64k;
+          server backend:7000 resolve;
+      }
+      server {
+          listen 8443 ssl;
+          server_name ansible-callback;
+          ssl_certificate /etc/nginx/ssl/server.pem;
+          ssl_certificate_key /etc/nginx/ssl/server-key.pem;
+          ssl_protocols TLSv1.2 TLSv1.3;
+          ssl_prefer_server_ciphers off;
+          client_max_body_size 128m;
+          client_body_timeout 600s;
+          proxy_request_buffering off;
+
+          location ~ ^/api/v1/playbooks/run-groups/[0-9a-fA-F-]+/(events/batch|console/batch|completion-batch)$ {
+              limit_except POST { deny all; }
+              proxy_pass http://piping_callback_backend;
+              include /etc/nginx/callback-proxy.conf;
+          }
+          location = /api/v1/inventory/collected-facts {
+              limit_except POST { deny all; }
+              proxy_pass http://piping_callback_backend;
+              include /etc/nginx/callback-proxy.conf;
+          }
+          location = /api/v1/monitoring/discovery/report {
+              limit_except POST { deny all; }
+              proxy_pass http://piping_callback_backend;
+              include /etc/nginx/callback-proxy.conf;
+          }
+          # Documented run-bound read for system playbooks using
+          # PIPING_API_BASE_URL; not used by the packaged catalog.
+          location = /api/v1/inventory/dataflows/firewall-policy {
+              limit_except GET { deny all; }
+              proxy_pass http://piping_callback_backend;
+              include /etc/nginx/callback-proxy.conf;
+          }
+          location / {
+              return 404;
+          }
+      }
+  }
 
 services:
   postgres:
@@ -173,7 +247,10 @@ services:
     environment:
       <<: *piping-runtime-env
       PIPING_ERROR_REPORTING_ENABLED: ${PIPING_ERROR_REPORTING_ENABLED-${PIPING_TELEMETRY_ENABLED:-true}}
-      PIPING_ERROR_REPORTING_DSN: ${PIPING_ERROR_REPORTING_DSN:-}
+      # Piping.Space public error intake (GlitchTip project 2). The DSN is a
+      # public client key, not a secret. Set the variable to an empty string
+      # or your own DSN to disable/override the vendor default.
+      PIPING_ERROR_REPORTING_DSN: ${PIPING_ERROR_REPORTING_DSN-https://8cf2140b-9ca3-419a-b779-b0af40a72ac5@glitchtip.piping.space/2}
       PIPING_RUN_MODE: backend
       PIPING_SERVER__BIND: 0.0.0.0:7000
       PIPING_SYNC_RUNTIME__CALLBACK_BASE_URL: http://backend:7000
@@ -292,17 +369,30 @@ services:
       - type: bind
         source: ${PIPING_ANSIBLE_JOB_ROOT:?Set the private job workspace directory}
         target: /var/lib/piping-jobs
+      - type: volume
+        source: ansible_callback_ca
+        target: /etc/piping/callback-ca
+        read_only: true
     depends_on:
       backend:
         condition: service_started
+      ansible-callback-pki:
+        condition: service_completed_successfully
     environment:
       PIPING_SANDBOX_RUNTIME: docker
       PIPING_SANDBOX_INSTALLATION_ID: ${COMPOSE_PROJECT_NAME:-piping}
       PIPING_SANDBOX_WORKSPACE_ROOT: /var/lib/piping-jobs
       PIPING_SANDBOX_HOST_WORKSPACE_ROOT: ${PIPING_ANSIBLE_JOB_ROOT:?Set the private job workspace directory}
       PIPING_SANDBOX_RUNTIME_DIR: /var/lib/piping-runner/runtime
-      # Empty keeps jobs disconnected. The operator owns policy for a custom network.
-      PIPING_SANDBOX_DOCKER_NETWORK: ${PIPING_ANSIBLE_JOB_NETWORK:-}
+      # An explicitly empty value keeps jobs disconnected; an explicit custom
+      # network remains operator-owned. Unset selects the packaged internal
+      # job network.
+      PIPING_SANDBOX_DOCKER_NETWORK: ${PIPING_ANSIBLE_JOB_NETWORK-${COMPOSE_PROJECT_NAME:-piping}-jobs}
+      # The supervisor and every job trust the combined public-root plus
+      # callback CA bundle. The override is for installations that supply
+      # their own equivalent bundle.
+      PIPING_SANDBOX_CA_BUNDLE: ${PIPING_SANDBOX_CA_BUNDLE:-/etc/piping/callback-ca/ca-bundle.pem}
+      SSL_CERT_FILE: ${PIPING_SANDBOX_CA_BUNDLE:-/etc/piping/callback-ca/ca-bundle.pem}
       PIPING_ANSIBLE_RUNNER__SHARED_SECRET: ${PIPING_ANSIBLE_RUNNER__SHARED_SECRET:-dev-ansible-runner-secret}
       PIPING_ANSIBLE_RUNNER__NOFILE_SOFT_LIMIT: ${PIPING_ANSIBLE_RUNNER_NOFILE_SOFT:-65536}
       # Batch callback events and leave queue headroom for high-fork jobs.
@@ -328,6 +418,8 @@ services:
     networks:
       - piping
     deploy:
+      # 0 disables local dispatch; more than one is rejected by the backend.
+      replicas: ${PIPING_ANSIBLE_RUNNER_REPLICAS:-1}
       resources:
         # Supervisor bounds are separate from each disposable job's limits.
         limits:
@@ -337,6 +429,128 @@ services:
         reservations:
           cpus: "${PIPING_ANSIBLE_RUNNER_RESERVE_CPUS:-1.00}"
           memory: ${PIPING_ANSIBLE_RUNNER_RESERVE_MEM:-1G}
+
+  # One-shot trust material for the job callback. The CA key exists only in the
+  # temporary directory during generation; the installation CA, the combined
+  # public-root trust bundle and the server pair persist. Remove both volumes to
+  # rotate the certificate.
+  ansible-callback-pki:
+    image: ${PIPING_ANSIBLE_RUNNER_IMAGE:?Set PIPING_ANSIBLE_RUNNER_IMAGE}
+    restart: "no"
+    network_mode: none
+    user: "0:0"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        export HOME=/tmp
+        command -v openssl >/dev/null 2>&1 || {
+          echo "The runner image must provide openssl to create the job callback CA" >&2
+          exit 1
+        }
+        umask 077
+        if [ ! -s /pki/server.pem ] || [ ! -s /pki/server-key.pem ] || [ ! -s /ca/ca.pem ]; then
+          work="$$(mktemp -d)"
+          trap 'rm -rf "$$work"' EXIT
+          openssl genrsa -out "$$work/ca-key.pem" 3072
+          openssl req -x509 -new -key "$$work/ca-key.pem" -sha256 -days 3650 \
+            -subj "/CN=piping-installation-callback-ca" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -out "$$work/ca.pem"
+          openssl genrsa -out "$$work/server-key.pem" 2048
+          openssl req -new -key "$$work/server-key.pem" -subj "/CN=ansible-callback" \
+            -addext "subjectAltName=DNS:ansible-callback" -out "$$work/server.csr"
+          printf '%s\n' \
+            'subjectAltName=DNS:ansible-callback' \
+            'basicConstraints=critical,CA:FALSE' \
+            'keyUsage=critical,digitalSignature,keyEncipherment' \
+            'extendedKeyUsage=serverAuth' > "$$work/server.ext"
+          openssl x509 -req -in "$$work/server.csr" -CA "$$work/ca.pem" \
+            -CAkey "$$work/ca-key.pem" -CAcreateserial -days 825 -sha256 \
+            -extfile "$$work/server.ext" -out "$$work/server.pem"
+          install -m 644 "$$work/ca.pem" /ca/ca.pem
+          install -m 644 "$$work/server.pem" /pki/server.pem
+          install -m 600 "$$work/server-key.pem" /pki/server-key.pem
+          rm -rf "$$work"
+          trap - EXIT
+        fi
+        system_bundle=/etc/ssl/certs/ca-certificates.crt
+        [ -s "$$system_bundle" ] || {
+          echo "The runner image must provide /etc/ssl/certs/ca-certificates.crt" >&2
+          exit 1
+        }
+        # Sandbox contract: one or more PEM certificates, at most 1 MiB. Keep
+        # public roots so existing HTTPS callbacks and jobs stay trusted.
+        cat "$$system_bundle" /ca/ca.pem > /ca/ca-bundle.pem.tmp
+        bundle_bytes="$$(wc -c < /ca/ca-bundle.pem.tmp)"
+        if [ "$$bundle_bytes" -gt 1048576 ]; then
+          echo "Combined CA bundle exceeds the 1 MiB sandbox limit" >&2
+          rm -f /ca/ca-bundle.pem.tmp
+          exit 1
+        fi
+        chmod 644 /ca/ca-bundle.pem.tmp
+        mv -f /ca/ca-bundle.pem.tmp /ca/ca-bundle.pem
+    volumes:
+      - ansible_callback_pki:/pki
+      - ansible_callback_ca:/ca
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 128M
+
+  # Job writeback listener. It joins the control plane for the backend upstream
+  # and the internal job network for sandbox access. No host port is published.
+  ansible-callback:
+    image: ${PIPING_NGINX_IMAGE:-nginx:1.30.7-alpine}
+    restart: unless-stopped
+    read_only: true
+    sysctls:
+      # Never route between the job and control-plane interfaces.
+      net.ipv4.ip_forward: "0"
+    environment:
+      PIPING_CALLBACK_NGINX_CONF: *piping-callback-nginx-conf
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        printf '%s' "$$PIPING_CALLBACK_NGINX_CONF" > /tmp/nginx.conf
+        exec nginx -c /tmp/nginx.conf -g 'daemon off;'
+    tmpfs:
+      - /tmp:mode=1777,size=16m
+      - /var/cache/nginx:mode=0755,size=32m
+    expose:
+      - "8443"
+    volumes:
+      - ansible_callback_pki:/etc/nginx/ssl:ro
+      - ./docker/nginx/proxy-common.conf:/etc/nginx/callback-proxy.conf:ro
+    depends_on:
+      ansible-callback-pki:
+        condition: service_completed_successfully
+      backend:
+        condition: service_started
+    healthcheck:
+      # Validate the generated TLS server config without a plaintext or
+      # certificate-skipping probe.
+      test: ["CMD", "nginx", "-t", "-c", "/tmp/nginx.conf"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    networks:
+      - piping
+      - jobs
+    deploy:
+      resources:
+        <<: *piping-resources-small
 
   # Edge TLS ingress is opt-in: docker compose --profile edge up -d.
   nginx:
@@ -387,7 +601,18 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  ansible_callback_pki:
+  ansible_callback_ca:
 
 networks:
   piping:
     driver: bridge
+  # Stock job network: no Internet, host gateway or control-plane routes.
+  jobs:
+    name: ${COMPOSE_PROJECT_NAME:-piping}-jobs
+    driver: bridge
+    internal: true
+    driver_opts:
+      # No default gateway in either family; internal alone is not the contract.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+      com.docker.network.bridge.gateway_mode_ipv6: isolated

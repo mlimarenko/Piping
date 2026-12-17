@@ -37,11 +37,11 @@ vi.mock("@/features/assistant", () => ({
   ),
 }));
 
-function renderSidebar(path = "/playbooks") {
+function renderSidebar(path = "/playbooks", collapsed = false) {
   return render(
     <MemoryRouter initialEntries={[path]}>
       <AllPermissions>
-        <AppSidebar collapsed={false} onToggle={vi.fn()} />
+        <AppSidebar collapsed={collapsed} onToggle={vi.fn()} />
       </AllPermissions>
     </MemoryRouter>,
   );
@@ -66,8 +66,6 @@ describe("AppSidebar automation navigation", () => {
 
 describe("AppSidebar navigation labels", () => {
   it.each([
-    ["/observability?tab=discovery-settings", "Monitoring", "Collection & metrics"],
-    ["/observability/profiles/profile-1/edit", "Monitoring", "Collection & metrics"],
     ["/inventory/sync/mappings/mapping-1/edit", "Integrations", "Sync"],
     ["/administration/webhooks", "Integrations", "Webhooks"],
     ["/mcp", "Integrations", "MCP"],
@@ -79,16 +77,33 @@ describe("AppSidebar navigation labels", () => {
     expect(screen.getByRole("link", { name: item })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("navigation").querySelectorAll('[aria-current="page"]')).toHaveLength(1);
   });
-  it("gives a monitoring-only reader a working section without Administration", () => {
+  it.each([false, true])("links directly to Monitoring, retaining nested ownership (collapsed=%s)", collapsed => {
+    renderSidebar("/observability/profiles/profile-1/edit", collapsed);
+    const monitoring = screen.getByRole("link", { name: "Monitoring" });
+    expect(monitoring).toHaveAttribute("href", "/observability");
+    expect(monitoring).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Monitoring" })).not.toBeInTheDocument();
+  });
+  it("links a monitoring-only reader directly to Monitoring without Administration", () => {
     renderScopedSidebar(new Set(["MONITORING"]), "/observability");
-    expect(screen.getByRole("link", { name: "Collection & metrics" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Monitoring" })).toHaveAttribute("aria-current", "page");
     expect(screen.queryByRole("button", { name: "Administration" })).toBeNull();
   });
-  it("gives an SSO-only reader an Administration destination without the access directory", () => {
+  it("links an SSO-only reader directly to SSO without empty group headers", () => {
     renderScopedSidebar(new Set(["KEYCLOAK"]), "/access-control?tab=sso");
-    expect(screen.getByRole("button", { name: "Administration" })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("link", { name: "SSO" })).toHaveAttribute("aria-current", "page");
+    const sso = screen.getByRole("link", { name: "SSO" });
+    expect(sso).toHaveAttribute("href", "/access-control?tab=sso");
+    expect(sso).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("button", { name: "Administration" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Access & Audit" })).toBeNull();
+  });
+  it("keeps personal settings out of the sidebar even when they are the landing page", () => {
+    renderScopedSidebar(new Set(), "/user/settings");
+    const nav = screen.getByRole("navigation");
+    expect(nav.querySelector('a[href="/user/settings"]')).toBeNull();
+    expect(screen.queryByRole("button", { name: "Account" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "MCP" })).toHaveAttribute("href", "/mcp");
+    expect(nav.querySelector('[aria-current="page"]')).toBeNull();
   });
   it("keeps integrations permission-scoped while exposing personal MCP setup", () => {
     renderScopedSidebar(new Set(["WEBHOOK"]), "/administration/webhooks");
@@ -105,7 +120,7 @@ describe("AppSidebar navigation labels", () => {
   });
   it("does not select the connection workspace when a nested proxy destination is denied", () => {
     renderScopedSidebar(new Set(["CONNECTION_TARGET"]), "/connections/proxies/node-1/edit");
-    expect(screen.getByRole("button", { name: "Connections" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("link", { name: "Connections" })).toHaveAttribute("href", "/connections");
     expect(screen.getByRole("navigation").querySelector('[aria-current="page"]')).toBeNull();
   });
   it("selects Administration and the proxy catalogue on nested proxy assignments", () => {
@@ -133,11 +148,23 @@ describe("AppSidebar navigation labels", () => {
     expect(active).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("navigation").querySelectorAll('[aria-current="page"]')).toHaveLength(1);
   });
-  it("only expands the current section on first load", () => {
+  it("keeps one group open and follows the selected destination", () => {
     renderSidebar("/inventory/resources");
-    expect(screen.getByRole("button", { name: "Inventory" })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByRole("button", { name: "Connections" })).toHaveAttribute("aria-expanded", "false");
+    const inventory = screen.getByRole("button", { name: "Inventory" });
+    const connections = screen.getByRole("button", { name: "Connections" });
+    expect(inventory).toHaveAttribute("aria-expanded", "true");
+    expect(connections).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByRole("link", { name: "Resources" })).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(connections);
+    expect(inventory).toHaveAttribute("aria-expanded", "false");
+    expect(connections).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByRole("link", { name: "Workspace" }));
+    expect(screen.getByRole("link", { name: "Workspace" })).toHaveAttribute("aria-current", "page");
+
+    fireEvent.click(screen.getByRole("link", { name: "Monitoring" }));
+    expect(connections).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("link", { name: "Monitoring" })).toHaveAttribute("aria-current", "page");
   });
 
   it("notifies the mobile shell when a destination is selected", () => {
@@ -162,12 +189,9 @@ describe("AppSidebar navigation labels", () => {
     expect(label?.textContent).toBeTruthy();
     expect(label).toHaveClass("whitespace-normal");
     expect(label).toHaveClass("break-words");
-    expect(label).toHaveClass("line-clamp-2");
+    expect(label).not.toHaveClass("line-clamp-2");
     expect(label).not.toHaveAttribute("title");
-    Object.defineProperty(label, "scrollHeight", { value: 60 });
-    Object.defineProperty(label, "clientHeight", { value: 30 });
-    fireEvent.focus(label!);
-    expect(screen.getByRole("tooltip")).toHaveTextContent(label!.textContent);
+    expect(item).toHaveAccessibleName(label!.textContent);
 
     const sectionHeaderLabel = nav.querySelector("button[aria-expanded] span");
     expect(sectionHeaderLabel).not.toBeNull();

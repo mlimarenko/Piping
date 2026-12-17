@@ -13,6 +13,7 @@ pub mod collected_presence;
 pub mod content_type;
 pub mod decimal;
 pub mod discovery_host;
+pub mod host_comments;
 pub mod object_ref;
 pub mod search;
 

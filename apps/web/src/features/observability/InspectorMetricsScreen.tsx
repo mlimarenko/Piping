@@ -27,12 +27,12 @@ import { Hint } from "@/shared/ui-shared/Hint";
 import { PageActions } from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { Button } from "@/shared/ui-primitives/button";
-import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import {
   createAlertSourceAssignment,
   createMetricSetAssignment,
@@ -434,7 +434,7 @@ const InspectorMetricsScreen = () => {
         </DropdownMenuItem>
       )}
       {canDelete && (
-        <DropdownMenuItem variant="destructive"
+        <DropdownMenuItem data-variant="destructive"
           disabled={deleting}
           onSelect={() => { returnFocus.current = rowTriggers.current.get(id) ?? null; setDeleteTarget({ label, confirm: onDelete }); }}
         >
@@ -684,12 +684,6 @@ const InspectorMetricsScreen = () => {
       render: (row) => (
         <div className="min-w-0">
           <p className="truncate text-sm font-medium text-foreground">{row.name}</p>
-          <p className="truncate text-xs text-muted-foreground">
-            {t("observability.set.itemCount", {
-              count: row.items.length,
-              defaultValue: `${row.items.length} metrics`,
-            })}
-          </p>
         </div>
       ),
     },
@@ -699,7 +693,10 @@ const InspectorMetricsScreen = () => {
       width: "110px",
       getSortValue: (row) => row.items.length,
       render: (row) => (
-        <span className="text-xs tabular-nums text-foreground">{row.items.length}</span>
+        <span className="text-xs tabular-nums text-foreground">{t("observability.set.itemCount", {
+          count: row.items.length,
+          defaultValue: `${row.items.length} metrics`,
+        })}</span>
       ),
     },
     {
@@ -949,18 +946,6 @@ const InspectorMetricsScreen = () => {
             defaultValue: "Bind a data source and a metric group to a scope to define what the inspector shows.",
           })}
           className="min-h-[260px] py-8"
-          actions={canCreate && (
-            <>
-              <Button variant="outline" className="gap-1.5" onClick={() => setQsAssignDialog({ open: true, editing: null })}>
-                <Plus className="h-3.5 w-3.5" />
-                {t("observability.workbench.assignSource", { defaultValue: "Assign source" })}
-              </Button>
-              <Button className="gap-1.5" onClick={() => setSetAssignDialog({ open: true, editing: null })}>
-                <Plus className="h-3.5 w-3.5" />
-                {t("observability.workbench.assignGroup", { defaultValue: "Assign group" })}
-              </Button>
-            </>
-          )}
         />
       }
     />
@@ -1002,12 +987,6 @@ const InspectorMetricsScreen = () => {
             defaultValue: "Define queries, then group them into sets.",
           })}
           className="min-h-[260px] py-8"
-          actions={canCreate && (
-            <Button className="gap-1.5" onClick={() => { void navigate(observabilityNewHref(METRIC_QUERIES.base)); }}>
-              <Plus className="h-3.5 w-3.5" />
-              {t("observability.metric.add", { defaultValue: "New metric" })}
-            </Button>
-          )}
         />
       }
     />
@@ -1050,12 +1029,6 @@ const InspectorMetricsScreen = () => {
             defaultValue: "Group metric queries into a reusable set.",
           })}
           className="min-h-[260px] py-8"
-          actions={canCreate && (
-            <Button className="gap-1.5" onClick={() => { void navigate(observabilityNewHref(METRIC_SETS.base)); }}>
-              <Plus className="h-3.5 w-3.5" />
-              {t("observability.set.add", { defaultValue: "New set" })}
-            </Button>
-          )}
         />
       }
     />
@@ -1108,12 +1081,6 @@ const InspectorMetricsScreen = () => {
             defaultValue: "Add one so inspectors can read metric values.",
           })}
           className="min-h-[260px] py-8"
-          actions={canCreate && (
-            <Button className="gap-1.5" onClick={() => { void navigate(observabilityNewHref(QUERY_SOURCES.base)); }}>
-              <Plus className="h-3.5 w-3.5" />
-              {t("observability.source.add", { defaultValue: "New source" })}
-            </Button>
-          )}
         />
       }
     />
@@ -1157,12 +1124,6 @@ const InspectorMetricsScreen = () => {
               defaultValue: "Add one so hosts can surface active alerts in lists.",
             })}
             className="min-h-[260px] py-8"
-            actions={canCreate && (
-              <Button className="gap-1.5" onClick={() => { void navigate(observabilityNewHref(ALERT_SOURCES.base)); }}>
-                <Plus className="h-3.5 w-3.5" />
-                {t("observability.alertSource.add", { defaultValue: "New alert source" })}
-              </Button>
-            )}
           />
         }
       />
@@ -1200,12 +1161,6 @@ const InspectorMetricsScreen = () => {
               defaultValue: "Bind an alert source to a scope to start correlating alerts to hosts.",
             })}
             className="min-h-[260px] py-8"
-            actions={canCreate && (
-              <Button variant="outline" className="gap-1.5" onClick={() => setAlertAssignDialog({ open: true, editing: null })}>
-                <Plus className="h-3.5 w-3.5" />
-                {t("observability.assign.assignAlert", { defaultValue: "Assign alert source" })}
-              </Button>
-            )}
           />
         }
       />
@@ -1252,9 +1207,9 @@ const InspectorMetricsScreen = () => {
       <Tabs
         value={workbenchView}
         onValueChange={(value) => setWorkbenchView(value as InspectorWorkbenchView)}
-        className="flex min-h-0 min-w-0 flex-col gap-3"
+        className="flex min-h-0 min-w-0 flex-col"
       >
-        <SectionTabs items={workbenchTabs} activeValue={workbenchView} />
+        <SectionTabs aria-label={t("observability.title")} items={workbenchTabs} />
         <TabsContent value="profiles" className="mt-0 min-h-0 flex-1">
           {renderProfilesView()}
         </TabsContent>

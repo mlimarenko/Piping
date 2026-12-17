@@ -1,10 +1,8 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Video } from "lucide-react";
-import { cn } from "@/shared/lib/utils";
-import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import { TogglePill, TogglePillGroup } from "@/shared/ui-shared/TogglePill";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui-primitives/select";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import DeviceSnapshotView from "@/features/connections/components/connections/DeviceSnapshotView";
 import DeviceLiveView from "@/features/connections/components/connections/DeviceLiveView";
@@ -38,19 +36,18 @@ function CameraControl({
   targetId,
   capabilities,
   infoChannelCount,
-  className,
   active = true,
 }: Readonly<{
   targetId: string;
   capabilities?: DeviceCapabilities;
   infoChannelCount?: number | null;
-  className?: string;
   /** Host-surface active flag (false when the CCTV session tab is backgrounded
    * in the same window); threaded to the live grid/view to pause its streams. */
   active?: boolean;
 }>) {
   const { t } = useTranslation();
   const [selected, setSelected] = useState<number>(1);
+  const focusFromGrid = useRef(false);
   // View settings (single/grid, stream/stills, grid shape) persist per target.
   const [settings, setSettings] = useState<LiveViewSettings>(() =>
     loadLiveViewSettings(targetId),
@@ -79,8 +76,7 @@ function CameraControl({
   const view = deriveViewState(capabilities, channels, settings, selected);
 
   return (
-    // Small split panes scroll controls rather than squeezing the picture to a strip.
-    <SurfaceCard className={cn("flex min-h-0 flex-col p-4", className)}>
+    <div className="@container/camera flex min-w-0 flex-col">
       <LiveViewHeader
         channelCount={channels.length}
         showChannelCount={view.showSelector}
@@ -101,7 +97,16 @@ function CameraControl({
       ) : (
         !view.isGrid &&
         view.showSelector && (
-          <ChannelSelector channels={channels} selected={view.activeChannel} onSelect={setSelected} />
+          <ChannelSelector
+            channels={channels}
+            selected={view.activeChannel}
+            onSelect={setSelected}
+            onMount={(group) => {
+              if (!group || !focusFromGrid.current) return;
+              focusFromGrid.current = false;
+              group.querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus();
+            }}
+          />
         )
       )}
 
@@ -121,6 +126,7 @@ function CameraControl({
           updateSettings({ cells });
         }}
         onFocusChannel={(channel) => {
+          focusFromGrid.current = true;
           setSelected(channel);
           updateSettings({ mode: "single" });
         }}
@@ -143,7 +149,7 @@ function CameraControl({
           )}
         </div>
       )}
-    </SurfaceCard>
+    </div>
   );
 }
 
@@ -243,18 +249,15 @@ function LiveViewHeader({
   const { t } = useTranslation();
   return (
     <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2">
-      <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-accent text-primary">
-        <Video className="h-4 w-4" />
-      </div>
       <h2 className="text-sm font-semibold text-foreground">
-        {t("deviceDashboard.liveView", "Live view")}
+        {canStream ? t("deviceDashboard.liveView") : t("connections.video.sourceStills")}
       </h2>
-      <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">
-        {showChannelCount && (
-          <span className="mr-1 text-xs text-muted-foreground">
-            {t("deviceDashboard.channelCount", "{{count}} channels", { count: channelCount })}
-          </span>
-        )}
+      {showChannelCount && (
+        <span className="text-xs text-muted-foreground">
+          {t("deviceDashboard.channelCount", "{{count}} channels", { count: channelCount })}
+        </span>
+      )}
+      {(canStream || gridAvailable) && <div className="flex min-w-0 flex-wrap items-center gap-1.5 @md/camera:ml-auto">
         {canStream && (
           <TogglePillGroup<LiveViewSource>
             value={source}
@@ -276,18 +279,21 @@ function LiveViewHeader({
           />
         )}
         {isGrid && (
-          <select
-            value={layout}
-            aria-label={t("connections.video.gridLayout", "Grid size")}
-            onChange={(event) => onSelectLayout(Number(event.target.value) as GridLayout)}
-            className="control-surface h-8 rounded-md px-2 text-sm"
+          <Select
+            value={String(layout)}
+            onValueChange={(value) => onSelectLayout(Number(value) as GridLayout)}
           >
-            <option value={2}>2×2</option>
-            <option value={3}>3×3</option>
-            <option value={4}>4×4</option>
-          </select>
+            <SelectTrigger aria-label={t("connections.video.gridLayout", "Grid size")} className="w-auto">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="2">2×2</SelectItem>
+              <SelectItem value="3">3×3</SelectItem>
+              <SelectItem value="4">4×4</SelectItem>
+            </SelectContent>
+          </Select>
         )}
-      </div>
+      </div>}
     </div>
   );
 }
@@ -377,15 +383,18 @@ function ChannelSelector({
   channels,
   selected,
   onSelect,
+  onMount,
 }: Readonly<{
   channels: DeviceChannel[];
   selected: number;
   onSelect: (index: number) => void;
+  onMount: (group: HTMLDivElement | null) => void;
 }>) {
   const { t } = useTranslation();
   return (
     <div
-      className="mb-3 flex shrink-0 gap-1.5 overflow-x-auto stable-scrollbar-gutter pb-1"
+      ref={onMount}
+      className="mb-3 flex shrink-0 gap-1.5 overflow-x-auto p-1"
       role="group"
       aria-label={t("deviceDashboard.channels", "Channels")}
     >
@@ -395,11 +404,9 @@ function ChannelSelector({
           ? `${channel.index} · ${channel.name.trim()}`
           : `${t("deviceDashboard.channelShort", "Ch")} ${channel.index}`;
         return (
-          <span key={channel.index} className="shrink-0">
-            <TogglePill active={isActive} onClick={() => onSelect(channel.index)} shape="md">
-              {label}
-            </TogglePill>
-          </span>
+          <TogglePill key={channel.index} active={isActive} onClick={() => onSelect(channel.index)} shape="md" className="max-w-full shrink-0">
+            {label}
+          </TogglePill>
         );
       })}
     </div>

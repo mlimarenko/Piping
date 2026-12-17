@@ -88,6 +88,28 @@ describe("single-record mapping preview", () => {
     expect(api.GET).not.toHaveBeenCalled();
   });
 
+  it("does not fetch or preview a sample after the rule's numeric conditions become unreadable", async () => {
+    api.POST.mockResolvedValue(result("EAST"));
+    const { rerender } = render(view({ ...config, selection: {
+      filters: { "dcim.devices": { include_ids: ["1"] } },
+    } }));
+    await waitFor(() => expect(values()).toEqual(['"east"', '"EAST"']));
+    api.GET.mockClear();
+    api.POST.mockClear();
+    vi.useFakeTimers();
+    try {
+      rerender(view({ ...config, selection_numbers_exact: false, selection: {
+        filters: { "dcim.devices": { include: [{ field: "weight", equals: 1 }] } },
+      } }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(api.GET).not.toHaveBeenCalled();
+      expect(api.POST).not.toHaveBeenCalled();
+      expect(values()).toEqual([]);
+      expect(screen.queryByRole("button", { name: copy.pasteSampleJson })).not.toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent(/numeric conditions/i);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("does not display an old field value or raw diagnostic after an evaluation error", async () => {
     api.POST.mockResolvedValueOnce(result("EAST"));
     const { rerender } = render(view());

@@ -1,62 +1,14 @@
-import { type ReactNode } from "react";
-import { HelpCircle, Braces } from "lucide-react";
+import { Braces } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
-import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui-primitives/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/shared/ui-primitives/tooltip";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
 import type { TokenOption } from "./templateEditorHelp";
-
-/**
- * Small help affordance: an info icon that reveals explanatory copy on hover or
- * keyboard focus. Used to demystify every non-obvious field in the template
- * authoring surface (value types, conflict policies, placeholder syntax, …).
- */
-export function FieldHelp({
-  text,
-  className,
-  side = "top",
-}: {
-  text: ReactNode;
-  className?: string;
-  side?: "top" | "right" | "bottom" | "left";
-}) {
-  const { t } = useTranslation();
-  if (!text) return null;
-  return (
-    <Tooltip delayDuration={150}>
-      <TooltipTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          aria-label={t("inventory.templates.editor.help")}
-          className={cn(
-            "inline-flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            className,
-          )}
-        >
-          <HelpCircle className="h-3 w-3" />
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent side={side} className="max-w-[260px] text-xs leading-relaxed">
-        {text}
-      </TooltipContent>
-    </Tooltip>
-  );
-}
 
 /**
  * Insert-assist menu for `{{token}}` fields. Surfaces the available variable

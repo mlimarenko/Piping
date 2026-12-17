@@ -11,21 +11,23 @@ const SelectValue = SelectPrimitive.Value;
 
 const SelectTrigger = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Trigger>,
-  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger>
->(({ className, children, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Trigger> & { wrap?: boolean }
+>(({ className, children, wrap, ...props }, ref) => (
   <SelectPrimitive.Trigger
     ref={ref}
     data-slot="select-trigger"
     className={cn(
-      "control-surface flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 text-sm placeholder:text-muted-foreground disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
-      CONTROL_HEIGHT,
+      "control-surface flex w-full min-w-0 items-center justify-between gap-[min(.5rem,8px)] px-[min(.75rem,12px)] text-sm placeholder:text-muted-foreground",
+      wrap
+        ? "h-auto min-h-9 py-1.5 text-start [overflow-wrap:anywhere] max-md:min-h-11 pointer-coarse:min-h-11"
+        : `${CONTROL_HEIGHT} py-2 [&>span]:line-clamp-1`,
       className,
     )}
     {...props}
   >
     {children}
     <SelectPrimitive.Icon asChild>
-      <ChevronDown className="h-4 w-4 opacity-50" />
+      <ChevronDown className="size-[min(1rem,24px)] shrink-0 text-muted-foreground" />
     </SelectPrimitive.Icon>
   </SelectPrimitive.Trigger>
 ));
@@ -62,17 +64,26 @@ SelectScrollDownButton.displayName = SelectPrimitive.ScrollDownButton.displayNam
 const SelectContent = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Content>
->(({ className, children, position = "popper", ...props }, ref) => (
+>(({ className, children, position = "popper", onCloseAutoFocus, ...props }, ref) => (
   <SelectPrimitive.Portal>
     <SelectPrimitive.Content
       ref={ref}
       className={cn(
         "surface-popover relative z-50 max-h-96 min-w-[8rem] overflow-hidden rounded-md text-popover-foreground data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2",
         position === "popper" &&
-          "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1",
+          "min-w-[min(8rem,var(--radix-select-content-available-width))] max-w-[var(--radix-select-content-available-width)] max-h-[min(24rem,var(--radix-select-content-available-height))]",
         className,
       )}
       position={position}
+      sideOffset={4}
+      onCloseAutoFocus={event => {
+        // A parent focus trap can park focus on the dialog before Radix restores the trigger.
+        const focused = document.activeElement;
+        if (focused && focused !== document.body && !focused.matches('[role="dialog"][tabindex="-1"]')) {
+          event.preventDefault();
+        }
+        onCloseAutoFocus?.(event);
+      }}
       {...props}
     >
       <SelectScrollUpButton />
@@ -80,7 +91,7 @@ const SelectContent = React.forwardRef<
         className={cn(
           "p-1",
           position === "popper" &&
-            "h-[var(--radix-select-trigger-height)] w-full min-w-[var(--radix-select-trigger-width)]",
+            "w-full min-w-[min(var(--radix-select-trigger-width),var(--radix-select-content-available-width))]",
         )}
       >
         {children}
@@ -106,14 +117,14 @@ const SelectItem = React.forwardRef<
   <SelectPrimitive.Item
     ref={ref}
     className={cn(
-      "relative flex min-h-9 w-full cursor-default select-none items-center rounded-sm py-2 pl-8 pr-2 text-sm outline-none data-[disabled]:pointer-events-none data-[disabled]:opacity-50 focus:bg-accent focus:text-accent-foreground",
+      "relative flex min-h-9 w-full cursor-pointer select-none items-center rounded-sm py-[min(.5rem,8px)] pl-[min(2rem,40px)] pr-[min(.5rem,8px)] text-sm [overflow-wrap:anywhere] outline-none pointer-coarse:min-h-[44px] data-[disabled]:pointer-events-none data-[disabled]:opacity-50 focus:bg-accent focus:text-accent-foreground",
       className,
     )}
     {...props}
   >
-    <span className="absolute left-2 flex h-3.5 w-3.5 items-center justify-center">
+    <span className="absolute left-[8px] flex size-[min(1rem,24px)] items-center justify-center">
       <SelectPrimitive.ItemIndicator>
-        <Check className="h-4 w-4" />
+        <Check className="size-full" />
       </SelectPrimitive.ItemIndicator>
     </span>
 

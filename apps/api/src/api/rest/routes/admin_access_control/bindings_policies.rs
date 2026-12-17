@@ -2,6 +2,8 @@ use super::*;
 use crate::api::permission_helpers::ensure_access_with_resource;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Query, RequireAuthenticated};
 
+pub(crate) const ROLE_ASSIGNMENTS_ROUTE: &str = "/api/v1/admin/access-control/role-assignments";
+
 macro_rules! access_control_admin {
     ($state:expr) => {
         $state.services.access_control_admin.clone()
@@ -271,17 +273,15 @@ pub async fn create_role_assignment(
     // grant scoped to one subordinate role would otherwise assign the
     // administrator role. The concrete role id keeps delegation possible — a
     // policy that names this role authorizes assigning exactly this role.
-    if let Err(error) = ensure_object_access(
-        &state,
-        &request_context,
-        Action::ManageRoles,
-        ResourceType::Role,
-        access_control_object_id(&ResourceType::Role, role_id),
-    )
-    .await
+    let recovery = match state
+        .services
+        .policy_evaluation
+        .ensure_role_assignment_access(&request_context, role_id, user_id)
+        .await
     {
-        return handle_app_error(error);
-    }
+        Ok(recovery) => recovery,
+        Err(error) => return handle_app_error(error),
+    };
 
     let assignment = DomainRoleAssignment {
         id: Uuid::now_v7(),
@@ -291,7 +291,7 @@ pub async fn create_role_assignment(
     };
 
     let service = access_control_admin!(state);
-    match service.create_role_assignment(assignment).await {
+    match service.create_role_assignment(assignment, recovery).await {
         Ok(assignment) => {
             record_access_control_mutation(
                 state.services.audit.as_ref(),

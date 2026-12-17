@@ -45,7 +45,7 @@ impl InventoryMutationAuthorizer for PermitAuthorizer {
 
 async fn migrated_pool() -> Result<sqlx::PgPool, Box<dyn std::error::Error + Send + Sync>> {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|e| format!("run migrations: {e}"))?;
     Ok(pool)

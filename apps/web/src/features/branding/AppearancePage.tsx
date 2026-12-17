@@ -58,6 +58,13 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+/** Palette identity the active mode actually applies; inactive fields stay drafted. */
+function activePalette(draft: DraftState): string {
+  if (draft.mode === "default") return "default";
+  if (draft.mode === "preset") return `preset:${draft.presetId}`;
+  return `custom:${draft.customHex}`;
+}
+
 /** Resolve the active base color from a draft, or `null` for the stock palette. */
 function draftBase(draft: DraftState): Hsl | null {
   if (draft.mode === "default") return null;
@@ -130,9 +137,7 @@ const AppearancePage = () => {
     (draft.appName !== baseline.appName ||
       draft.logoDataUrl !== baseline.logoDataUrl ||
       draft.faviconDataUrl !== baseline.faviconDataUrl ||
-      draft.mode !== baseline.mode ||
-      draft.presetId !== baseline.presetId ||
-      draft.customHex !== baseline.customHex);
+      activePalette(draft) !== activePalette(baseline));
   const { discardDialog } = useUnsavedChangesGuard(dirty);
 
   if (!draft) {
@@ -227,16 +232,13 @@ const AppearancePage = () => {
 
         {/* Logo + favicon */}
         <FormSection title={t("appearance.assets")}>
-          {/* Stack the pickers on narrow screens: side by side each column is
-              too narrow for the choose/clear action row, which then runs under
-              the neighbouring column. */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-4">
             <ImageField
               label={t("appearance.logo")}
               value={draft.logoDataUrl}
               inputRef={logoInputRef}
               onPick={() => logoInputRef.current?.click()}
-               onClear={() => { uploadRevision.current.logoDataUrl += 1; patch({ logoDataUrl: null }); }}
+              onClear={() => { uploadRevision.current.logoDataUrl += 1; patch({ logoDataUrl: null }); }}
               onChange={(f) => void handleUpload(f, "logoDataUrl")}
               chooseLabel={t("appearance.choose")}
               clearLabel={t("appearance.clear")}
@@ -246,7 +248,7 @@ const AppearancePage = () => {
               value={draft.faviconDataUrl}
               inputRef={faviconInputRef}
               onPick={() => faviconInputRef.current?.click()}
-               onClear={() => { uploadRevision.current.faviconDataUrl += 1; patch({ faviconDataUrl: null }); }}
+              onClear={() => { uploadRevision.current.faviconDataUrl += 1; patch({ faviconDataUrl: null }); }}
               onChange={(f) => void handleUpload(f, "faviconDataUrl")}
               chooseLabel={t("appearance.choose")}
               clearLabel={t("appearance.clear")}
@@ -257,7 +259,7 @@ const AppearancePage = () => {
         {/* Palette */}
         <FormSection title={t("appearance.palette")} className="lg:col-span-2">
           <div className="flex flex-col gap-4">
-            <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 xl:grid-cols-7">
+            <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,6rem),1fr))] gap-2">
               {PALETTE_PRESETS.map((preset) => {
                 const active = draft.mode === "preset" && draft.presetId === preset.id;
                 return (
@@ -269,7 +271,7 @@ const AppearancePage = () => {
                     className={cn(
                       "h-auto flex-col whitespace-normal gap-2 rounded-lg border bg-card p-2 transition-colors",
                       active
-                        ? "border-primary ring-1 ring-primary"
+                        ? "border-primary bg-accent"
                         : "border-input/30 hover:border-input/60",
                     )}
                   >
@@ -293,7 +295,7 @@ const AppearancePage = () => {
                 className={cn(
                   "h-9 rounded-md border bg-card px-3 text-sm transition-colors",
                   draft.mode === "custom"
-                    ? "border-primary text-primary ring-1 ring-primary"
+                  ? "border-primary bg-accent text-accent-foreground"
                     : "border-input/30 text-muted-foreground hover:border-input/60 hover:text-foreground",
                 )}
               >
@@ -304,7 +306,7 @@ const AppearancePage = () => {
                 aria-label={t("appearance.customColor")}
                 value={hslToHex(hexToHsl(draft.customHex) ?? DEFAULT_BASE)}
                 onChange={(e) => patch({ mode: "custom", customHex: e.target.value })}
-                className="h-9 w-10 cursor-pointer rounded-md border border-input bg-card p-1"
+                className="h-9 w-10 cursor-pointer rounded-md border border-input bg-card p-1 pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px]"
               />
               <Input
                 className="w-28 font-mono"
@@ -380,9 +382,10 @@ const ImageField = ({
   onChange,
   chooseLabel,
   clearLabel,
-}: ImageFieldProps) => (
-  <div className="space-y-2">
-    <span className="block text-sm font-medium text-foreground">{label}</span>
+}: ImageFieldProps) => {
+  const choose = useRef<HTMLButtonElement>(null);
+  return <fieldset className="min-w-0 space-y-2">
+    <legend className="text-sm font-medium text-foreground">{label}</legend>
     <div className="flex items-center justify-center h-16 w-16 rounded-lg border border-border/30 bg-card overflow-hidden">
       {value ? (
         <img src={value} alt={label} className="h-full w-full object-contain" />
@@ -402,25 +405,29 @@ const ImageField = ({
     />
     <div className="flex flex-wrap gap-1.5">
       <Button
+        ref={choose}
         variant="outline"
         size="sm"
-        className="h-9 gap-2"
+        aria-label={`${chooseLabel}: ${label}`}
         onClick={onPick}
       >
-        <Upload className="h-3 w-3" /> {chooseLabel}
+        <Upload className="size-4" aria-hidden /> {chooseLabel}
       </Button>
       {value && (
         <Button
           variant="ghost"
           size="sm"
-          className="h-9 gap-2"
-          onClick={onClear}
+          aria-label={`${clearLabel}: ${label}`}
+          onClick={() => {
+            choose.current?.focus();
+            onClear();
+          }}
         >
-          <X className="h-3 w-3" /> {clearLabel}
+          <X className="size-4" aria-hidden /> {clearLabel}
         </Button>
       )}
     </div>
-  </div>
-);
+  </fieldset>;
+};
 
 export default AppearancePage;

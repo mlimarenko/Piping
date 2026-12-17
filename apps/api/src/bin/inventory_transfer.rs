@@ -20,29 +20,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use piping_backend::contexts::playbooks::infrastructure::persistence::SqlxPlaybookRepository;
-use piping_backend::contexts::sync::application::inventory_preflight::{dry_run, preflight};
-use piping_backend::contexts::sync::application::inventory_transfer::{
-    ApplyRequest, PreparationRequest, TransferApplication, TransferReport, load_offline,
-    pin_descriptor, prepare_descriptor,
-};
-use piping_backend::contexts::sync::application::{PolicyPrincipalAuthority, PrincipalAuthority};
-use piping_backend::contexts::sync::domain::inventory_export::CaptureOutcome;
-use piping_backend::contexts::sync::domain::inventory_preflight::{
-    PreflightReport, Severity, catalog_digest, tool_digest,
-};
-use piping_backend::contexts::sync::domain::{TransferApproval, TransferScope};
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
-use piping_backend::contexts::sync::infrastructure::providers::netbox_snapshot_capture::MAX_SNAPSHOT_TRANSPORT_BYTES;
-use piping_backend::contexts::sync::infrastructure::providers::{
-    CaptureOptions, ImmutableInventorySource, capture_inventory, capture_snapshot,
-};
-use piping_backend::integrations::netbox::NetboxClient;
 use piping_inventory_domain::access_control::application::UserApiTokenService;
 use piping_inventory_domain::access_control::infrastructure::persistence::{
     SqlxPolicyRepository, SqlxRoleRepository, SqlxUserApiTokenRepository, SqlxUserRepository,
 };
 use piping_inventory_domain::cache::redis::client::build_connection_manager;
 use piping_inventory_domain::config::ApiTokenConfig;
+use piping_sync::application::inventory_preflight::{dry_run, preflight};
+use piping_sync::application::inventory_transfer::{
+    ApplyRequest, PreparationRequest, TransferApplication, TransferReport, load_offline,
+    pin_descriptor, prepare_descriptor,
+};
+use piping_sync::application::{PolicyPrincipalAuthority, PrincipalAuthority};
+use piping_sync::domain::inventory_export::CaptureOutcome;
+use piping_sync::domain::inventory_preflight::{
+    PreflightReport, Severity, catalog_digest, tool_digest,
+};
+use piping_sync::domain::{TransferApproval, TransferScope};
+use piping_sync::infrastructure::netbox::NetboxClient;
+use piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
+use piping_sync::infrastructure::providers::netbox_snapshot_capture::MAX_SNAPSHOT_TRANSPORT_BYTES;
+use piping_sync::infrastructure::providers::{
+    CaptureOptions, ImmutableInventorySource, capture_inventory, capture_snapshot,
+};
 use serde::Serialize;
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;

@@ -4,14 +4,7 @@ import { FileCode2, Rocket } from "lucide-react";
 
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type {
   PlaybookExecutionEnvironment,

@@ -20,17 +20,26 @@ export default function PageState({ kind, title, description, action, children }
   if (kind === "empty") return <div data-slot="page-state" role="status">
     <EmptyState icon={Inbox} title={title ?? t("noResults")} description={description} actions={action}>{children}</EmptyState>
   </div>;
-  const Icon = kind === "loading" ? Loader2 : AlertTriangle;
-  return <div data-slot="page-state" role={kind === "error" ? "alert" : "status"}
-    aria-busy={kind === "loading" || undefined}
-    className="flex min-h-40 w-full flex-col items-center justify-center gap-4 px-4 py-8 text-center">
-    <Icon className={kind === "loading" ? "size-6 animate-spin text-muted-foreground" : "size-6 text-muted-foreground"} aria-hidden />
-    <div className="flex min-w-0 max-w-prose flex-col gap-2">
-      <p className="text-sm font-medium text-foreground">{title ?? t(kind === "loading" ? "loading" : "dataTable.errorTitle")}</p>
+  if (kind === "error") return <div data-slot="page-state" className="flex min-w-0 flex-wrap items-start gap-2 px-4 py-4">
+    <div role="alert" className="flex min-w-0 items-start gap-2">
+      <AlertTriangle className="size-5 shrink-0 text-destructive" aria-hidden />
+      <div className="min-w-0">
+        <h2 className="text-sm font-semibold text-foreground">{title ?? t("dataTable.errorTitle")}</h2>
+        {description && <p className="text-sm leading-relaxed text-muted-foreground">{description}</p>}
+      </div>
+    </div>
+    {action}
+    {children && <div className="basis-full">{children}</div>}
+  </div>;
+  return <div data-slot="page-state" role="status"
+    className="flex min-w-0 flex-wrap items-start gap-2 px-4 py-4">
+    <Loader2 className="size-5 shrink-0 text-muted-foreground motion-safe:animate-spin" aria-hidden />
+    <div className="min-w-0">
+      <p className="text-sm font-medium text-foreground">{title ?? t("loading")}</p>
       {description && <p className="text-sm leading-relaxed text-muted-foreground">{description}</p>}
       {children}
     </div>
-    {action && <div className="flex flex-wrap items-center justify-center gap-2">{action}</div>}
+    {action}
   </div>;
 }
 

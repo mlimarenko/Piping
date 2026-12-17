@@ -245,7 +245,7 @@ async fn retried_event_batch_is_ingested_at_most_once() {
 #[ignore] // Requires PostgreSQL; run with: cargo test --test integration_playbook_event_batch_idempotency -- --ignored
 async fn failed_append_does_not_commit_the_idempotency_claim() {
     let db = build_test_db_pool().await.expect("db pool");
-    piping_backend::storage::database::migrations::run_migrations(&db)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db)
         .await
         .expect("run migrations");
     let (workspace, group_id, run_id, _) = seed_running_group_with_callback_token(&db)

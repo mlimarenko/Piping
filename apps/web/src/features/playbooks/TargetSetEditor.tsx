@@ -1,10 +1,11 @@
 import { useId, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui-primitives/button";
-import { Sheet, SheetTrigger, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/shared/ui-primitives/sheet";
+import { Input } from "@/shared/ui-primitives/input";
+import { Sheet, SheetTrigger, SheetContent, SheetTitle, SheetDescription } from "@/shared/ui-primitives/sheet";
+import { DialogHeader } from "@/shared/ui-primitives/dialog";
 
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
-import { Input } from "@/shared/ui-primitives/input";
 import type { SelectorFacet, SelectorModel } from "./selectorModel";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import { TARGET_SET_TEMPLATES } from "./targetSetTemplates";
@@ -17,6 +18,7 @@ import HostMultiSelectPicker from "./HostMultiSelectPicker";
 
 export function TargetSetEditor({
   editing,
+  autoFocusName = false,
   name,
   onNameChange,
   mode,
@@ -37,6 +39,7 @@ export function TargetSetEditor({
   focusFacet,
 }: Readonly<{
   editing: boolean;
+  autoFocusName?: boolean;
   name: string;
   onNameChange: (value: string) => void;
   mode: TargetSetMode;
@@ -81,14 +84,14 @@ export function TargetSetEditor({
       {memberLabelWarning && <p role="status" className="text-sm text-muted-foreground">{t("playbooks.page.selectorBuilder.memberLabelsUnavailable")}</p>}
       {mode === "dynamic" && preview && <Sheet open={previewOpen} onOpenChange={setPreviewOpen}>
         <SheetTrigger asChild><Button type="button" variant="outline" className="md:hidden">{t("playbooks.selectorPreview.title")}</Button></SheetTrigger>
-        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg"><SheetHeader><SheetTitle>{t("playbooks.selectorPreview.title")}</SheetTitle><SheetDescription>{t("playbooks.selectorPreview.description")}</SheetDescription></SheetHeader><div className="mt-4">{preview}</div></SheetContent>
+        <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg"><DialogHeader><SheetTitle>{t("playbooks.selectorPreview.title")}</SheetTitle><SheetDescription>{t("playbooks.selectorPreview.description")}</SheetDescription></DialogHeader><div className="mt-4">{preview}</div></SheetContent>
       </Sheet>}
       <div className={mode === "dynamic" && preview ? "grid min-w-0 items-start gap-4 md:grid-cols-2" : "min-w-0"}>
       <fieldset disabled={submitting} inert={submitting} className="flex min-w-0 flex-col gap-4">
         {!editing && onApplyTemplate && <FormField label={t("playbooks.targetOverrides.template")} htmlFor={`${fieldId}-template`}><SearchableSelect id={`${fieldId}-template`} value={templateKey ?? ""} onValueChange={onApplyTemplate} placeholder={t("playbooks.targetOverrides.chooseTemplate")} items={TARGET_SET_TEMPLATES.map(template => ({ id: template.key, label: t(`playbooks.page.targetSetTemplates.${template.key}.title`) }))} /></FormField>}
         {templateKey === "linuxVm" && <p className="text-sm text-muted-foreground">{t("playbooks.targetOverrides.chooseLinuxPlatform")}</p>}
         <FormField label={t("name")} htmlFor={`${fieldId}-name`}>
-           <Input id={`${fieldId}-name`} value={name} onChange={(event) => { if (!submitting) onNameChange(event.target.value); }} />
+           <Input id={`${fieldId}-name`} autoFocus={autoFocusName} value={name} onChange={(event) => { if (!submitting) onNameChange(event.target.value); }} />
         </FormField>
         <RadioGroup value={mode} disabled={submitting} onValueChange={(value) => {
           if (!submitting && (value === "dynamic" || value === "static")) onModeChange(value);

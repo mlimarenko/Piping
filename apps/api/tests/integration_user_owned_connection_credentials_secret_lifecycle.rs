@@ -661,6 +661,18 @@ impl SecretRepository for StubSecretRepository {
         ))
     }
 
+    async fn resolve_consumer_credential_revision(
+        &self,
+        _consumer_type: &str,
+        _consumer_id: Uuid,
+        _field_key: &str,
+    ) -> Result<
+        Option<piping_inventory_domain::secrets::domain::ResolvedCredentialRevision>,
+        AppError,
+    > {
+        Ok(None)
+    }
+
     async fn revalidate_consumer_credential(
         &self,
         _transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,

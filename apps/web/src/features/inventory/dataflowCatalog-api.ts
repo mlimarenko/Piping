@@ -61,9 +61,9 @@ export function dataflowGroupDescendants(groups: DataflowGroup[], id: string): S
 
 export type SiteAddressMode = "default" | "selected" | "all" | "oob";
 
-export async function listApplicationRoles(search?: string): Promise<ApplicationRole[]> {
+export async function listApplicationRoles(search?: string, signal?: AbortSignal): Promise<ApplicationRole[]> {
   return collectAllPages<ApplicationRole>(async (limit, offset) =>
-    unwrap(await apiClient.GET("/api/v1/inventory/application-roles", { params: { query: { limit, offset, search } } })), 100);
+    unwrap(await apiClient.GET("/api/v1/inventory/application-roles", { params: { query: { limit, offset, search } }, signal })), 100);
 }
 export async function createApplicationRole(body: ApplicationRoleCreate): Promise<ApplicationRole> {
   return unwrap(await apiClient.POST("/api/v1/inventory/application-roles", { body }));
@@ -75,9 +75,9 @@ export async function deleteApplicationRole(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/inventory/application-roles/{id}", { params: { path: { id } } });
 }
 
-export async function listApplications(search?: string): Promise<Application[]> {
+export async function listApplications(search?: string, signal?: AbortSignal): Promise<Application[]> {
   return collectAllPages<Application>(async (limit, offset) =>
-    unwrap(await apiClient.GET("/api/v1/inventory/applications", { params: { query: { limit, offset, search } } })), 100);
+    unwrap(await apiClient.GET("/api/v1/inventory/applications", { params: { query: { limit, offset, search } }, signal })), 100);
 }
 export async function getApplication(id: string): Promise<Application> {
   return unwrap(await apiClient.GET("/api/v1/inventory/applications/{id}", { params: { path: { id } } }));
@@ -92,9 +92,9 @@ export async function deleteApplication(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/inventory/applications/{id}", { params: { path: { id } } });
 }
 
-export async function listDataflowGroups(search?: string): Promise<DataflowGroup[]> {
+export async function listDataflowGroups(search?: string, signal?: AbortSignal): Promise<DataflowGroup[]> {
   return collectAllPages<DataflowGroup>(async (limit, offset) =>
-    unwrap(await apiClient.GET("/api/v1/inventory/dataflow-groups", { params: { query: { limit, offset, search } } })), 100);
+    unwrap(await apiClient.GET("/api/v1/inventory/dataflow-groups", { params: { query: { limit, offset, search } }, signal })), 100);
 }
 export async function getDataflowGroup(id: string): Promise<DataflowGroup> {
   return unwrap(await apiClient.GET("/api/v1/inventory/dataflow-groups/{id}", { params: { path: { id } } }));
@@ -109,9 +109,9 @@ export async function deleteDataflowGroup(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/inventory/dataflow-groups/{id}", { params: { path: { id } } });
 }
 
-export async function listAddressGroups(search?: string): Promise<AddressGroup[]> {
+export async function listAddressGroups(search?: string, signal?: AbortSignal): Promise<AddressGroup[]> {
   return collectAllPages<AddressGroup>(async (limit, offset) =>
-    unwrap(await apiClient.GET("/api/v1/inventory/address-groups", { params: { query: { limit, offset, search } } })), 100);
+    unwrap(await apiClient.GET("/api/v1/inventory/address-groups", { params: { query: { limit, offset, search } }, signal })), 100);
 }
 export async function getAddressGroup(id: string): Promise<AddressGroup> {
   return unwrap(await apiClient.GET("/api/v1/inventory/address-groups/{id}", { params: { path: { id } } }));

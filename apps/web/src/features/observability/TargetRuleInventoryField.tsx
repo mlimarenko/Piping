@@ -60,7 +60,7 @@ export function TargetRuleInventoryField({
   return (
     <div className="grid min-w-0 gap-2">
       {value.length > 0 && (
-        <ul className="flex min-w-0 flex-wrap gap-1" aria-label={label}>
+        <ul data-chip-list={id} className="flex min-w-0 flex-wrap gap-1" aria-label={label}>
           {value.map((selected) => {
             const name = names.resolve(field, selected);
             return (

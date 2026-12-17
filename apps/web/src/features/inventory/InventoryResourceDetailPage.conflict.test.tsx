@@ -25,7 +25,7 @@ const CONFLICT_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const OBJECT_ID = "12345678-1234-4234-8234-123456789012";
 const objectPath = `/inventory/resources/Devices/${OBJECT_ID}?return=${encodeURIComponent("/inventory/resources?entity=Devices")}#interfaces`;
 const conflictHref = `/inventory/sync/${PROVIDER_ID}/discrepancies?conflict=${CONFLICT_ID}`;
-const paired = { provider_id: PROVIDER_ID, conflict_id: CONFLICT_ID };
+const paired = { provider_id: PROVIDER_ID, conflict_id: CONFLICT_ID, provider_name: "Primary source" };
 
 const authUser = (id: string) => ({ id, username: id, roles: [], capabilities: [{ action: "READ", resourceType: "INVENTORY" }] });
 const confirmedRow = () => ({
@@ -68,7 +68,7 @@ describe("recorded discrepancy link on a confirmed object", () => {
     const client = scopedClient();
     client.setQueryData(["auth", "me"], authUser("reader-a"));
     get.mockResolvedValue(confirmedRow());
-    conflictLink.mockResolvedValue(paired);
+    conflictLink.mockResolvedValue([paired]);
     mount(client, true);
 
     const link = await screen.findByRole("link", { name: "Discrepancies" });
@@ -85,7 +85,7 @@ describe("recorded discrepancy link on a confirmed object", () => {
     const client = scopedClient();
     client.setQueryData(["auth", "me"], authUser("reader-a"));
     get.mockResolvedValue(confirmedRow());
-    conflictLink.mockResolvedValue(paired);
+    conflictLink.mockResolvedValue([paired]);
     const first = mount(client);
     expect(await screen.findByRole("link", { name: "Discrepancies" })).toHaveAttribute("href", conflictHref);
     first.unmount();
@@ -94,6 +94,52 @@ describe("recorded discrepancy link on a confirmed object", () => {
     conflictLink.mockReturnValue(new Promise(() => {}));
     mount(client);
     await waitFor(() => expect(conflictLink).toHaveBeenCalledTimes(2));
+    expect(screen.queryByRole("link", { name: "Discrepancies" })).toBeNull();
+  });
+
+  it("offers each permitted source and navigates to the selected discrepancy", async () => {
+    const client = scopedClient();
+    client.setQueryData(["auth", "me"], authUser("reader-a"));
+    get.mockResolvedValue(confirmedRow());
+    const second = { provider_id: "92834059-c39f-4b2d-aaf2-b8494920b472", conflict_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef", provider_name: "Secondary source" };
+    conflictLink.mockResolvedValue([paired, second]);
+    mount(client, true);
+
+    const trigger = await screen.findByRole("button", { name: "Discrepancies" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const first = await screen.findByRole("menuitem", { name: "Primary source" });
+    const other = screen.getByRole("menuitem", { name: "Secondary source" });
+    expect(first).toHaveAttribute("href", conflictHref);
+    const secondHref = `/inventory/sync/${second.provider_id}/discrepancies?conflict=${second.conflict_id}`;
+    expect(other).toHaveAttribute("href", secondHref);
+    fireEvent.click(other);
+    await waitFor(() => expect(screen.getByLabelText("Source route")).toHaveTextContent(secondHref));
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    await waitFor(() => expect(screen.getByLabelText("Object route")).toHaveTextContent(objectPath));
+  });
+
+  it("distinguishes identical source names without changing their destinations", async () => {
+    const client = scopedClient();
+    client.setQueryData(["auth", "me"], authUser("reader-a"));
+    get.mockResolvedValue(confirmedRow());
+    const second = { ...paired, provider_id: "92834059-c39f-4b2d-aaf2-b8494920b472", conflict_id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeef" };
+    conflictLink.mockResolvedValue([paired, second]);
+    mount(client);
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Discrepancies" }), { key: "Enter" });
+    const first = await screen.findByRole("menuitem", { name: new RegExp(`Primary source.*${PROVIDER_ID}`) });
+    const other = screen.getByRole("menuitem", { name: new RegExp(`Primary source.*${second.provider_id}`) });
+    expect(first).toHaveAttribute("href", conflictHref);
+    expect(other).toHaveAttribute("href", `/inventory/sync/${second.provider_id}/discrepancies?conflict=${second.conflict_id}`);
+  });
+
+  it("does not offer a choice when the lookup is denied", async () => {
+    const client = scopedClient();
+    client.setQueryData(["auth", "me"], authUser("reader-a"));
+    get.mockResolvedValue(confirmedRow());
+    conflictLink.mockRejectedValue(new Error("Forbidden"));
+    mount(client);
+    await waitFor(() => expect(conflictLink).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Discrepancies" })).toBeNull());
     expect(screen.queryByRole("link", { name: "Discrepancies" })).toBeNull();
   });
 });

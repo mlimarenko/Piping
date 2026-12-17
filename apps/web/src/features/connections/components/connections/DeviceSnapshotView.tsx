@@ -4,6 +4,7 @@ import { Pause, Play, RefreshCw } from "lucide-react";
 import { apiErrorFromResponse, API_BASE_URL, fetchWithSession } from "@/shared/api/client";
 import { useDocumentActive } from "@/shared/hooks/useDocumentActive";
 import { cn } from "@/shared/lib/utils";
+import { ActionGroup } from "@/shared/ui-primitives/action-group";
 import { Button } from "@/shared/ui-primitives/button";
 import type { ConnectionFailure } from "@/features/connections/connectionFailure";
 import ConnectionFailureOverlay from "./ConnectionFailureOverlay";
@@ -142,29 +143,22 @@ function DeviceSnapshotView({
       </div>
 
       {!hideControls && (
-        <div className="flex items-center justify-between gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-9 gap-2 text-sm"
-            onClick={refresh}
-          >
-            <RefreshCw className="h-3 w-3" />
+        <ActionGroup className="justify-between">
+          <Button type="button" variant="outline" size="sm" onClick={refresh}>
+            <RefreshCw />
             {t("connections.video.refresh", "Refresh")}
           </Button>
           <Button
             type="button"
             variant={autoRefresh ? "secondary" : "ghost"}
             size="sm"
-            className="h-9 gap-2 text-sm"
             aria-pressed={autoRefresh}
             onClick={() => setAutoRefresh((value) => !value)}
           >
-            {autoRefresh ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+            {autoRefresh ? <Pause /> : <Play />}
             {t("connections.video.autoRefresh", "Auto-refresh")}
           </Button>
-        </div>
+        </ActionGroup>
       )}
     </div>
   );

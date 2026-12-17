@@ -8,7 +8,7 @@ import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import FormSection from "@/shared/ui-shared/FormSection";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import PermissionPicker from "@/shared/ui-shared/PermissionPicker";
-import { TogglePillGroup } from "@/shared/ui-shared/TogglePill";
+import { TogglePill, TogglePillGroup } from "@/shared/ui-shared/TogglePill";
 import EntityTargetPicker from "@/features/user-settings/EntityTargetPicker";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
@@ -344,21 +344,13 @@ export default function UserTokenEditor() {
                   }),
                 ),
                 items: group.scopes.map((scope) => {
-                  const friendly = String(
-                    t(`accessControl.policies.actionLabels.${scope.action}`, {
-                      defaultValue: scope.action,
-                    }),
-                  );
-                  const desc = String(
-                    t(`accessControl.policies.actionDescriptions.${scope.action}`, {
-                      defaultValue: "",
-                    }),
-                  );
+                  const operation = scope.action === "cctv" ? scope.value : scope.action;
+                  const actionKey = operation.replace(":", "_");
                   return {
                     value: scope.value,
-                    label: friendly,
-                    hint: scope.action,
-                    description: desc ? `${friendly} — ${desc}` : friendly,
+                    label: t(`accessControl.policies.actionLabels.${actionKey}`, { defaultValue: operation }),
+                    hint: operation,
+                    description: t(`accessControl.policies.actionDescriptions.${actionKey}`, { defaultValue: "" }),
                     disabled: !isScopeGrantable(scope.value),
                     disabledReason: t("userSettings.scopeUnavailable"),
                   };
@@ -380,7 +372,7 @@ export default function UserTokenEditor() {
               isBundleActive={(bundle) => isSubsetSelected(bundle.values, selectedScopeValues)}
               onToggleBundle={(bundle) => toggleScopeBundle(bundle.values)}
               emptyLabel={t("noResults")}
-              groupClassName="p-3"
+              groupClassName="p-[min(.75rem,12px)]"
               renderGroupActions={(group) => {
                 const sourceGroup = scopeGroups.find(scopeGroup => scopeGroup.resourceType === group.key);
                 if (!sourceGroup) return null;
@@ -392,32 +384,14 @@ export default function UserTokenEditor() {
                 return (
                   <>
                     {readValues.length > 0 && (
-                      <Button variant="ghost" size="sm"
-                        type="button"
-                        aria-pressed={readActive}
-                        onClick={() => toggleScopeBundle(readValues)}
-                        className={`h-9 rounded-md border px-3 text-sm font-medium transition-colors ${
-                          readActive
-                            ? "border-border bg-accent text-primary"
-                            : "border-input/30 text-muted-foreground hover:border-input/60 hover:text-foreground"
-                        }`}
-                      >
+                      <TogglePill shape="md" active={readActive} onClick={() => toggleScopeBundle(readValues)}>
                         {t("userSettings.resourceReadToggle")}
-                      </Button>
+                      </TogglePill>
                     )}
                     {manageValues.length > 0 && (
-                      <Button variant="ghost" size="sm"
-                        type="button"
-                        aria-pressed={manageActive}
-                        onClick={() => toggleScopeBundle(manageValues)}
-                        className={`h-9 rounded-md border px-3 text-sm font-medium transition-colors ${
-                          manageActive
-                            ? "border-border bg-accent text-primary"
-                            : "border-input/30 text-muted-foreground hover:border-input/60 hover:text-foreground"
-                        }`}
-                      >
+                      <TogglePill shape="md" active={manageActive} onClick={() => toggleScopeBundle(manageValues)}>
                         {t("userSettings.resourceManageToggle")}
-                      </Button>
+                      </TogglePill>
                     )}
                   </>
                 );
@@ -428,15 +402,14 @@ export default function UserTokenEditor() {
             </FormFieldControl>
             </FormField>
 
-            {/* Advanced: per-scope resource targeting */}
             <Collapsible open={advancedTargetingOpen} onOpenChange={setAdvancedTargetingOpen}>
               <CollapsibleTrigger asChild>
                 <Button variant="ghost" size="sm"
                   type="button"
-                  className="h-9 flex w-full justify-start items-center gap-2 text-sm text-muted-foreground/80 hover:text-foreground select-none"
+                  className="h-auto w-full justify-start gap-2 whitespace-normal px-1 text-left text-sm pointer-coarse:min-h-11"
                 >
                   <ChevronRight
-                    className={`h-3.5 w-3.5 transition-transform ${
+                    className={`size-4 shrink-0 transition-transform ${
                       advancedTargetingOpen ? "rotate-90" : ""
                     }`}
                   />
@@ -452,16 +425,17 @@ export default function UserTokenEditor() {
                     {t("userSettings.advancedTargetingEmpty")}
                   </p>
                 ) : (
-                  <div className="space-y-1.5">
+                    <div className="space-y-1.5">
                     {distinctScopeValues(form.scopes).map((scopeValue) => (
                       <div
                         key={scopeValue}
-                        className="grid grid-cols-1 items-start gap-2 rounded-md border border-border/30 bg-card p-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]"
+                        className="grid grid-cols-1 items-start gap-2 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.4fr)]"
                       >
-                        <code className="min-w-0 truncate pt-1.5 font-mono text-xs text-foreground">
+                        <code className="min-w-0 pt-1.5 text-xs text-foreground [overflow-wrap:anywhere]">
                           {scopeValue}
                         </code>
                         <EntityTargetPicker
+                          scope={scopeValue}
                           resourceType={scopeResourceType(scopeValue)}
                           value={patternsForScope(form.scopes, scopeValue)}
                           onChange={(patterns) => setScopeTargets(scopeValue, patterns)}

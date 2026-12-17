@@ -4,7 +4,6 @@ import { Check, ChevronsUpDown, Loader2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui-primitives/button";
-import { CONTROL_HEIGHT } from "@/shared/ui-primitives/controlSize";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import {
   CommandPickerContent,
@@ -106,14 +105,12 @@ const SearchableSelect = <TId extends string = string>({
       {...rest}
       type="button"
       id={id}
-      variant="field"
+      variant="outline"
       role="combobox"
       aria-expanded={open}
       disabled={disabled}
       className={cn(
-        "w-full min-w-0 justify-between gap-2 px-3 text-sm font-normal",
-        CONTROL_HEIGHT,
-        selectedSubtitle && "h-auto min-h-9 py-1.5 max-md:h-auto max-md:min-h-11 pointer-coarse:h-auto pointer-coarse:min-h-11",
+        "h-auto min-h-9 w-full min-w-0 justify-between gap-2 px-3 py-1.5 text-sm font-normal max-md:min-h-11 pointer-coarse:min-h-11",
         !displayLabel && "text-muted-foreground",
         triggerClassName,
         className,
@@ -127,20 +124,10 @@ const SearchableSelect = <TId extends string = string>({
         {selected?.icon ? (
           <selected.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
         ) : null}
-        {selectedSubtitle ? (
-          <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">
-            <span className="truncate">
-              {displayLabel ?? placeholder ?? t("select")}
-            </span>
-            <span className="whitespace-normal break-words text-xs leading-4 text-muted-foreground">
-              {selectedSubtitle}
-            </span>
-          </span>
-        ) : (
-          <span className="truncate">
-            {displayLabel ?? placeholder ?? t("select")}
-          </span>
-        )}
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5 whitespace-normal [overflow-wrap:anywhere]">
+          <span>{displayLabel ?? placeholder ?? t("select")}</span>
+          {selectedSubtitle && <span className="text-xs leading-4 text-muted-foreground">{selectedSubtitle}</span>}
+        </span>
       </span>
       {isLoading ? (
         <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
@@ -189,15 +176,15 @@ const SearchableSelect = <TId extends string = string>({
                     isSelected ? "opacity-100" : "opacity-0",
                   )}
                 />
-                <span className="flex min-w-0 flex-1 flex-col">
+                <span className="flex min-w-0 flex-1 flex-col whitespace-normal [overflow-wrap:anywhere]">
                   <span className="inline-flex min-w-0 items-center gap-1.5">
                     {item.icon ? (
                       <item.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
                     ) : null}
-                    <span className="truncate">{item.label}</span>
+                    <span className="min-w-0">{item.label}</span>
                   </span>
                   {item.subtitle ? (
-                    <span className="truncate text-xs text-muted-foreground">{item.subtitle}</span>
+                    <span className="text-xs text-muted-foreground">{item.subtitle}</span>
                   ) : null}
                 </span>
               </CommandItem>

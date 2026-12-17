@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import ConnectionsPanel from "./ConnectionsPanel";
@@ -30,7 +30,13 @@ function StatefulPanel({ mobile = false }: { mobile?: boolean }) {
   const [selected, setSelected] = useState<string | null>("ssh");
   return <ConnectionsPanel {...props()} mobile={mobile} activeSessionId={selected} onSelectSession={setSelected} />;
 }
-const choose = (number: number, id: string) => fireEvent.change(screen.getByRole("combobox", { name: `Session in pane ${number}` }), { target: { value: id } });
+const paneChoice = (number: number) => screen.getByRole("combobox", { name: `Session in pane ${number}` });
+const choose = (number: number, protocol: string) => {
+  const trigger = paneChoice(number);
+  fireEvent.focus(trigger);
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  fireEvent.keyDown(screen.getByRole("option", { name: `${protocol.toUpperCase()} · ${protocol}-host` }), { key: "Enter" });
+};
 const openActions = (number: number) => {
   const paneTrigger = screen.queryByRole("button", { name: `Pane ${number} actions` });
   fireEvent.pointerDown(paneTrigger ?? screen.getByRole("button", { name: "Session and panel actions" }), { button: 0, ctrlKey: false });
@@ -41,6 +47,68 @@ const split = (number: number, orientation: "side-by-side" | "stacked") => {
 };
 
 describe("split connection panel", () => {
+  it("navigates folder tabs with the keyboard without remounting sessions", async () => {
+    render(<StatefulPanel />);
+    const viewer = screen.getByTestId("viewer-ssh");
+    const panel = screen.getByRole("tabpanel", { name: /ssh-host/ });
+    const first = screen.getByRole("tab", { name: /ssh-host/ });
+    const second = screen.getByRole("tab", { name: /rdp-host/ });
+    expect(first).toHaveAttribute("aria-controls", panel.id);
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowRight" });
+    await waitFor(() => expect(second).toHaveFocus());
+    expect(second).toHaveAttribute("aria-selected", "true");
+    expect(second).toHaveAttribute("aria-controls", panel.id);
+    expect(screen.getByRole("tabpanel", { name: /rdp-host/ })).toBe(panel);
+    expect(screen.getByTestId("viewer-ssh")).toBe(viewer);
+    expect(unmounts).not.toHaveBeenCalled();
+  });
+
+  it("keeps the dock toggle node and focus when the right rail collapses", () => {
+    function Fixture() {
+      const [expanded, setExpanded] = useState(true);
+      return <ConnectionsPanel {...props()} dockPosition="right" expanded={expanded}
+        onToggleExpand={() => setExpanded(value => !value)} />;
+    }
+    render(<Fixture />);
+    const toggle = screen.getByRole("button", { name: "Collapse" });
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Expand" })).toBe(toggle);
+    expect(toggle).toHaveFocus();
+    fireEvent.click(toggle);
+    expect(screen.getByRole("button", { name: "Collapse" })).toBe(toggle);
+    expect(toggle).toHaveFocus();
+  });
+
+  it("moves focus through the collapsed rail without opening a session", () => {
+    const callbacks = props();
+    render(<ConnectionsPanel {...callbacks} dockPosition="right" expanded={false} />);
+    const tabs = screen.getByRole("toolbar", { name: "Switch session or playbook" }).querySelectorAll("button");
+    tabs[0]!.focus();
+    fireEvent.keyDown(tabs[0]!, { key: "ArrowDown" });
+    expect(tabs[1]).toHaveFocus();
+    expect(callbacks.onToggleExpand).not.toHaveBeenCalled();
+    fireEvent.click(tabs[1]!);
+    expect(callbacks.onSelectSession).toHaveBeenCalledWith("rdp");
+    expect(callbacks.onToggleExpand).toHaveBeenCalledOnce();
+  });
+
+  it("reorders session tabs by dragging without closing a viewer", () => {
+    const reorder = vi.fn();
+    const callbacks = props();
+    render(<ConnectionsPanel {...callbacks} onReorderSessions={reorder} />);
+    const first = screen.getByRole("tab", { name: /ssh-host/ }).parentElement!;
+    const second = screen.getByRole("tab", { name: /rdp-host/ }).parentElement!;
+    const dataTransfer = { effectAllowed: "", dropEffect: "", setData: vi.fn() };
+    fireEvent.dragStart(first, { dataTransfer });
+    fireEvent.dragOver(second, { dataTransfer });
+    fireEvent.drop(second, { dataTransfer });
+    expect(reorder).toHaveBeenCalledWith(0, 1);
+    expect(callbacks.onCloseSession).not.toHaveBeenCalled();
+    expect(unmounts).not.toHaveBeenCalled();
+  });
+
   it("forwards focus requests only to the active viewer without remounting", () => {
     const { rerender } = render(<ConnectionsPanel {...props()} focusRequest={0} />);
     const viewer = screen.getByTestId("viewer-ssh");
@@ -84,9 +152,9 @@ describe("split connection panel", () => {
     fireEvent.click(blocked);
     expect(writes).not.toHaveBeenCalled();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    fireEvent.click(screen.getByRole("tab", { name: "Work group · 2" }));
-    expect(screen.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue("ssh");
-    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue("rdp");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Work group · 2" }), { button: 0 });
+    expect(paneChoice(1)).toHaveTextContent("SSH · ssh-host");
+    expect(paneChoice(2)).toHaveTextContent("RDP · rdp-host");
     expect(screen.getByRole("separator", { name: "Resize session panes" })).toHaveAttribute("aria-valuenow", "40");
     openActions(1);
     expect(screen.getByRole("menuitem", { name: "Split side by side" })).not.toHaveAttribute("aria-disabled", "true");
@@ -104,9 +172,9 @@ describe("split connection panel", () => {
         onPaneLayoutChange={next => { writes(next); saved = next; persist(next); }} />;
     }
     const { unmount } = render(<PreferenceFixture />);
-    fireEvent.click(screen.getAllByRole("tab")[0]!);
+    fireEvent.click(screen.getByRole("button", { name: /SSH.*ssh-host/ }));
     expect(screen.getByTestId("viewer-ssh")).toHaveAttribute("data-active", "true");
-    fireEvent.click(screen.getByRole("tab", { name: /VNC.*vnc-host/ }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /VNC.*vnc-host/ }), { button: 0 });
     expect(saved.focusedPaneId).toBe("pane-1");
     expect(saved.maximizedPaneId).toBe("pane-1");
     expect(saved.root).toMatchObject({ first: { sessionId: "ssh" }, second: { sessionId: "rdp" } });
@@ -114,7 +182,7 @@ describe("split connection panel", () => {
     unmount();
     render(<PreferenceFixture initialActive="vnc" initialExpanded />);
     expect(screen.getByTestId("viewer-vnc")).toHaveAttribute("data-active", "true");
-    fireEvent.click(screen.getByRole("tab", { name: "Work group · 2" }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Work group · 2" }), { button: 0 });
     expect(screen.getByTestId("viewer-ssh")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("viewer-rdp")).toHaveAttribute("data-visible", "false");
     expect(writes).toHaveBeenCalledTimes(1);
@@ -165,9 +233,9 @@ describe("split connection panel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh parent" }));
     expect(screen.getByTestId("viewer-vnc")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("viewer-rdp")).toHaveAttribute("data-visible", "false");
-    fireEvent.click(screen.getByRole("tab", { name: "Work group · 2" }));
-    expect(screen.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue("ssh");
-    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue("rdp");
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Work group · 2" }), { button: 0 });
+    expect(paneChoice(1)).toHaveTextContent("SSH · ssh-host");
+    expect(paneChoice(2)).toHaveTextContent("RDP · rdp-host");
     expect(screen.getByTestId("viewer-rdp")).toHaveAttribute("data-active", "true");
     expect(screen.getByTestId("viewer-vnc")).toHaveAttribute("data-visible", "false");
   });

@@ -8,8 +8,8 @@ import FormSelect from "@/shared/ui-shared/FormSelect";
 
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
-import { FieldHelp } from "./FieldHelp";
-import { ToggleField } from "./PlaybookFormFields";
+import { FieldHelp } from "@/shared/ui-shared/FieldHelp";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import type { ExecutionEnvironmentForm } from "./playbookFormModels";
 
 export function ExecutionEnvironmentEditor({
@@ -95,7 +95,7 @@ export function ExecutionEnvironmentEditor({
             }
           />
         </FormField>
-        <ToggleField
+        <SwitchRow
           label={t("enabled")}
           checked={form.enabled}
           disabled={submitting}

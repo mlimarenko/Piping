@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
+import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
 import { AllPermissions } from "@/test/permissions";
 import AccessProfilesPanel from "./AccessProfilesPanel";
 import type * as ObsApi from "./api";
@@ -26,17 +27,25 @@ vi.mock("./api", async (importOriginal) => {
   };
 });
 
-function mount() {
+function mount(permissions?: PermissionsValue) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <AllPermissions>
-        <AccessProfilesPanel />
-      </AllPermissions>
+      {permissions ? <PermissionsContext.Provider value={permissions}><AccessProfilesPanel /></PermissionsContext.Provider>
+        : <AllPermissions><AccessProfilesPanel /></AllPermissions>}
     </QueryClientProvider>,
   );
+}
+
+async function choose(label: string, value: string) {
+  const trigger = screen.getByRole("combobox", { name: new RegExp(`^${label}\\b`) });
+  trigger.focus();
+  fireEvent.keyDown(trigger, { key: "ArrowDown" });
+  const option = await screen.findByRole("option", { name: value });
+  fireEvent.keyDown(option, { key: "Enter" });
+  await waitFor(() => expect(trigger).toHaveFocus());
 }
 
 beforeEach(async () => {
@@ -81,23 +90,21 @@ describe("AccessProfilesPanel (PIP-258)", () => {
     fireEvent.change(screen.getByLabelText("Access profile slug"), {
       target: { value: "mtls-gateway" },
     });
-    fireEvent.change(screen.getByTestId("access-profile-mode"), {
-      target: { value: "mtls_gateway" },
-    });
+    await choose("Transport mode", "mtls_gateway");
 
-    // Incompatible combination (mtls_gateway + primary_ip) blocks save with actionable error.
-    fireEvent.change(screen.getByTestId("access-profile-target-source"), {
-      target: { value: "primary_ip" },
-    });
+    await choose("Target source", "primary_ip");
     expect(screen.getByTestId("access-profile-error")).toHaveTextContent(
       "mTLS gateway mode requires target source host_name or fqdn.",
     );
     expect(screen.getByTestId("access-profile-save-btn")).toBeDisabled();
 
-    // Restore valid target_source -> preview works -> create persists.
-    fireEvent.change(screen.getByTestId("access-profile-target-source"), {
-      target: { value: "host_name" },
-    });
+    await choose("Target source", "host_name");
+    await choose("Scheme", "http");
+    expect(screen.getByTestId("access-profile-error")).toHaveTextContent(
+      "mTLS gateway mode requires scheme https.",
+    );
+    expect(screen.getByTestId("access-profile-save-btn")).toBeDisabled();
+    await choose("Scheme", "https");
     fireEvent.click(screen.getByTestId("access-profile-preview-btn"));
     await waitFor(() => {
       expect(screen.getByTestId("access-profile-preview-output")).toHaveTextContent(
@@ -117,5 +124,17 @@ describe("AccessProfilesPanel (PIP-258)", () => {
         }),
       );
     });
+  });
+
+  it("does not expose access profile editing without the update capability", async () => {
+    mount({
+      roles: ["viewer"], isAdmin: false, userId: "reader", scopeKey: "test:reader",
+      can: (action, resource) => action === "READ" && resource === "MONITORING",
+      canAny: () => false, hasRole: role => role === "viewer",
+    });
+    await waitFor(() => expect(mocks.listAccessProfiles).toHaveBeenCalledOnce());
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("access-profile-save-btn")).not.toBeInTheDocument();
+    expect(mocks.createAccessProfile).not.toHaveBeenCalled();
   });
 });

@@ -22,7 +22,7 @@ import {
   PROFILES_BASE,
   TARGET_RULES_BASE,
 } from "@/features/observability/observabilityRoutes";
-import { PLAYBOOK_TAB_ROUTES, playbookRunGroupHref, playbookRunHref } from "@/features/playbooks/playbookNavigation";
+import { PLAYBOOK_TAB_ROUTES, playbookRunGroupHref } from "@/features/playbooks/playbookNavigation";
 import { projectFilesHref } from "@/features/playbooks/projectRoutes";
 import type {
   GlobalSearchResult,
@@ -122,10 +122,9 @@ const SECTION_DESTINATIONS: Readonly<Record<string, SectionRule>> = {
   "automation.projects": { kind: "detail", href: (record) => projectFilesHref(record.record_id) },
   "automation.run-groups": {
     kind: "detail",
-    href: (record) => playbookRunGroupHref(record.record_id, record.label),
+    href: (record) => playbookRunGroupHref(record.record_id),
   },
   "automation.runs": { kind: "run" },
-  "automation.service-principals": { kind: "list", route: { path: PLAYBOOK_TAB_ROUTES["service-principals"] }, seed: true },
   "automation.jobs": { kind: "list", route: { path: PLAYBOOK_TAB_ROUTES["job-templates"] }, seed: true },
   "automation.schedules": { kind: "list", route: { path: PLAYBOOK_TAB_ROUTES.schedules }, seed: true },
   "automation.environments": { kind: "list", route: { path: PLAYBOOK_TAB_ROUTES["execution-environments"] }, seed: true },
@@ -189,7 +188,6 @@ export const RECORD_TYPE_LABEL_KEYS: Readonly<Record<string, string>> = {
   "automation.execution_environment": "navItems.executionEnvironments",
   "automation.target_set": "navItems.targetSets",
   "automation.assignment": "navItems.assignments",
-  "automation.service_principal": "navItems.servicePrincipals",
   "automation.run_group": "globalSearch.resultKinds.runGroup",
   "automation.run": "navItems.runs",
   "automation.secret": "navItems.automationSecrets",
@@ -255,7 +253,7 @@ function resolveSection(
     }
     case "run":
       return record && record.record_id && destination.focus
-        ? playbookRunHref(destination.focus, record.label, record.record_id)
+        ? playbookRunGroupHref(destination.focus, record.record_id)
         : null;
     case "unavailable":
       return null;

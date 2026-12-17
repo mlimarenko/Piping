@@ -9,7 +9,7 @@ use crate::sandbox::{SandboxLimits, SandboxSpec};
 use anyhow::{Context, Result, ensure};
 use piping_contracts::playbook_runner::{
     AcquireAuth, AcquireAuthKind, AcquireFailureCode, AcquireProjectRequest,
-    AcquireProjectResponse, RUNNER_CONTRACT_VERSION, SnapshotContent, snapshot_tree_sha256,
+    AcquireProjectResponse, RUNNER_CONTRACT_VERSION, SnapshotContent, validate_acquired_snapshot,
 };
 
 fn destination(request: &AcquireProjectRequest) -> Result<(String, reqwest::Url)> {
@@ -233,7 +233,6 @@ pub(crate) fn collect_response(
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "invalid source commit"
     );
-    ensure!(response.entries.len() <= 2048, "too many acquired entries");
     let mut secrets: Vec<&[u8]> = Vec::new();
     match &request.auth {
         AcquireAuth::Anonymous => {}
@@ -258,21 +257,8 @@ pub(crate) fn collect_response(
         secrets.iter().all(|secret| !secret.is_empty()),
         "invalid issued credential"
     );
-    let mut total = 0usize;
+    let digest = validate_acquired_snapshot(&response.entries).map_err(anyhow::Error::msg)?;
     for entry in &response.entries {
-        ensure!(
-            !entry
-                .path
-                .split('/')
-                .any(|part| part == ".git" || part == ".gitmodules"),
-            "Git internals are not snapshot entries"
-        );
-        if let SnapshotContent::File { bytes, .. } = &entry.content {
-            ensure!(bytes.len() <= 2 * 1024 * 1024, "acquired file too large");
-            total = total
-                .checked_add(bytes.len())
-                .context("acquisition too large")?;
-        }
         let content = match &entry.content {
             SnapshotContent::File { bytes, .. } => bytes.as_slice(),
             SnapshotContent::Symlink { target } => target.as_bytes(),
@@ -291,10 +277,8 @@ pub(crate) fn collect_response(
             "acquisition contains issued credential"
         );
     }
-    ensure!(total <= 64 * 1024 * 1024, "acquisition too large");
     ensure!(
-        snapshot_tree_sha256(&response.entries).map_err(anyhow::Error::msg)?
-            == response.tree_sha256,
+        digest == response.tree_sha256,
         "acquisition digest mismatch"
     );
     Ok(response)
@@ -316,6 +300,15 @@ pub(crate) fn classify_failure(stderr: &[u8]) -> AcquireFailureCode {
             "reference not found" if code != AcquireFailureCode::AuthenticationFailed => {
                 code = AcquireFailureCode::ReferenceNotFound;
             }
+            "transport unavailable" if code == AcquireFailureCode::GitFailed => {
+                code = AcquireFailureCode::TransportUnavailable;
+            }
+            "unsupported repository tree" if code == AcquireFailureCode::GitFailed => {
+                code = AcquireFailureCode::UnsupportedRepositoryTree;
+            }
+            "snapshot limit exceeded" if code == AcquireFailureCode::GitFailed => {
+                code = AcquireFailureCode::SnapshotLimitExceeded;
+            }
             _ => {}
         }
     }
@@ -325,7 +318,7 @@ pub(crate) fn classify_failure(stderr: &[u8]) -> AcquireFailureCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use piping_contracts::playbook_runner::SnapshotEntry;
+    use piping_contracts::playbook_runner::{SnapshotEntry, snapshot_tree_sha256};
     use serde_json::json;
 
     fn request() -> AcquireProjectRequest {
@@ -383,6 +376,22 @@ mod tests {
             classify_failure(b"fatal: repository 'https://x.invalid/repo' not found\n"),
             AcquireFailureCode::GitFailed
         );
+        for (line, expected) in [
+            (
+                b"transport unavailable\n".as_slice(),
+                AcquireFailureCode::TransportUnavailable,
+            ),
+            (
+                b"unsupported repository tree\n".as_slice(),
+                AcquireFailureCode::UnsupportedRepositoryTree,
+            ),
+            (
+                b"snapshot limit exceeded\n".as_slice(),
+                AcquireFailureCode::SnapshotLimitExceeded,
+            ),
+        ] {
+            assert_eq!(classify_failure(line), expected);
+        }
         assert_eq!(classify_failure(b""), AcquireFailureCode::GitFailed);
     }
 
@@ -409,6 +418,27 @@ mod tests {
         altered = response;
         altered.destination = "ssh://user@other.test/repo.git".into();
         assert!(collect_response(&request, &serde_json::to_vec(&altered).unwrap()).is_err());
+    }
+
+    #[test]
+    fn canonical_response_rejects_lfs_even_with_matching_digest() {
+        let request = request();
+        let entries = vec![SnapshotEntry {
+            path: "asset".into(),
+            content: SnapshotContent::File {
+                bytes: b"version https://git-lfs.github.com/spec/v1\n".to_vec(),
+                executable: false,
+            },
+        }];
+        let response = AcquireProjectResponse {
+            acquisition_id: request.acquisition_id,
+            destination: request.url.clone(),
+            auth_kind: AcquireAuthKind::SshKey,
+            source_commit_oid: "a".repeat(40),
+            tree_sha256: snapshot_tree_sha256(&entries).unwrap(),
+            entries,
+        };
+        assert!(collect_response(&request, &serde_json::to_vec(&response).unwrap()).is_err());
     }
 
     #[test]

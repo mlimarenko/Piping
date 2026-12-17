@@ -43,6 +43,19 @@ export const INVENTORY_PARAM = {
 const CATEGORIZED_SET: ReadonlySet<string> = new Set<string>(CATEGORIZED_ENTITIES);
 const ENTITY_SET: ReadonlySet<string> = new Set<string>(INVENTORY_ENTITY_KEYS);
 
+export function inventoryResourceReturnPath(value: string | null, entity: InventoryEntityKey | null): string {
+  if (value?.startsWith("/") && !value.startsWith("//")) {
+    try {
+      const base = "https://inventory.invalid";
+      const url = new URL(value, base);
+      if (url.origin === base && !url.pathname.startsWith("//")) return `${url.pathname}${url.search}${url.hash}`;
+    } catch { /* Invalid destinations return to the owning list. */ }
+  }
+  return entity && CATEGORIZED_SET.has(entity)
+    ? `${INVENTORY_RESOURCES_PATH}?${new URLSearchParams({ entity })}`
+    : INVENTORY_RESOURCES_PATH;
+}
+
 /** Narrow an arbitrary string to a registered inventory entity key. */
 export function isInventoryEntityKey(
   value: string | null | undefined,
@@ -97,9 +110,10 @@ export function inventoryResourceEditPath(
   entity: InventoryEntityKey,
   resourceId: string,
   returnTo?: string,
+  section?: "interfaces" | "local-context",
 ): string {
   const base = `${INVENTORY_RESOURCES_PATH}/${encodeURIComponent(entity)}/${encodeURIComponent(resourceId)}/edit`;
-  return returnTo ? `${base}?return=${encodeURIComponent(returnTo)}` : base;
+  return `${base}${returnTo ? `?return=${encodeURIComponent(returnTo)}` : ""}${section ? `#${section}` : ""}`;
 }
 
 /** Parse the active rail entry (`?entity=<key>`) off the list URL. */

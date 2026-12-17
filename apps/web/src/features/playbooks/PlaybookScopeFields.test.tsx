@@ -26,7 +26,7 @@ function makeEntities(
 }
 
 describe("PlaybookScopeFields", () => {
-  it("shows the global hint and no entity picker for the global scope", () => {
+  it("requires no second field for the global scope", () => {
     render(
       <PlaybookScopeFields
         scopeKind="global"
@@ -37,7 +37,8 @@ describe("PlaybookScopeFields", () => {
       />,
     );
 
-    expect(screen.getByDisplayValue("Applies everywhere")).toBeInTheDocument();
+    expect(screen.getAllByRole("combobox")).toHaveLength(1);
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
   });
 
   it("resets the scope id when the kind changes", () => {
@@ -75,7 +76,7 @@ describe("PlaybookScopeFields", () => {
     );
 
     // The entity picker (second combobox) lists the role by name.
-    const entitySelect = screen.getAllByRole("combobox")[1]!;
+    const entitySelect = screen.getByRole("combobox", { name: /^Role/ });
     fireEvent.click(entitySelect);
     fireEvent.click(screen.getByRole("option", { name: "web" }));
 

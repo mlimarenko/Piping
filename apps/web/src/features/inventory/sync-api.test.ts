@@ -22,13 +22,17 @@ vi.mock("@/shared/api/client", async (importOriginal) => {
   };
 });
 
-import { ApiError } from "@/shared/api/client";
+import { ApiError, noReplayFetch } from "@/shared/api/client";
 import {
+  createProvider,
+  createSyncJob,
+  deleteProvider,
   getLatestSyncJob,
   getProvider,
   getSyncJob,
   listProviders,
   updateProvider,
+  updateSourcePrincipal,
   validateProvider,
 } from "./sync-api";
 
@@ -90,6 +94,46 @@ describe("updateProvider", () => {
         config: { base_url: "http://new.example.com" },
         is_enabled: undefined,
       },
+      // Every addressed provider write is no-replay: a plain enable/name toggle
+      // included, so a refreshed cookie never resends it automatically.
+      fetch: noReplayFetch,
+    });
+  });
+
+  it("accepts an abort signal for the no-replay write", async () => {
+    apiMocks.PATCH.mockResolvedValue({ data: SOURCE });
+    const controller = new AbortController();
+
+    await updateProvider(SOURCE.id, { enabled: false }, controller.signal);
+
+    expect(apiMocks.PATCH).toHaveBeenCalledWith("/api/v1/providers/{id}", {
+      params: { path: { id: SOURCE.id } },
+      body: { name: undefined, config: undefined, is_enabled: false },
+      fetch: noReplayFetch,
+      signal: controller.signal,
+    });
+  });
+});
+
+describe("createProvider", () => {
+  it("sends typed config and disables session replay for the credential write", async () => {
+    apiMocks.POST.mockResolvedValue({ data: SOURCE });
+
+    await createProvider({
+      providerId: "proxmox",
+      name: "PVE lab",
+      config: { base_url: "https://pve.example.com:8006", token_identity: "pve@pam!ro", ssl_verify: true, api_token: "secret" },
+      enabled: false,
+    });
+
+    expect(apiMocks.POST).toHaveBeenCalledWith("/api/v1/providers", {
+      body: {
+        provider_type: "proxmox",
+        name: "PVE lab",
+        config: { base_url: "https://pve.example.com:8006", token_identity: "pve@pam!ro", ssl_verify: true, api_token: "secret" },
+        is_enabled: false,
+      },
+      fetch: noReplayFetch,
     });
   });
 });
@@ -163,6 +207,24 @@ describe("run coverage projection", () => {
     expect(job?.stats).toEqual({ extracted: 0 });
   });
 
+  it("accepts the closed reason for a previously known record that was not observed", async () => {
+    apiMocks.GET.mockResolvedValue({
+      data: {
+        id: "job-1",
+        status: "completed",
+        stats: {},
+        coverage: { state: "partial", reasons: ["source_record_not_observed"] },
+      },
+    });
+
+    const job = await getLatestSyncJob(SOURCE.id);
+
+    expect(job?.coverage).toEqual({
+      state: "partial",
+      reasons: ["source_record_not_observed"],
+    });
+  });
+
   it("leaves a run without coverage unreported instead of calling it unknown", async () => {
     apiMocks.GET.mockResolvedValue({
       data: { id: "job-1", status: "completed", stats: {} },
@@ -187,7 +249,104 @@ describe("run coverage projection", () => {
   });
 });
 
+describe("run census projection", () => {
+  const RUN_ID = "01a23748-916b-77f7-af27-29221b70f6b5";
+  const OBSERVED_AT = "2026-01-12T00:02:00Z";
+  const run = (census: unknown) => ({
+    data: {
+      id: "job-7", provider_id: SOURCE.id, mapping_version: "cfg-1:3", status: "completed",
+      started_at: "2026-01-12T00:00:00Z", finished_at: OBSERVED_AT, stats: {}, census,
+    },
+  });
+
+  it("keeps an earlier read as history when the current area is unknown", async () => {
+    apiMocks.GET.mockResolvedValue(run({
+      state: "unavailable",
+      historical: { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: OBSERVED_AT, run_id: RUN_ID },
+    }));
+
+    const job = await getSyncJob("job-7");
+
+    // The current area is unknown, not "none", and the past read is carried
+    // separately rather than merged into it.
+    expect(job.census).toEqual({
+      state: "unavailable",
+      historical: { observedAt: OBSERVED_AT, mappingVersion: "cfg-1:3", runId: RUN_ID },
+    });
+  });
+
+  it.each([
+    { provider_id: "01a0f419-0000-4000-8000-000000000002", mapping_version: "cfg-1:3" },
+    { provider_id: SOURCE.id, mapping_version: "cfg-1:2" },
+  ])("does not borrow a past observation of another area ($provider_id / $mapping_version)", async (scope) => {
+    apiMocks.GET.mockResolvedValue(run({
+      state: "unavailable",
+      historical: { ...scope, observed_at: OBSERVED_AT, run_id: RUN_ID },
+    }));
+
+    const job = await getSyncJob("job-7");
+
+    expect(job.census).toEqual({ state: "unavailable" });
+  });
+
+  it("does not read a none that still carries a past read as a proven absence", async () => {
+    apiMocks.GET.mockResolvedValue(run({
+      state: "none",
+      historical: { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: OBSERVED_AT, run_id: RUN_ID },
+    }));
+
+    const job = await getSyncJob("job-7");
+
+    expect(job.census).toEqual({
+      state: "unavailable",
+      historical: { observedAt: OBSERVED_AT, mappingVersion: "cfg-1:3", runId: RUN_ID },
+    });
+  });
+
+  it.each([
+    { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: OBSERVED_AT, run_id: "not-a-run-id" },
+    { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: "invalid timestamp", run_id: RUN_ID },
+  ])("drops an unusable past observation instead of inventing a link", async (historical) => {
+    apiMocks.GET.mockResolvedValue(run({ state: "unavailable", historical }));
+
+    const job = await getSyncJob("job-7");
+
+    expect(job.census).toEqual({ state: "unavailable" });
+  });
+
+  it("keeps the current observation and its earlier one apart", async () => {
+    const currentAt = "2026-02-01T00:01:00Z";
+    apiMocks.GET.mockResolvedValue(run({
+      state: "confirmed",
+      observation: { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: currentAt, run_id: RUN_ID },
+      historical: { provider_id: SOURCE.id, mapping_version: "cfg-1:3", observed_at: OBSERVED_AT, run_id: "d8f6e047-6b81-46ac-858c-f26c58030256" },
+    }));
+
+    const job = await getSyncJob("job-7");
+
+    expect(job.census).toEqual({
+      state: "confirmed", observedAt: currentAt, mappingVersion: "cfg-1:3", runId: RUN_ID,
+      historical: { observedAt: OBSERVED_AT, mappingVersion: "cfg-1:3", runId: "d8f6e047-6b81-46ac-858c-f26c58030256" },
+    });
+  });
+});
+
 describe("getSyncJob", () => {
+  it.each([
+    { included: 1, excluded: 0 },
+    { included: -1, excluded: 0, unknown: 0 },
+    { included: Number.MAX_SAFE_INTEGER + 1, excluded: 0, unknown: 0 },
+    { included: 1, excluded: 0, unknown: 0, pending: 2 },
+  ])("omits an incomplete or unsupported selection outcome (%o)", async selection => {
+    apiMocks.GET.mockResolvedValue({ data: {
+      id: "job-7", provider_id: SOURCE.id, mapping_version: "cfg-1:3", status: "completed",
+      stats: { committed: 1 }, selection,
+    } });
+    const run = await getSyncJob("job-7");
+    expect(run.selection).toBeUndefined();
+    expect(run.stats).toEqual({ committed: 1 });
+  });
+
   it("reads one run by id together with its owning provider and coverage", async () => {
     apiMocks.GET.mockResolvedValue({
       data: {
@@ -251,5 +410,37 @@ describe("validateProvider", () => {
     const result = await validateProvider(SOURCE.id);
 
     expect(result.ok).toBe(false);
+  });
+});
+
+describe("single no-replay write path for one source", () => {
+  const providerBody = { providerId: "proxmox", name: "PVE", config: {}, enabled: false };
+  const providerRaw = { data: SOURCE };
+  const cases: Array<{
+    name: string;
+    call: (signal: AbortSignal) => Promise<unknown>;
+    mock: "POST" | "PATCH" | "DELETE";
+    url: string;
+    response: { data?: unknown };
+  }> = [
+    { name: "create", mock: "POST", url: "/api/v1/providers", response: providerRaw, call: (signal) => createProvider(providerBody, signal) },
+    { name: "update", mock: "PATCH", url: "/api/v1/providers/{id}", response: providerRaw, call: (signal) => updateProvider(SOURCE.id, { enabled: false }, signal) },
+    { name: "delete", mock: "DELETE", url: "/api/v1/providers/{id}", response: { data: undefined }, call: (signal) => deleteProvider(SOURCE.id, signal) },
+    { name: "run", mock: "POST", url: "/api/v1/sync/jobs", response: { data: { id: "job-1", provider_id: SOURCE.id, mapping_version: "cfg:1", status: "queued", stats: {} } }, call: (signal) => createSyncJob(SOURCE.id, "cfg:1", signal) },
+    { name: "principal", mock: "PATCH", url: "/api/v1/providers/{id}/service-principal", response: { data: { service_principal_id: "p", domain_id: "d", status: "disabled", can_update: true } }, call: (signal) => updateSourcePrincipal(SOURCE.id, { status: "disabled" }, signal) },
+  ];
+
+  it.each(cases)("$name goes no-replay with its signal", async ({ call, mock, url, response }) => {
+    apiMocks[mock].mockResolvedValue(response);
+    const controller = new AbortController();
+
+    await call(controller.signal);
+
+    const options = apiMocks[mock].mock.calls[0]?.[1] as Record<string, unknown>;
+    expect(apiMocks[mock]).toHaveBeenCalledWith(url, expect.objectContaining({
+      fetch: noReplayFetch,
+      signal: controller.signal,
+    }));
+    expect(options.fetch).toBe(noReplayFetch);
   });
 });

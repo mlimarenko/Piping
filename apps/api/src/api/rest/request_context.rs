@@ -4,13 +4,19 @@ use axum::{
     http::{HeaderMap, request::Parts},
     response::Response,
 };
+use chrono::{DateTime, Utc};
 
 use crate::api::client_ip::extract_client_ip;
-use crate::api::middleware::auth::AuthContext;
+use crate::api::middleware::auth::{AuthContext, reauthenticate_observer};
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::app::AppState;
+use piping_inventory_domain::access_control::domain::Policy;
 use piping_inventory_domain::errors::AppError;
-use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
+use piping_inventory_domain::shared::request_context::{
+    ApiTokenScopeContext, RequestAuth, RequestContext,
+};
+use sqlx::{Postgres, Transaction};
 
 pub fn build_request_context(
     request_id: &RequestId,
@@ -36,6 +42,82 @@ pub fn build_request_context(
     request_context.api_token_id = api_token_id;
     request_context.playbook_job_binding = auth_context.playbook_job_binding;
     request_context
+}
+
+pub(crate) struct ObserverSnapshot<'a> {
+    pub tx: Transaction<'a, Postgres>,
+    pub actor: RequestContext,
+    pub policies: Vec<Policy>,
+    pub at: DateTime<Utc>,
+}
+
+/// Reauthenticate the session before opening the snapshot. For a PAT, the
+/// snapshot includes its current validity and scopes as well as user policies.
+pub(crate) async fn observer_snapshot<'a>(
+    state: &'a AppState,
+    request: &RequestContext,
+    headers: &HeaderMap,
+) -> Result<ObserverSnapshot<'a>, AppError> {
+    let denied = || AppError::Auth("AUTH_REQUIRED".into());
+    let mut actor = match request.auth_method.as_str() {
+        "api_token" => request.clone(),
+        "session" | "oidc" => {
+            let auth = reauthenticate_observer(state, headers).await?;
+            if auth.user_id != request.user_id || auth.api_token_id.is_some() {
+                return Err(denied());
+            }
+            build_request_context(
+                &RequestId(request.correlation_id.clone()),
+                Some(Extension(auth)),
+                headers,
+            )
+        }
+        _ => return Err(denied()),
+    };
+    let mut tx = state.db_pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    // The first SELECT establishes the MVCC snapshot. All time-window checks
+    // for the two binding targets must describe this same authorization instant.
+    let at = sqlx::query_scalar("SELECT statement_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    if actor.auth_method == "api_token" {
+        let token_id = actor
+            .api_token_id
+            .as_deref()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .ok_or_else(denied)?;
+        let token = state
+            .services
+            .user_api_tokens
+            .ensure_current_by_id_on_connection(
+                &mut tx,
+                token_id,
+                actor.require_authenticated_user_id()?,
+                at,
+            )
+            .await?;
+        actor.api_token_scopes = token
+            .scopes
+            .iter()
+            .map(ApiTokenScopeContext::from)
+            .collect();
+        actor.api_token_scope_resource_override = None;
+    }
+    let policies = state
+        .services
+        .access_control
+        .load_current_request_policies(&mut tx, &actor)
+        .await?
+        .ok_or_else(denied)?;
+    Ok(ObserverSnapshot {
+        tx,
+        actor,
+        policies,
+        at,
+    })
 }
 
 pub(crate) async fn native_inventory_authority(

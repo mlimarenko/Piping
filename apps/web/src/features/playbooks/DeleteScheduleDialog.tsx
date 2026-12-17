@@ -1,14 +1,7 @@
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 
 export function DeleteScheduleDialog({
   open,

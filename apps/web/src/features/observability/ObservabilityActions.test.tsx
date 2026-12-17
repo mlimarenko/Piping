@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import i18n from "i18next";
+import { ensureLanguageBundle } from "@/shared/i18n";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import ObservabilityPage from "./ObservabilityPage";
 import type * as Api from "./api";
@@ -44,11 +46,11 @@ beforeEach(() => {
 it("keeps the workspace title and changes only active inspector actions", async () => {
   mount("/observability?tab=inspector-metrics&view=sources");
   const create = await screen.findByRole("button", { name: /^new source$/i });
-  expect(create.closest('[data-slot="page-actions"]')).not.toBeNull();
+  expect(create.closest('[data-page-actions]')).not.toBeNull();
   expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
   expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Observability");
   fireEvent.mouseDown(screen.getByRole("tab", { name: /metric cards/i }), { button: 0, ctrlKey: false });
-  expect((await screen.findAllByRole("button", { name: /^new metric$/i })).some(button => button.closest('[data-slot="page-actions"]'))).toBe(true);
+  expect((await screen.findAllByRole("button", { name: /^new metric$/i })).some(button => button.closest('[data-page-actions]'))).toBe(true);
   expect(screen.queryByRole("button", { name: /^new source$/i })).not.toBeInTheDocument();
 });
 
@@ -70,12 +72,36 @@ it("renders populated demo metric groups after Cards and routes their edit menu"
   const group = groups.items[0]!;
   const row = (await screen.findByText(group.name)).closest("tr")!;
   expect(group.items.length).toBeGreaterThan(0);
-  expect(within(row).getByText(String(group.items.length))).toBeInTheDocument();
+  expect(within(row).getByText(`${group.items.length} metrics`)).toBeInTheDocument();
+  expect(within(row).queryByText(String(group.items.length))).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("columnheader", { name: /^metrics$/i }).querySelector("button")!);
   expect(within(row).getByText(group.name)).toBeInTheDocument();
   fireEvent.pointerDown(within(row).getByRole("button", { name: /actions:/i }), { button: 0, ctrlKey: false });
   fireEvent.click(await screen.findByRole("menuitem", { name: /^edit$/i }));
   expect(screen.getByTestId("location")).toHaveTextContent(`/observability/sets/${group.id}/edit`);
+});
+
+it("renders metric counts with English and Russian plurals", async () => {
+  const counts = [1, 2, 5, 11, 21, 22];
+  api.listMetricSets.mockResolvedValue({
+    items: counts.map(count => ({ id: `set-${count}`, name: `Set ${count}`, enabled: true, items: Array.from({ length: count }, (_, i) => ({ id: `${i}` })) })),
+    total: counts.length,
+  });
+  await ensureLanguageBundle("en");
+  await ensureLanguageBundle("ru");
+  await i18n.changeLanguage("en");
+  mount("/observability?tab=inspector-metrics&view=cards");
+  fireEvent.mouseDown(screen.getByRole("tab", { name: /metric groups/i }), { button: 0, ctrlKey: false });
+  for (const count of counts) {
+    const row = (await screen.findByText(`Set ${count}`)).closest("tr")!;
+    expect(within(row).getByText(`${count} ${count === 1 ? "metric" : "metrics"}`)).toBeInTheDocument();
+  }
+  await i18n.changeLanguage("ru");
+  for (const [index, count] of counts.entries()) {
+    const row = screen.getByText(`Set ${count}`).closest("tr")!;
+    expect(await within(row).findByText(`${count} ${["метрика", "метрики", "метрик", "метрик", "метрика", "метрики"][index]}`)).toBeInTheDocument();
+  }
+  await i18n.changeLanguage("en");
 });
 
 it("does not navigate the row when its menu opens and confirms source deletion", async () => {

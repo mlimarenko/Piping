@@ -198,7 +198,7 @@ describe("observability routed entity pages", () => {
     expect(api.createQuerySource).toHaveBeenCalledWith(
       expect.objectContaining({ name: "New source", query_url: "http://x/api/v1/query" }),
     );
-    expect(await screen.findByTestId("location")).toHaveTextContent("/observability/sources/qs-new");
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/observability/sources/qs-new"));
   });
 
   it("updates a metric query from its edit page", async () => {
@@ -210,7 +210,7 @@ describe("observability routed entity pages", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(api.updateMetricQuery).toHaveBeenCalledWith("mq-1", expect.objectContaining({ query: "up == 0" })));
-    expect(await screen.findByTestId("location")).toHaveTextContent("/observability/metrics/mq-1");
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/observability/metrics/mq-1"));
   });
 
   it("deletes an alert source from its detail page and returns to the list", async () => {
@@ -221,9 +221,9 @@ describe("observability routed entity pages", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
 
     await waitFor(() => expect(api.deleteAlertSource).toHaveBeenCalledWith("as-1"));
-    expect(await screen.findByTestId("location")).toHaveTextContent(
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(
       "/observability?tab=inspector-metrics&view=alerts",
-    );
+    ));
   });
 
   it("confirms metric query deletion using the display label, not the raw name", async () => {

@@ -1,9 +1,11 @@
 import type { TFunction } from "i18next";
+import { queryOptions } from "@tanstack/react-query";
 import { Layers, Plug } from "lucide-react";
 import { matchPath, type Location } from "react-router";
 import { SEARCH_SEED_PARAM } from "@/shared/hooks/useSearchSeed";
 import type { SectionLinkItem } from "@/shared/ui-shared/SectionLinks";
 import { SYNC_MAPPINGS_ROUTE } from "./syncMappingRoutes";
+import { getProvider } from "./sync-api";
 
 export { SYNC_MAPPINGS_ROUTE };
 
@@ -42,6 +44,15 @@ export function syncProviderQueryKey(providerId: string, scopeKey: string) {
   return ["sync", "provider", providerId, scopeKey] as const;
 }
 
+export function syncProviderQuery(providerId: string, scopeKey: string) {
+  return queryOptions({
+    queryKey: syncProviderQueryKey(providerId, scopeKey),
+    queryFn: () => getProvider(providerId),
+    enabled: isSyncId(providerId),
+    retry: false,
+  });
+}
+
 function sourceDetailContext(providerId: string, location?: SourceUrlContext): string {
   const search = new URLSearchParams(location?.search);
   search.delete(SYNC_PROVIDER_PARAM);
@@ -63,6 +74,21 @@ export function syncSourceDetailHref(
 
 export function syncSourceRunHref(providerId: string, runId: string, location?: SourceUrlContext): string {
   return `${syncSourceDetailHref(providerId, "runs")}/${encodeURIComponent(runId)}${sourceDetailContext(providerId, location)}`;
+}
+
+/**
+ * Link to the concrete run a mapping's in-flight count names. The list and the
+ * editor share this one rule: both ids must be full UUIDs, so an unusable or
+ * absent job id yields no destination instead of the source's generic runs
+ * list, which would answer a different question.
+ */
+export function syncInFlightRunHref(
+  providerId: string,
+  jobId: string | null | undefined,
+  location?: SourceUrlContext,
+): string | null {
+  if (!isSyncId(providerId) || !jobId || !isSyncId(jobId)) return null;
+  return syncSourceRunHref(providerId, jobId, location);
 }
 
 export function syncConflictHref(providerId: string, conflictId: string): string {
@@ -169,7 +195,8 @@ export function syncSectionLinks(
       value,
       to,
       icon,
-      label: counts[value] == null ? t(labelKey) : `${t(labelKey)} (${counts[value]})`,
+      label: t(labelKey),
+      badge: value in counts ? counts[value] ?? null : undefined,
     };
   });
 }

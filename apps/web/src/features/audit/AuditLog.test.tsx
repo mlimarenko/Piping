@@ -487,6 +487,20 @@ describe("AuditLog loading / empty / error states", () => {
     expect(screen.getByText("0 items")).toBeInTheDocument();
   });
 
+  it("distinguishes no matches from an empty audit and returns focus on reset", async () => {
+    apiMocks.listAuditLogs.mockImplementation(({ query }) => Promise.resolve(query ? envelope([], 0) : envelope([mcpEntry])));
+    renderAuditLog();
+    await screen.findByText("Alice");
+    const search = screen.getByPlaceholderText("Search event, name or ID...");
+    fireEvent.change(search, { target: { value: "absent" } });
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
+    expect(screen.queryByText("No audit entries")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(await screen.findByText("Alice")).toBeInTheDocument();
+  });
+
   it("surfaces a retryable error and reloads on retry", async () => {
     apiMocks.listAuditLogs
       .mockRejectedValueOnce(new Error("boom"))
@@ -495,8 +509,8 @@ describe("AuditLog loading / empty / error states", () => {
     renderAuditLog();
 
     const alert = await screen.findByRole("alert");
-    expect(within(alert).getByText("Failed to load data")).toBeInTheDocument();
     expect(within(alert).getByText("Could not load audit events.")).toBeInTheDocument();
+    expect(within(alert).queryByText("Failed to load data")).toBeNull();
     expect(within(alert).queryByText("boom")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -733,7 +747,7 @@ describe("AuditLog filtering and pagination", () => {
     fireEvent.click(screen.getByRole("option", { name: /Edge camera/i }));
 
     fireEvent.click(columnFunnel("outcome"));
-    fireEvent.click(await within(funnelPanel("outcome")).findByRole("button", { name: /^Failed$/i }));
+    fireEvent.click(await within(funnelPanel("outcome")).findByRole("checkbox", { name: /^Failed$/i }));
 
     await waitFor(() => {
       const query = lastAuditQuery();
@@ -912,6 +926,21 @@ describe("AuditLog filtering and pagination", () => {
     expect(screen.queryByRole("combobox", { name: "Outcome" })).toBeNull();
   });
 
+  it("keeps an incomplete request ID editable without presenting it as an applied filter", async () => {
+    apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
+    renderAuditLog();
+    await screen.findByText("Alice");
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    const requestId = screen.getByLabelText("Request ID");
+    fireEvent.change(requestId, { target: { value: "abc" } });
+    expect(requestId).toHaveAccessibleDescription(/UUID/i);
+    expect(screen.queryByRole("button", { name: "Request ID: abc" })).toBeNull();
+    expect(lastAuditQuery().requestId).toBeUndefined();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(requestId).toHaveValue("");
+    expect(requestId).not.toHaveAttribute("aria-invalid", "true");
+  });
+
   it("offers unreported as an automation lifecycle filter", async () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
 
@@ -920,15 +949,12 @@ describe("AuditLog filtering and pagination", () => {
     await waitFor(() => expect(apiMocks.listAuditLogs).toHaveBeenCalled());
     fireEvent.click(screen.getByRole("button", { name: "Filters" }));
 
-    fireEvent.change(screen.getByLabelText("State domain"), {
-      target: { value: "automation" },
-    });
-    const stateValue = screen.getByLabelText("State value");
-    expect(
-      within(stateValue).getByRole("option", { name: "Unreported" }),
-    ).toBeInTheDocument();
-
-    fireEvent.change(stateValue, { target: { value: "unreported" } });
+    const stateValue = screen.getByRole("combobox", { name: "State value" });
+    expect(stateValue).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "State domain" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Automation" }));
+    fireEvent.keyDown(stateValue, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Unreported" }));
     await waitFor(() =>
       expect(apiMocks.listAuditLogs).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -993,7 +1019,7 @@ describe("AuditLog filtering and pagination", () => {
     expect(reset).toBeDisabled();
   });
 
-  it("shows a query chip for the search term and clears it on click", async () => {
+  it("clears the query from the field and returns focus without a duplicate chip", async () => {
     apiMocks.listAuditLogs.mockResolvedValue(envelope([mcpEntry]));
 
     renderAuditLog();
@@ -1002,12 +1028,12 @@ describe("AuditLog filtering and pagination", () => {
     const searchBox = screen.getByPlaceholderText("Search event, name or ID...");
     fireEvent.change(searchBox, { target: { value: "router01" } });
 
-    const chip = await screen.findByRole("button", { name: /query: router01/i });
-    fireEvent.click(chip);
-
-    await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /query: router01/i })).toBeNull();
-    });
+    expect(screen.queryByRole("button", { name: /router01/i })).toBeNull();
+    const clear = screen.getByRole("button", { name: "Clear" });
+    fireEvent.click(clear);
+    expect(searchBox).toHaveValue("");
+    expect(searchBox).toHaveFocus();
+    expect(clear).not.toBeInTheDocument();
   });
 
   it("re-queries with the backend sort key when a sortable header is clicked", async () => {

@@ -217,7 +217,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Continue editing" }));
     expect(name).toHaveValue("Unsaved contact");
     navigate();
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await expectRestored("Contact - row 2");
     expect(screen.getByRole("textbox", { name: "Note - row 2" })).toHaveValue("Second draft");
     expect(api.createResource).not.toHaveBeenCalled();
@@ -275,7 +275,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
     expect(screen.getByRole("textbox", { name: /^Name/ })).toHaveValue("Current draft");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await expectRestored("Contact - row 1");
     expect(screen.getByRole("combobox", { name: "Contact - row 1" })).not.toHaveTextContent("Old contact");
   });
@@ -328,7 +328,7 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
     expect(name).toHaveValue("Unsaved role");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     navigate();
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard"  }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await expectRestored();
     expect(api.createResource).not.toHaveBeenCalled();
   });
@@ -353,11 +353,11 @@ describe("TemplateRunDialog page-based creation with native primitives", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Continue editing" }));
     expect(childName).toHaveValue("Child maker");
     fireEvent.keyDown(childName, { key: "Escape" });
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard"  }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     expect(screen.getByRole("textbox", { name: /^Name/ })).toHaveValue("Parent type");
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel"  }));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard"  }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await expectRestored("Device type");
   });
 });

@@ -24,7 +24,7 @@ use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -33,20 +33,22 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use piping_backend::app::AppState;
-use piping_backend::contexts::sync::application::{
+use piping_inventory_domain::access_control::domain::{Action, Policy, PolicyEffect, ResourceType};
+use piping_inventory_domain::access_control::infrastructure::{
+    PolicyRepository, SqlxPolicyRepository,
+};
+use piping_sync::application::{
     EntityMappingDraft, FieldMappingDraft, MappingConfigurationDraft,
     validate_mapping_configuration,
 };
-use piping_backend::contexts::sync::domain::{
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InventoryEntity, MappingConfigDocument,
     MappingConfiguration, MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget,
     SourceEntity, SourceIdentity, SourceRecord, SourceSnapshot, live_entity_mapping,
 };
-use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::assess_live_preparation;
-use piping_inventory_domain::access_control::domain::{Action, Policy, PolicyEffect, ResourceType};
-use piping_inventory_domain::access_control::infrastructure::{
-    PolicyRepository, SqlxPolicyRepository,
+use piping_sync::infrastructure::persistence::local_inventory_target::assess_live_preparation;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase,
 };
 
 use common::{request, unique_suffix};
@@ -499,6 +501,27 @@ fn mapping_document(provider_id: Uuid, conflict_mode: ConflictMode) -> MappingCo
     }
 }
 
+/// Same live mapping, with reverse transforms for the Site fields a native
+/// local edit can push back. The mock schema exposes exactly these fields.
+fn reverse_site_mapping_document(provider_id: Uuid) -> MappingConfigDocument {
+    let mut document = mapping_document(provider_id, ConflictMode::SourceWins);
+    let site_mapping = document
+        .entity_mappings
+        .iter()
+        .find(|mapping| mapping.source_entity == InventoryEntity::Site.source_key())
+        .map(|mapping| mapping.id);
+    for field in &mut document.field_mappings {
+        if Some(field.entity_mapping_id) == site_mapping
+            && matches!(field.source_field.as_str(), "name" | "slug")
+        {
+            let target = field.target_field.clone();
+            field.reverse_transform_json =
+                Some(json!({ "op": "identity", "args": [{ "field": target }] }));
+        }
+    }
+    document
+}
+
 fn assert_no_validation_errors(document: &MappingConfigDocument) {
     let draft = MappingConfigurationDraft {
         absence_policy: Default::default(),
@@ -562,6 +585,7 @@ async fn seed_mapping(state: &AppState, document: &MappingConfigDocument) -> Tes
             &configuration,
             &document.entity_mappings,
             &document.field_mappings,
+            MappingVersionBase::NewRule,
         )
         .await?;
     Ok(())
@@ -681,6 +705,35 @@ async fn binding_local_id(
     .bind(external_id)
     .bind(target_entity)
     .fetch_optional(pool)
+    .await?)
+}
+
+/// The full identity and observation state a live Site write must preserve.
+async fn site_binding_state(
+    pool: &PgPool,
+    provider_id: Uuid,
+    external_id: &str,
+) -> TestResult<(Uuid, Option<DateTime<Utc>>, Option<Uuid>)> {
+    Ok(sqlx::query_as(
+        "SELECT local_id, source_created_at, last_seen_job_id FROM sync_inventory_binding \
+         WHERE domain_id = $1 AND source_entity = 'dcim.sites' \
+           AND external_id = $2 AND target_entity = 'piping.inventory.site'",
+    )
+    .bind(provider_id)
+    .bind(external_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Pending outbound Site commands are the observable queue state.
+async fn pending_site_update_count(pool: &PgPool, provider_id: Uuid) -> TestResult<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM sync_outbound_event \
+         WHERE source_id = $1 AND resource_type = 'dcim.sites' \
+           AND lower(operation) = 'update' AND status = 'pending'",
+    )
+    .bind(provider_id)
+    .fetch_one(pool)
     .await?)
 }
 
@@ -881,6 +934,31 @@ async fn bidirectional_webhooks_apply_update_and_delete_site_and_tenant() -> Tes
     assert_eq!(status, StatusCode::ACCEPTED);
     assert_eq!(body["status"], "deduplicated");
     assert_eq!(binding_count(&pool, provider_id).await?, 2);
+
+    let unknown_tag_name = format!("unknown-tag-tenant-{suffix}");
+    let mut unknown_tag_tenant = tenant_record(203, &unknown_tag_name, &unknown_tag_name);
+    unknown_tag_tenant["tags"] = json!([{"id": 999}]);
+    mock.replace_tenant(unknown_tag_tenant).await;
+    let (status, body) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("created", "tenancy.tenant", 203, "unknown-tag-tenant"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(tenant_row(&pool, &unknown_tag_name).await?.is_none());
+    assert_eq!(
+        binding_local_id(
+            &pool,
+            provider_id,
+            "tenancy.tenants",
+            "203",
+            "piping.inventory.tenant"
+        )
+        .await?,
+        None
+    );
 
     let related_name = format!("related-create-{suffix}");
     let mut related = site_record(102, &related_name, &related_name);
@@ -1331,6 +1409,218 @@ async fn live_webhook_rejects_conflict_mode_other_than_source_wins() -> TestResu
             0
         );
     }
+
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+/// An incoming NetBox webhook event whose re-read record carries a different
+/// creation time names another incarnation of the same external id. It must be
+/// refused before any native write, live baseline change or outbound command,
+/// including when every mapped field is unchanged and when a native local change
+/// is waiting to be pushed. The bound UUID, fields and last-seen job stay exact,
+/// and restoring the original creation time proves the refusal is specific.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis"]
+async fn inbound_event_changed_site_creation_is_refused_without_rewriting() -> TestResult {
+    const ORIGINAL_CREATED: &str = "2024-01-02T03:04:05Z";
+    const ORIGINAL_UPDATED: &str = "2024-01-02T03:04:06Z";
+    const CHANGED_CREATED: &str = "2025-02-03T04:05:06Z";
+    const CHANGED_UPDATED: &str = "2025-02-03T04:05:07Z";
+    const PENDING_CREATED: &str = "2025-03-04T05:06:07Z";
+    const PENDING_UPDATED: &str = "2025-03-04T05:06:08Z";
+    const RESTORED_UPDATED: &str = "2025-04-05T06:07:08Z";
+    const CREATION_CHANGED: &str = "inventory_identity:source_site_creation_changed";
+
+    let harness = isolated_app::harness("pip467_site_creation", 9).await?;
+    let state = harness.state.clone();
+    let pool = state.db_pool.clone();
+    let app = harness.app.clone();
+    let cookie = harness.cookie.clone();
+
+    let suffix = unique_suffix();
+    let original_name = format!("incarnation-site-{suffix}");
+    let tenant_name = format!("incarnation-tenant-{suffix}");
+    let mut original = site_record(505, &original_name, &original_name);
+    original["created"] = json!(ORIGINAL_CREATED);
+    original["last_updated"] = json!(ORIGINAL_UPDATED);
+    let mock = spawn_mock_netbox(original, tenant_record(606, &tenant_name, &tenant_name)).await?;
+    let secret = format!("incarnation-webhook-secret-{suffix}");
+    let provider_id = create_provider(&app, &cookie, &mock.base_url, &secret).await?;
+    let document = reverse_site_mapping_document(provider_id);
+    assert_no_validation_errors(&document);
+    seed_mapping(&state, &document).await?;
+
+    let (status, body) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("created", "dcim.site", 505, "incarnation-site-created"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_applied(&body, "site created");
+    let (local_id, stored_created, stored_last_seen) =
+        site_binding_state(&pool, provider_id, "505").await?;
+    let expected_created: DateTime<Utc> = serde_json::from_value(json!(ORIGINAL_CREATED))?;
+    assert_eq!(stored_created, Some(expected_created));
+
+    // Case 1: only the creation time changed; every mapped field is unchanged.
+    // A no-op decision must not hide the incarnation change.
+    let mut created_only = site_record(505, &original_name, &original_name);
+    created_only["created"] = json!(CHANGED_CREATED);
+    created_only["last_updated"] = json!(CHANGED_UPDATED);
+    mock.replace_site(created_only).await;
+    let pending_before = pending_site_update_count(&pool, provider_id).await?;
+    assert_eq!(
+        pending_before, 0,
+        "no outbound command exists before any local change"
+    );
+    let (status, body) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("updated", "dcim.site", 505, "incarnation-created-only"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a changed creation time must be refused even when every mapped field is unchanged: {body}"
+    );
+    assert!(
+        body.to_string().contains(CREATION_CHANGED),
+        "the refusal must name the creation change: {body}"
+    );
+    let (journal_status, journal_error) = latest_journal(&pool, provider_id).await?;
+    assert_eq!(journal_status, "failed");
+    assert!(
+        journal_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains(CREATION_CHANGED),
+        "the journal must retain the refusal: {journal_error:?}"
+    );
+    assert_eq!(
+        pending_site_update_count(&pool, provider_id).await?,
+        pending_before,
+        "a refused no-op must not queue an outbound command"
+    );
+    let retained = site_row(&pool, &original_name)
+        .await?
+        .expect("the original incarnation remains");
+    assert_eq!(retained.0, local_id);
+    let (same_local_id, same_created, same_last_seen) =
+        site_binding_state(&pool, provider_id, "505").await?;
+    assert_eq!(same_local_id, local_id);
+    assert_eq!(same_created, Some(expected_created));
+    assert_eq!(same_last_seen, stored_last_seen);
+    assert_eq!(binding_count(&pool, provider_id).await?, 1);
+    assert_eq!(
+        completed_jobs(&pool, provider_id, &document.reference).await?,
+        1,
+        "a refused update must not add a completed job"
+    );
+
+    // Case 2: a pending local change is waiting to be pushed. A changed
+    // creation time must refuse before the outbound command is enqueued.
+    let local_name = format!("incarnation-local-{suffix}");
+    let (status, _) = request(
+        &app,
+        "PUT",
+        &format!("/api/v1/inventory/sites/{local_id}"),
+        Some(&json!({ "name": local_name, "status": "active" }).to_string()),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "native local Site update");
+    let local_row = site_row(&pool, &local_name)
+        .await?
+        .expect("the native update changed the bound row");
+    assert_eq!(local_row.0, local_id);
+    // Dispatch the captured native change through the normal outbound owner so
+    // the queue holds the pending local update that must not be pushed.
+    state
+        .services
+        .outbound_service
+        .dispatch_capture_batch(10)
+        .await?;
+    let pending_local = pending_site_update_count(&pool, provider_id).await?;
+    assert!(
+        pending_local > 0,
+        "the native local update must leave a pending outbound command"
+    );
+
+    let mut local_pending_remote = site_record(505, &original_name, &original_name);
+    local_pending_remote["created"] = json!(PENDING_CREATED);
+    local_pending_remote["last_updated"] = json!(PENDING_UPDATED);
+    mock.replace_site(local_pending_remote).await;
+    let (status, body) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("updated", "dcim.site", 505, "incarnation-local-pending"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a changed creation time must be refused before a pending local change is pushed: {body}"
+    );
+    assert!(
+        body.to_string().contains(CREATION_CHANGED),
+        "the refusal must name the creation change: {body}"
+    );
+    assert_eq!(
+        pending_site_update_count(&pool, provider_id).await?,
+        pending_local,
+        "the refusal must not enqueue another outbound command"
+    );
+    let local_retained = site_row(&pool, &local_name)
+        .await?
+        .expect("the local change remains bound to the original incarnation");
+    assert_eq!(local_retained.0, local_id);
+    let (pending_local_id, pending_created, pending_last_seen) =
+        site_binding_state(&pool, provider_id, "505").await?;
+    assert_eq!(pending_local_id, local_id);
+    assert_eq!(pending_created, Some(expected_created));
+    assert_eq!(pending_last_seen, stored_last_seen);
+    assert_eq!(binding_count(&pool, provider_id).await?, 1);
+
+    // Case 3: with the original creation time the same pending local change is
+    // a normal push and exactly one outbound command is enqueued.
+    let mut restored = site_record(505, &original_name, &original_name);
+    restored["created"] = json!(ORIGINAL_CREATED);
+    restored["last_updated"] = json!(RESTORED_UPDATED);
+    mock.replace_site(restored).await;
+    let (status, body) = send_signed_webhook(
+        &app,
+        provider_id,
+        &webhook_payload("updated", "dcim.site", 505, "incarnation-restored"),
+        &secret,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_applied(&body, "restored creation");
+    assert_eq!(
+        pending_site_update_count(&pool, provider_id).await?,
+        pending_local + 1,
+        "the normal update enqueues exactly one outbound command"
+    );
+    let final_row = site_row(&pool, &local_name)
+        .await?
+        .expect("the original incarnation keeps the local change");
+    assert_eq!(final_row.0, local_id);
+    let (final_local_id, final_created, final_last_seen) =
+        site_binding_state(&pool, provider_id, "505").await?;
+    assert_eq!(final_local_id, local_id);
+    assert_eq!(final_created, Some(expected_created));
+    assert_eq!(final_last_seen, stored_last_seen);
+    assert_eq!(
+        mock.write_count(),
+        0,
+        "source-wins live application must not write to the provider"
+    );
 
     isolated_app::shutdown(harness).await?;
     Ok(())

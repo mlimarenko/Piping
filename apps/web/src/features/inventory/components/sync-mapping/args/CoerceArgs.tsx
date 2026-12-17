@@ -51,7 +51,6 @@ const CoerceArgs = ({ args, onChange, disabled }: ArgsFormProps) => {
         value={to}
         disabled={disabled}
         onValueChange={(v) => onChange({ ...args, to: v })}
-        triggerClassName="h-9 border-input/30"
         itemClassName="font-mono"
         options={TARGET_TYPES.map((type) => ({ value: type, label: type }))}
       />

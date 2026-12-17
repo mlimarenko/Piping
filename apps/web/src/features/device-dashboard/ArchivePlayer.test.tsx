@@ -186,14 +186,18 @@ describe("ArchivePlayer", () => {
   /// Changing the camera must not re-request the archive on its own: an archive
   /// request opens a device session, and a render side effect would spend one
   /// every time the dropdown moves.
-  it("keeps playing the camera it was started with when the dropdown changes", () => {
+  it("keeps playing the camera it was started with when the dropdown changes", async () => {
     renderPlayer();
 
     fireEvent.click(screen.getByRole("button", { name: /watch/i }));
     const before = document.querySelector("video")?.getAttribute("src");
     expect(before).toContain("channel=1");
 
-    fireEvent.change(screen.getByLabelText(/camera/i), { target: { value: "2" } });
+    const camera = screen.getByLabelText(/camera/i);
+    fireEvent.focus(camera);
+    fireEvent.keyDown(camera, { key: "ArrowDown" });
+    const yard = await screen.findByRole("option", { name: "Yard" });
+    fireEvent.keyDown(yard, { key: "Enter" });
 
     expect(document.querySelector("video")?.getAttribute("src")).toBe(before);
   });

@@ -1,10 +1,12 @@
+import { useId, useRef, type ComponentProps } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui-primitives/button";
 import EntityPicker from "@/shared/forms/EntityPicker";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
-import EntityCustomFieldsSection, { type EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
-import { listContentTypes, type CustomFieldEntityKind, type CustomFieldSubject } from "./custom-fields-api";
+import CatalogRetry from "./CatalogRetry";
+import EntityCustomFieldsSection from "./components/custom-fields/EntityCustomFieldsSection";
 import { inventoryResourceOptions, inventoryResourceOptionsQuery } from "./resourceOptions";
 
 /** Form state shared by catalog editors. The wire payload remains schema-derived. */
@@ -14,7 +16,7 @@ export type CatalogMetadataDraft = {
   tags?: string[];
 };
 
-function ResourceRelation({ entity, label, value, onChange, disabled }: Readonly<{
+export function ResourceRelation({ entity, label, value, onChange, disabled }: Readonly<{
   entity: "Owners" | "Tenants";
   label: string;
   value: string | null | undefined;
@@ -23,44 +25,45 @@ function ResourceRelation({ entity, label, value, onChange, disabled }: Readonly
 }>) {
   const { t } = useTranslation();
   const options = useQuery({ ...inventoryResourceOptionsQuery(entity), enabled: !disabled });
-  return <div className="flex min-w-0 flex-col gap-1">
-    <EntityPicker entity={entity} label={label} value={value ?? ""} onChange={next => onChange(next || null)}
-      options={inventoryResourceOptions(entity, options.data?.items ?? [])}
-      loading={options.isPending} disabled={disabled || options.isError} />
-    {value && !disabled && <Button type="button" variant="ghost" size="sm" className="self-start text-xs" onClick={() => onChange(null)}>{t("clear")}</Button>}
-  </div>;
+  const id = useId();
+  const retry = useRef<HTMLButtonElement>(null);
+  const items = options.isSuccess ? options.data.items : [];
+  return <FormField label={label} htmlFor={id} error={options.isError && t("dataTable.errorDescription")}
+    labelAccessory={<CatalogRetry ref={retry} catalogue={options} controlId={id} label={label} />}>
+    <FormFieldControl>
+      <EntityPicker id={id} entity={entity} label={label} value={value ?? ""} onChange={next => onChange(next || null)}
+        options={inventoryResourceOptions(entity, items)}
+        placeholder={value ? t(options.isPending ? "loading" : "dataflows.nameUnavailable") : t("select")}
+        loading={options.isPending} disabled={disabled || options.isError} />
+    </FormFieldControl>
+    {value && !disabled && <Button type="button" variant="ghost" size="sm" className="self-start text-xs"
+      disabled={options.isPending} aria-label={`${t("clear")}: ${label}`} onClick={() => {
+        onChange(null);
+        (retry.current ?? document.getElementById(id))?.focus();
+      }}>{t("clear")}</Button>}
+  </FormField>;
 }
 
 /** Native owner, tenant, tag and custom-field metadata; no parallel metadata subsystem. */
-export default function DataflowCatalogMetadataFields({ draft, onChange, disabled = false, tagsDisabled = false, entityKind, entityId, subject, creating, customFields, onRegisterCustomFields }: Readonly<{
+export default function DataflowCatalogMetadataFields({ draft, onChange, disabled = false, tagsDisabled = false, ...fields }: Readonly<{
   draft: CatalogMetadataDraft;
   onChange: (change: CatalogMetadataDraft) => void;
-  disabled?: boolean;
   tagsDisabled?: boolean;
-  entityKind?: CustomFieldEntityKind;
-  entityId?: string;
-  subject: CustomFieldSubject;
-  creating?: boolean;
-  customFields?: Record<string, unknown>;
-  onRegisterCustomFields?: (handle: EntityCustomFieldsHandle | null) => void;
-}>) {
+} & ComponentProps<typeof EntityCustomFieldsSection>>) {
   const { t } = useTranslation();
   const tags = useQuery({ ...inventoryResourceOptionsQuery("Tags"), enabled: !tagsDisabled && !disabled });
-  const contentTypes = useQuery({ queryKey: ["inventory-content-types"], queryFn: listContentTypes, enabled: !!entityKind });
-  const customFieldsSupported = !!entityKind && !!contentTypes.data?.some(type =>
-    type.token === entityKind && type.supported_for_custom_fields && type.capabilities?.custom_fields !== false);
+  const tagsId = useId();
+  const tagLabel = t("inventory.resources.fields.tags");
   return <>
     <div className="grid min-w-0 gap-4 @lg:grid-cols-2">
       <ResourceRelation entity="Owners" label={t("inventory.resources.fields.owner")} value={draft.owner_id} onChange={owner_id => onChange({ ...draft, owner_id })} disabled={disabled} />
       <ResourceRelation entity="Tenants" label={t("inventory.resources.fields.tenant")} value={draft.tenant_id} onChange={tenant_id => onChange({ ...draft, tenant_id })} disabled={disabled} />
-      {!tagsDisabled && <div className="min-w-0 @lg:col-span-2">
-        <MultiSelect aria-label={t("inventory.resources.fields.tags")} items={(tags.data?.items ?? []).map(row => ({ id: row.id, label: row.name, searchText: row.slug }))}
+      {!tagsDisabled && <FormField label={tagLabel} htmlFor={tagsId} className="@lg:col-span-2"
+        error={tags.isError && t("dataTable.errorDescription")} labelAccessory={<CatalogRetry catalogue={tags} controlId={tagsId} />}>
+        <MultiSelect id={tagsId} aria-label={tagLabel} items={(tags.isSuccess ? tags.data.items : []).map(row => ({ id: row.id, label: row.name, searchText: row.slug }))}
           value={draft.tags ?? []} onValueChange={tags => onChange({ ...draft, tags })} disabled={disabled || tags.isPending || tags.isError} />
-      </div>}
+      </FormField>}
     </div>
-    {entityKind && customFieldsSupported && <div className="min-w-0 border-t border-border pt-4">
-      <EntityCustomFieldsSection entityKind={entityKind} entityId={entityId} customFields={customFields ?? {}}
-        subject={subject} creating={creating} onRegister={onRegisterCustomFields ?? (() => {})} />
-    </div>}
+    <EntityCustomFieldsSection {...fields} hideUnsupported disabled={disabled} />
   </>;
 }

@@ -7,14 +7,7 @@ import { ApiError } from "@/shared/api/client";
 import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import {
   createDeviceUsers,

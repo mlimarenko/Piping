@@ -9,6 +9,7 @@ import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import type { DeviceChannel } from "@/features/device-dashboard/api";
 import {
   clampToRetention,
@@ -152,27 +153,22 @@ function ArchivePlayer({
     <div className={cn("@container min-w-0 space-y-4", className)}>
       <div className="grid grid-cols-1 gap-3 @md:grid-cols-2 @3xl:grid-cols-4">
         {channels.length > 1 && (
-          <FormField label={t("deviceDashboard.exportChannel", "Camera")} htmlFor="archive-channel">
-            <select
-              id="archive-channel"
-              className="control-surface h-9 w-full rounded-md px-2 text-sm"
-              value={channel}
-              onChange={(event) => setChannel(Number(event.target.value))}
-            >
-              {channels.map((entry) => (
-                <option key={entry.index} value={entry.index}>
-                  {entry.name?.trim() ||
-                    `${t("deviceDashboard.channelShort", "Ch")} ${entry.index}`}
-                </option>
-              ))}
-            </select>
-          </FormField>
+          <FormSelect
+            id="archive-channel"
+            label={t("deviceDashboard.exportChannel", "Camera")}
+            value={String(channel)}
+            onValueChange={(value) => setChannel(Number(value))}
+            options={channels.map((entry) => ({
+              value: String(entry.index),
+              label: entry.name?.trim() || `${t("deviceDashboard.channelShort", "Ch")} ${entry.index}`,
+            }))}
+          />
         )}
         <FormField label={t("deviceDashboard.exportFrom", "From")} htmlFor="archive-start">
           <Input
             id="archive-start"
             type="datetime-local"
-            className="h-9 min-w-0 text-sm"
+            className="min-w-0"
             value={startInput}
             onChange={(event) => setStartInput(event.target.value)}
           />
@@ -181,7 +177,7 @@ function ArchivePlayer({
           <Input
             id="archive-end"
             type="datetime-local"
-            className="h-9 min-w-0 text-sm"
+            className="min-w-0"
             value={endInput}
             onChange={(event) => setEndInput(event.target.value)}
           />
@@ -190,7 +186,6 @@ function ArchivePlayer({
           <Button
             type="button"
             size="sm"
-            className="gap-1.5"
             disabled={problem !== null}
             onClick={startPlayback}
           >
@@ -202,7 +197,6 @@ function ArchivePlayer({
               type="button"
               size="sm"
               variant="outline"
-              className="gap-1.5"
               disabled={problem !== null}
               onClick={() => onExport?.(channel, requested.startMs, requested.endMs)}
             >
@@ -223,7 +217,6 @@ function ArchivePlayer({
             type="button"
             size="sm"
             variant="outline"
-            className="h-8 px-2 text-sm"
             onClick={() => applyPreset(seconds)}
           >
             {t("deviceDashboard.lastMinutes", {

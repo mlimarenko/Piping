@@ -120,7 +120,7 @@ describe("EntityCustomFieldsSection", () => {
     expect(() => handle?.buildPayload()).toThrow();
     rendered.rerender(view("site-a"));
     expect(await screen.findByRole("textbox")).toHaveValue("draft");
-    expect(listCustomFieldsMock).toHaveBeenCalledWith(expect.objectContaining({ subject: JSON.stringify({ content_type: "dcim.device", site_id: "site-b", device_role_id: null, device_type_id: null }) }));
+    expect(listCustomFieldsMock).toHaveBeenCalledWith(expect.objectContaining({ subject: JSON.stringify({ content_type: "dcim.device", site_id: "site-b", device_role_id: null, device_type_id: null }) }), expect.any(AbortSignal));
   });
 
   it.each(["site_id", "device_role_id", "device_type_id"] as const)("ignores a late definition response after changing %s", async key => {

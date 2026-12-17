@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::contexts::connection_config::infrastructure::persistence::{
-    list_all_records_on, list_enabled_assignments_for_scopes_on, load_device_scope_ids_on,
+    SqlxConnConfRecordRepository, list_all_records_on, list_enabled_assignments_for_scopes_on,
+    load_device_scope_ids_on,
 };
 use crate::contexts::connection_config::{
     ConnConfProtocol, ConnConfScope, ConnConfSource, DeviceScopeIds, ResolveInput,
@@ -18,6 +19,7 @@ use crate::contexts::connection_config::{
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::secrets::application::CONNECTION_CONFIG_RECORD_CONSUMER_TYPE;
 use piping_inventory_domain::secrets::domain::SecretUsageBinding;
+use piping_inventory_domain::secrets::infrastructure::{DbSecretStore, SqlxSecretRepository};
 
 /// Authorizes every record context before any SSH credential is retrieved.
 #[async_trait::async_trait]
@@ -43,12 +45,129 @@ pub enum SshRecordPurpose {
     EndpointBound,
 }
 
-struct PreparedRecordSsh {
+pub(crate) struct PreparedRecordSsh {
     payload: Value,
     keys: Vec<(Option<usize>, Uuid, SecretLeafAttribution)>,
     records: HashMap<Uuid, ConnConfRecord>,
     context_ids: Vec<Uuid>,
     native_endpoints: Vec<(String, u16)>,
+}
+
+pub(crate) struct LockedRecordSsh {
+    pub connection: Value,
+    pub key_revisions: Vec<(Uuid, String)>,
+}
+
+pub(crate) const DELEGATED_SSH_HOST_PIN_REQUIRED: &str =
+    "The delegated SSH route requires a verified host key for every endpoint";
+
+fn require_endpoint_host_pins(payload: &Value) -> Result<(), AppError> {
+    piping_contracts::ansible_connection::validate_ssh_endpoint_host_pins(payload)
+        .map_err(|_| AppError::Validation(DELEGATED_SSH_HOST_PIN_REQUIRED.into()))
+}
+
+impl PreparedRecordSsh {
+    /// Revalidate the prepared endpoint and its entire ancestry, then read the
+    /// pins and bound values in the transaction that will use this route.
+    pub(crate) async fn resolve_endpoint_locked(
+        mut self,
+        connection: &mut PgConnection,
+        mut authorize: impl FnMut(Uuid) -> Result<(), AppError> + Send,
+    ) -> Result<LockedRecordSsh, AppError> {
+        for id in &self.context_ids {
+            authorize(*id)?;
+            let record = SqlxConnConfRecordRepository::find_for_share(connection, *id)
+                .await?
+                .ok_or_else(invalid_hop)?;
+            if !self
+                .records
+                .get(id)
+                .is_some_and(|expected| same_record_revision(expected, &record))
+            {
+                return Err(AppError::Conflict(
+                    "SSH record changed during credential authorization".into(),
+                ));
+            }
+        }
+
+        let mut lines = Vec::new();
+        for (host, port) in proxy_payload::payload_host_key_endpoints(&self.payload) {
+            lines.extend(
+                piping_inventory_domain::shared::host_key_pins::resolve_seed_lines_locked(
+                    connection, &host, port,
+                )
+                .await?,
+            );
+        }
+        proxy_payload::merge_known_hosts_lines_into_payload(&mut self.payload, lines);
+        require_endpoint_host_pins(&self.payload)?;
+
+        let mut key_revisions = Vec::with_capacity(self.keys.len());
+        for (index, key, source) in self.keys {
+            let record = self
+                .records
+                .get(&source.record_id)
+                .ok_or_else(invalid_hop)?;
+            let bindings = SqlxSecretRepository::lock_usage_bindings_for_consumer(
+                connection,
+                CONNECTION_CONFIG_RECORD_CONSUMER_TYPE,
+                source.record_id,
+            )
+            .await?;
+            if !delegated_key_is_bound(&bindings, record, key, &source) {
+                return Err(AppError::Forbidden(
+                    "SSH credential binding was revoked".into(),
+                ));
+            }
+            let value = DbSecretStore::resolve_field_value_locked(connection, key).await?;
+            key_revisions.push((key, value.revision().to_owned()));
+            inject_delegated_key(&mut self.payload, index, value.expose_value().to_owned())?;
+        }
+        Ok(LockedRecordSsh {
+            connection: self.payload,
+            key_revisions,
+        })
+    }
+}
+
+fn delegated_key_is_bound(
+    bindings: &[SecretUsageBinding],
+    record: &ConnConfRecord,
+    key: Uuid,
+    source: &SecretLeafAttribution,
+) -> bool {
+    let (scope, scope_id) = record
+        .owner_user_id
+        .map_or(("connection_config", record.id), |id| ("user", id));
+    bindings.iter().any(|binding| {
+        binding.consumer_type == CONNECTION_CONFIG_RECORD_CONSUMER_TYPE
+            && binding.consumer_id == source.record_id
+            && binding.field_key == source.field_key
+            && binding.secret_id == key
+            && binding.owner_scope_type == scope
+            && binding.owner_scope_id == scope_id
+    })
+}
+
+fn inject_delegated_key(
+    payload: &mut Value,
+    index: Option<usize>,
+    value: String,
+) -> Result<(), AppError> {
+    let endpoint = match index {
+        None => payload,
+        Some(index) => payload
+            .get_mut("jump")
+            .and_then(Value::as_array_mut)
+            .and_then(|hops| hops.get_mut(index))
+            .ok_or_else(invalid_hop)?,
+    };
+    endpoint
+        .get_mut("credentials")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(invalid_hop)?
+        .insert("private_key".into(), Value::String(value));
+    Ok(())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -427,6 +546,8 @@ where
                 lines.extend(usable);
             }
             proxy_payload::merge_known_hosts_lines_into_payload(&mut prepared.payload, lines);
+        } else {
+            require_endpoint_host_pins(&prepared.payload)?;
         }
         let keys: Vec<_> = prepared
             .keys
@@ -451,20 +572,7 @@ where
                     .await
                     .map_err(|_| invalid_hop())?
             };
-            let endpoint = match index {
-                None => &mut prepared.payload,
-                Some(index) => prepared
-                    .payload
-                    .get_mut("jump")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|hops| hops.get_mut(index))
-                    .ok_or_else(invalid_hop)?,
-            };
-            endpoint
-                .get_mut("credentials")
-                .and_then(Value::as_object_mut)
-                .ok_or_else(invalid_hop)?
-                .insert("private_key".into(), Value::String(value));
+            inject_delegated_key(&mut prepared.payload, index, value)?;
         }
         Ok(prepared.payload)
     }
@@ -485,7 +593,7 @@ where
         Ok(prepared.context_ids)
     }
 
-    async fn prepare_delegated_ssh_record(
+    pub(crate) async fn prepare_delegated_ssh_record(
         &self,
         record_id: Uuid,
         credential_user_id: Option<Uuid>,
@@ -633,9 +741,6 @@ where
                     "SSH credential source changed during authorization".into(),
                 ));
             }
-            let (scope, scope_id) = record
-                .owner_user_id
-                .map_or(("connection_config", record.id), |id| ("user", id));
             let bindings = self
                 .secret_repository
                 .list_usage_bindings_for_consumer(
@@ -643,14 +748,7 @@ where
                     source.record_id,
                 )
                 .await?;
-            if !bindings.iter().any(|b| {
-                b.consumer_type == CONNECTION_CONFIG_RECORD_CONSUMER_TYPE
-                    && b.consumer_id == source.record_id
-                    && b.field_key == source.field_key
-                    && b.secret_id == *key
-                    && b.owner_scope_type == scope
-                    && b.owner_scope_id == scope_id
-            }) {
+            if !delegated_key_is_bound(&bindings, &record, *key, source) {
                 return Err(invalid_hop());
             }
         }

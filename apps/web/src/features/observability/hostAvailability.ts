@@ -25,25 +25,21 @@ export function resolveHostAvailability(
   selection: HostMetricSelection | undefined,
   entry: Pick<HostLabelEntry, "metrics" | "stale"> | undefined,
   now: number = Date.now(),
-): { state: HostAvailabilityState; recheckAt?: number } {
-  const ping = selection?.metrics?.find(isNativePing);
-  const selected = resolvedSelectedMetrics(selection);
-  const descriptor = ping
-    ? selected.find(isNativePing)
-    : selected.find((candidate) => candidate.semantic === AVAILABILITY_SEMANTIC);
-  if (!descriptor || !entry) return { state: "unknown" };
+): { state: HostAvailabilityState; recheckAt?: number; reason?: "noPing" | "notConfigured" } {
+  if (selection && !selection.configured) return { state: "unknown", reason: "notConfigured" };
+  const descriptor = selection?.metrics?.find(metric => metric.semantic === AVAILABILITY_SEMANTIC);
+  if (!descriptor || !entry || !resolvedSelectedMetrics(selection).includes(descriptor)) return { state: "unknown" };
   const key = metricKey(descriptor);
   // The host-label cache is not the authority for which descriptor this caller may see.
   const metric = entry.metrics?.find((candidate) =>
     candidate.semantic === AVAILABILITY_SEMANTIC &&
+    candidate.query === descriptor.query &&
     metricKey(hostLabelMetricDescriptor(candidate)) === key,
   );
   if (!metric) return { state: "unknown" };
   if (entry.stale) return { state: "stale" };
 
   const item = hostLabelMetricItem(metric);
-  if (!metricHasValue(item)) return { state: "unknown" };
-
   const needsNativeClock = isNativePing(descriptor);
   if (needsNativeClock) {
     const sourceKey = pingSourceKey(descriptor.options);
@@ -51,6 +47,9 @@ export function resolveHostAvailability(
       return { state: "unknown" };
     }
   }
+  if (!metricHasValue(item)) return needsNativeClock
+    ? { state: "unknown", reason: "noPing" }
+    : { state: "unknown" };
   const freshness = metricFreshness(item, now);
   if (freshness === "stale") return { state: "stale" };
   if (needsNativeClock && freshness !== "fresh") return { state: "unknown" };
@@ -60,6 +59,6 @@ export function resolveHostAvailability(
   if (status !== "normal" && status !== "critical") return { state: "unknown" };
   return {
     state: status === "normal" ? "up" : "down",
-    recheckAt: needsNativeClock ? metricExpiryTime(item) ?? undefined : undefined,
+    recheckAt: metricExpiryTime(item) ?? undefined,
   };
 }

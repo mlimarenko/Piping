@@ -116,6 +116,7 @@ const DetachedSession = () => {
   const handleViewerCloseRef =
     useRef<(clean: boolean, code?: number, reason?: string) => void>(() => {});
   const [fileBrowserOpen, setFileBrowserOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement>(null);
   const [rdpFilesystem, setRdpFilesystem] = useState<RdpFilesystem | null>(null);
   const [clipboardController, setClipboardController] =
     useState<RemoteClipboardController | null>(null);
@@ -466,6 +467,10 @@ const DetachedSession = () => {
   const handleToggleFileBrowser = useCallback(() => {
     setFileBrowserOpen((current) => !current);
   }, []);
+  const handleCloseFileBrowser = useCallback(() => {
+    setFileBrowserOpen(false);
+    toolsRef.current?.querySelector<HTMLButtonElement>("button")?.focus();
+  }, []);
 
   if (!connectionId) {
     return (
@@ -523,7 +528,7 @@ const DetachedSession = () => {
   }
   const activeHandoff = activeRestoreState.handoff;
   if (!activeSession) return null;
-  const fileBrowserPlacement = fileBrowserState.placement;
+  const fileBrowserPlacement = isMobile ? "bottom" : fileBrowserState.placement;
   const fileBrowserSize = clampSshFileBrowserSize(
     fileBrowserPlacement,
     fileBrowserState.sizes[fileBrowserPlacement] ?? DETACHED_FILE_BROWSER_SIZE[fileBrowserPlacement],
@@ -539,8 +544,8 @@ const DetachedSession = () => {
       style={isMobile ? { height: "var(--session-viewport-height, 100dvh)", top: "var(--session-viewport-top, 0px)" } : undefined}>
       <SessionLaunchDialog controller={sessionLaunch} />
       <div className="flex h-full min-h-0 flex-col">
-        <header className="flex h-11 md:h-9 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-2">
-          <div className="flex min-w-0 items-center gap-2">
+        <header className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-2 border-b border-border bg-card px-2">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
             <Link to="/connections">
               <Button
                 variant="ghost"
@@ -563,7 +568,7 @@ const DetachedSession = () => {
               {protocol}
             </span>
           </div>
-          <div className="flex items-center gap-1.5 text-xs">
+          <div className="flex min-w-0 shrink-0 items-center gap-1.5 text-xs">
             {status === "connecting" && (
               <>
                 <Loader2 className="h-3 w-3 animate-spin text-status-warning" />
@@ -613,7 +618,7 @@ const DetachedSession = () => {
                 className="size-11 md:size-9"
               />
             )}
-            <SessionToolsMenu
+            <div ref={toolsRef}><SessionToolsMenu
               session={activeSession}
               onDetachSession={() => undefined}
               onReconnectSession={handleReconnectSession}
@@ -631,7 +636,7 @@ const DetachedSession = () => {
               }
               showDetachAction={false}
               showCloseAllAction={false}
-            />
+            /></div>
           </div>
         </header>
 
@@ -700,13 +705,13 @@ const DetachedSession = () => {
           {showFileBrowser ? (
             <div
               className={cn(
-                "min-h-0 min-w-0 overflow-hidden border-border bg-background",
+                "min-h-0 min-w-0 shrink-0 overflow-hidden border-border bg-background",
                 fileBrowserPlacement === "right" ? "border-l" : "border-t",
               )}
               style={
                 fileBrowserPlacement === "right"
                   ? { width: fileBrowserSize }
-                  : { height: fileBrowserSize }
+                  : { height: isMobile ? "50%" : `min(${fileBrowserSize}px, 50%)` }
               }
             >
               {activeSession.protocol === "rdp" && rdpFilesystem ? (
@@ -727,7 +732,7 @@ const DetachedSession = () => {
                       },
                     }));
                   }}
-                  onClose={() => setFileBrowserOpen(false)}
+                  onClose={handleCloseFileBrowser}
                 />
               ) : (
                 <SshFileBrowserPanel
@@ -746,7 +751,7 @@ const DetachedSession = () => {
                       },
                     }));
                   }}
-                  onClose={() => setFileBrowserOpen(false)}
+                  onClose={handleCloseFileBrowser}
                 />
               )}
             </div>

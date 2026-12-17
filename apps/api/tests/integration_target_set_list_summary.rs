@@ -35,7 +35,7 @@ async fn migrated_pool() -> TestResult<PgPool> {
     std::env::var("PIPING_DATABASE__URL")
         .map_err(|_| "PIPING_DATABASE__URL must be set for ignored target-set list tests")?;
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|error| format!("run migrations: {error}"))?;
     Ok(pool)
@@ -140,6 +140,7 @@ async fn list_target_sets_reports_counts_and_usage_in_one_page() -> TestResult {
     .await?;
     let schedule = repository
         .create_schedule(CreateScheduleRecord {
+            outbound_runner: None,
             overrides: Default::default(),
             template_id: workspace.template.id,
             targets: ScheduleTargets::Dynamic {

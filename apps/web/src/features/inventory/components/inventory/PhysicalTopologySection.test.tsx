@@ -297,9 +297,8 @@ describe("PhysicalTopologySection (PIP-428)", () => {
     expect(screen.getByTestId("physical-topology-legend")).toBeInTheDocument();
 
     // Group by site without changing membership.
-    fireEvent.change(screen.getByTestId("physical-topology-grouping"), {
-      target: { value: "site" },
-    });
+    fireEvent.keyDown(screen.getByLabelText("Group by"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "Site" }));
     expect(screen.getByTestId("physical-topology-group-MSK-1")).toBeInTheDocument();
     expect(screen.getByTestId("physical-topology-group-SPB-1")).toBeInTheDocument();
     expect(screen.getByTestId("physical-topology-counts")).toHaveTextContent("3 node(s) · 2 link(s)");

@@ -51,40 +51,23 @@ export interface TemplatePayloadFieldDefinition {
 export interface TemplateResourceDefinition {
   resourceType: TemplateStepResourceType;
   label: string;
-  description: string;
   defaultStepKey: string;
-  defaultTitle: string;
   payloadFields: TemplatePayloadFieldDefinition[];
 }
 
-export const TEMPLATE_VARIABLE_VALUE_TYPES: Array<{
-  value: TemplateVariableValueType;
-  label: string;
-}> = [
-  { value: "string", label: "String" },
-  { value: "integer", label: "Integer" },
-  { value: "number", label: "Number" },
-  { value: "boolean", label: "Boolean" },
-  { value: "json", label: "JSON" },
-  { value: "resource_ref", label: "Resource reference" },
+export const TEMPLATE_VARIABLE_VALUE_TYPES: readonly TemplateVariableValueType[] = [
+  "string", "integer", "number", "boolean", "json", "resource_ref",
 ];
 
-export const TEMPLATE_CONFLICT_POLICIES: Array<{
-  value: TemplateStepConflictPolicy;
-  label: string;
-}> = [
-  { value: "fail", label: "Fail" },
-  { value: "skip", label: "Skip" },
-  { value: "update_selected_fields", label: "Update selected fields" },
+export const TEMPLATE_CONFLICT_POLICIES: readonly TemplateStepConflictPolicy[] = [
+  "fail", "skip", "update_selected_fields",
 ];
 
 const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "tenant",
     label: "Tenant",
-    description: "Create a tenancy tenant.",
     defaultStepKey: "tenant",
-    defaultTitle: "Create tenant",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{tenant_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{tenant_slug}}" },
@@ -93,9 +76,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "site",
     label: "Site",
-    description: "Create a DCIM site.",
     defaultStepKey: "site",
-    defaultTitle: "Create site",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{site_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{site_slug}}" },
@@ -119,9 +100,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "device",
     label: "Device",
-    description: "Create a DCIM device.",
     defaultStepKey: "device",
-    defaultTitle: "Create device",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{device_name}}" },
       { key: "status", label: "Status", valueKind: "string", placeholder: "active" },
@@ -138,9 +117,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "virtual_machine",
     label: "Virtual machine",
-    description: "Create a virtualization virtual machine.",
     defaultStepKey: "virtual_machine",
-    defaultTitle: "Create virtual machine",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{vm_name}}" },
       { key: "status", label: "Status", valueKind: "string", placeholder: "active" },
@@ -153,9 +130,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "device_interface",
     label: "Device interface",
-    description: "Create a device interface.",
     defaultStepKey: "device_interface",
-    defaultTitle: "Create device interface",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "mgmt0" },
       { key: "device_id", label: "Device ID", valueKind: "string", required: true, placeholder: "{{steps.device.id}}"  },
@@ -166,9 +141,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "vm_interface",
     label: "VM interface",
-    description: "Create a virtual machine interface.",
     defaultStepKey: "vm_interface",
-    defaultTitle: "Create VM interface",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "eth0" },
       { key: "virtual_machine_id", label: "Virtual machine ID", valueKind: "string", required: true, placeholder: "{{steps.virtual_machine.id}}"  },
@@ -177,9 +150,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "ip_address",
     label: "IP address",
-    description: "Create an IPAM address.",
     defaultStepKey: "ip_address",
-    defaultTitle: "Create IP address",
     payloadFields: [
       { key: "address", label: "Address", valueKind: "string", required: true, placeholder: "{{ip_cidr}}" },
       { key: "status", label: "Status", valueKind: "string", placeholder: "active" },
@@ -195,9 +166,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "tenant_group",
     label: "Tenant group",
-    description: "Create a tenancy tenant group.",
     defaultStepKey: "tenant_group",
-    defaultTitle: "Create tenant group",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{tenant_group_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{tenant_group_slug}}" },
@@ -208,9 +177,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "region",
     label: "Region",
-    description: "Create a DCIM region.",
     defaultStepKey: "region",
-    defaultTitle: "Create region",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{region_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{region_slug}}" },
@@ -221,9 +188,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "site_group",
     label: "Site group",
-    description: "Create a DCIM site group.",
     defaultStepKey: "site_group",
-    defaultTitle: "Create site group",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{site_group_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{site_group_slug}}" },
@@ -234,9 +199,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "location",
     label: "Location",
-    description: "Create a DCIM location within a site.",
     defaultStepKey: "location",
-    defaultTitle: "Create location",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{location_name}}" },
       { key: "site_id", label: "Site ID", valueKind: "string", required: true, placeholder: "{{steps.site.id}}" , description: "UUID or {{steps.<key>.id}} reference to the parent site." },
@@ -251,9 +214,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "prefix",
     label: "Prefix",
-    description: "Create an IPAM prefix.",
     defaultStepKey: "prefix",
-    defaultTitle: "Create prefix",
     payloadFields: [
       { key: "prefix", label: "Prefix", valueKind: "string", required: true, placeholder: "{{shop_subnet}}" },
       { key: "status", label: "Status", valueKind: "string", placeholder: "active" },
@@ -268,9 +229,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "rack",
     label: "Rack",
-    description: "Create a DCIM rack.",
     defaultStepKey: "rack",
-    defaultTitle: "Create rack",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{rack_name}}" },
       { key: "site_id", label: "Site ID", valueKind: "string", required: true, placeholder: "{{steps.site.id}}" , description: "UUID or {{steps.<key>.id}} reference to the parent site." },
@@ -289,9 +248,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "rack_role",
     label: "Rack role",
-    description: "Create a DCIM rack role.",
     defaultStepKey: "rack_role",
-    defaultTitle: "Create rack role",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{rack_role_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{rack_role_slug}}" },
@@ -302,9 +259,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "rack_type",
     label: "Rack type",
-    description: "Create a DCIM rack type.",
     defaultStepKey: "rack_type",
-    defaultTitle: "Create rack type",
     payloadFields: [
       { key: "model", label: "Model", valueKind: "string", required: true, placeholder: "{{rack_type_model}}" },
       { key: "manufacturer_id", label: "Manufacturer ID", valueKind: "string", required: true, placeholder: "{{steps.manufacturer.id}}" , description: "UUID or {{steps.<key>.id}} reference to a manufacturer." },
@@ -320,9 +275,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "manufacturer",
     label: "Manufacturer",
-    description: "Create a DCIM manufacturer.",
     defaultStepKey: "manufacturer",
-    defaultTitle: "Create manufacturer",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{manufacturer_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{manufacturer_slug}}" },
@@ -332,9 +285,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "device_role",
     label: "Device role",
-    description: "Create a DCIM device role.",
     defaultStepKey: "device_role",
-    defaultTitle: "Create device role",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{device_role_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{device_role_slug}}" },
@@ -346,9 +297,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "device_type",
     label: "Device type",
-    description: "Create a DCIM device type.",
     defaultStepKey: "device_type",
-    defaultTitle: "Create device type",
     payloadFields: [
       { key: "model", label: "Model", valueKind: "string", required: true, placeholder: "{{device_type_model}}" },
       { key: "manufacturer_id", label: "Manufacturer ID", valueKind: "string", required: true, placeholder: "{{steps.manufacturer.id}}" , description: "UUID or {{steps.<key>.id}} reference to a manufacturer." },
@@ -359,9 +308,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "contact",
     label: "Contact",
-    description: "Create a tenancy contact.",
     defaultStepKey: "contact",
-    defaultTitle: "Create contact",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{contact_name}}" },
       { key: "title", label: "Title", valueKind: "string" },
@@ -376,9 +323,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "contact_assignment",
     label: "Contact assignment",
-    description: "Attach a contact to a site, device, VM, or other inventory entity.",
     defaultStepKey: "contact_assignment",
-    defaultTitle: "Assign contact",
     payloadFields: [
       { key: "object_type", label: "Object type", valueKind: "string", required: true, placeholder: "dcim.site" },
       { key: "object_id", label: "Object ID", valueKind: "string", required: true, placeholder: "{{steps.site.id}}" },
@@ -390,9 +335,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "platform",
     label: "Platform",
-    description: "Create a DCIM platform.",
     defaultStepKey: "platform",
-    defaultTitle: "Create platform",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{platform_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{platform_slug}}" },
@@ -403,9 +346,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "cluster",
     label: "Cluster",
-    description: "Create a virtualization cluster.",
     defaultStepKey: "cluster",
-    defaultTitle: "Create cluster",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{cluster_name}}" },
       { key: "type_id", label: "Type ID", valueKind: "string", required: true, placeholder: "{{steps.cluster_type.id}}" , description: "UUID or {{steps.<key>.id}} reference to a cluster type." },
@@ -419,9 +360,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "cluster_type",
     label: "Cluster type",
-    description: "Create a virtualization cluster type.",
     defaultStepKey: "cluster_type",
-    defaultTitle: "Create cluster type",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{cluster_type_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{cluster_type_slug}}" },
@@ -431,9 +370,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "cluster_group",
     label: "Cluster group",
-    description: "Create a virtualization cluster group.",
     defaultStepKey: "cluster_group",
-    defaultTitle: "Create cluster group",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true, placeholder: "{{cluster_group_name}}" },
       { key: "slug", label: "Slug", valueKind: "string", placeholder: "{{cluster_group_slug}}" },
@@ -443,9 +380,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "tunnel_group",
     label: "Tunnel group",
-    description: "Create a VPN tunnel group.",
     defaultStepKey: "tunnel_group",
-    defaultTitle: "Create tunnel group",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true },
       { key: "slug", label: "Slug", valueKind: "string" },
@@ -456,9 +391,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "tunnel",
     label: "Tunnel",
-    description: "Create a VPN tunnel.",
     defaultStepKey: "tunnel",
-    defaultTitle: "Create tunnel",
     payloadFields: [
       { key: "name", label: "Name", valueKind: "string", required: true },
       { key: "status", label: "Status", valueKind: "string", placeholder: "active" },
@@ -474,9 +407,7 @@ const TEMPLATE_RESOURCE_PRESENTATION: TemplateResourceDefinition[] = [
   {
     resourceType: "tunnel_termination",
     label: "Tunnel termination",
-    description: "Terminate a VPN tunnel on a device or VM interface.",
     defaultStepKey: "tunnel_termination",
-    defaultTitle: "Create tunnel termination",
     payloadFields: [
       { key: "role", label: "Role", valueKind: "string", required: true },
       { key: "tunnel_id", label: "Tunnel ID", valueKind: "string", required: true, placeholder: "{{steps.tunnel.id}}" },
@@ -825,7 +756,7 @@ export function getTemplateVariableFields(variable: TemplateVariable): TemplateV
       || ["__proto__", "constructor", "prototype"].includes(field.key)
       || keys.has(field.key) || typeof field.label !== "string"
       || (field.description !== undefined && typeof field.description !== "string")
-      || !TEMPLATE_VARIABLE_VALUE_TYPES.some(({ value }) => value === field.value_type)
+      || !TEMPLATE_VARIABLE_VALUE_TYPES.some(value => value === field.value_type)
       || (field.required !== undefined && typeof field.required !== "boolean")
       || (field.value_type === "resource_ref" && (typeof rules.resource !== "string" || !Object.hasOwn(referenceRegistry.targets, rules.resource)))
       || Object.hasOwn(rules, "fields")) return [];
@@ -1340,12 +1271,13 @@ function firstTemplateResource() {
 }
 
 export function createTemplateStep(
+  t: TranslatePresentation,
   resourceType: TemplateStepResourceType = firstTemplateResource().resourceType,
 ): TemplateStep {
   const definition = TEMPLATE_RESOURCE_DEFINITION_MAP[resourceType];
   return {
     step_key: definition.defaultStepKey,
-    title: definition.defaultTitle,
+    title: t(`inventory.templates.resourceTypes.${resourceType}`),
     resource_type: definition.resourceType,
     operation: "create",
     depends_on_step_keys: [],

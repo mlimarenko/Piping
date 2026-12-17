@@ -9,8 +9,9 @@ import { Badge } from "@/shared/ui-primitives/badge";
 import type { PlaybookExecutionEnvironment } from "@/features/playbooks/api";
 
 import { formatDateTime } from "./playbookPageFormat";
-import { PreviewActions } from "./PlaybookPanelUi";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import PageState from "@/shared/ui-shared/PageState";
+import { isInstallationEnvironment } from "./managedLaunchEnvironment";
 
 export function ExecutionEnvironmentsPanel({
   executionEnvironments,
@@ -45,19 +46,24 @@ export function ExecutionEnvironmentsPanel({
       label: t("name"),
       getSortValue: (environment) => environment.name,
       render: (environment) => (
-        <div className="min-w-0">
+        <div className="max-w-[var(--table-name-width)] whitespace-normal [overflow-wrap:anywhere]">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium text-sm text-foreground">{environment.name}</span>
+            <CatalogNameButton aria-haspopup="dialog" onClick={event => open(environment, event.currentTarget)}>
+              {environment.name}
+            </CatalogNameButton>
             <Badge
               variant={environment.enabled ? "status-active" : "status-neutral"}
               className="rounded-md"
             >
               {environment.enabled ? t("enabled") : t("disabled")}
             </Badge>
+            {isInstallationEnvironment(environment) && (
+              <Badge variant="secondary" className="rounded-md">
+                {t("playbooks.page.executionEnvironments.installationManaged")}
+              </Badge>
+            )}
           </div>
-          <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
-            {environment.description || t("playbooks.page.executionEnvironments.noDescription")}
-          </p>
+          {environment.description && <p className="mt-0.5 text-xs text-muted-foreground">{environment.description}</p>}
         </div>
       ),
     },
@@ -66,9 +72,9 @@ export function ExecutionEnvironmentsPanel({
       label: t("playbooks.page.fields.image"),
       getSortValue: (environment) => environment.image,
       render: (environment) => (
-        <Badge variant="secondary" className="rounded-md font-mono">
+        <code className="block min-w-[min(12rem,200px)] max-w-[min(20rem,80vw)] whitespace-normal text-xs [overflow-wrap:anywhere]">
           {environment.image}
-        </Badge>
+        </code>
       ),
     },
     {
@@ -102,15 +108,6 @@ export function ExecutionEnvironmentsPanel({
         </span>
       ),
     },
-    {
-      key: "actions",
-      label: "",
-      excludeFromSettings: true,
-      className: "text-right",
-      render: (environment) => (
-        <PreviewActions name={environment.name} onOpen={trigger => open(environment, trigger)} />
-      ),
-    },
   ];
 
   return (
@@ -121,7 +118,7 @@ export function ExecutionEnvironmentsPanel({
       columns={columns}
       data={executionEnvironments}
       getRowKey={(environment) => environment.id}
-      onRowClick={open}
+      nonHideableKeys={["name"]}
       loading={loading}
       error={error}
       onRetry={onRetry}

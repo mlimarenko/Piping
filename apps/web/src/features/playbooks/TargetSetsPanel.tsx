@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import { Hint } from "@/shared/ui-shared/Hint";
 import { Link } from "react-router";
@@ -12,10 +12,7 @@ import {
   sanitizeDataTableSortState,
 } from "@/shared/ui-shared/tableState";
 import { Badge } from "@/shared/ui-primitives/badge";
-import {
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
 import SelectorChips from "@/features/playbooks/SelectorChips";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type { PlaybookTargetSet, PlaybookTargetSetListItem } from "@/features/playbooks/api";
@@ -106,6 +103,7 @@ export function TargetSetsPanel({
   error,
   onRetry,
   selectedId,
+  focusActionsId,
   sortState,
   onSortChange,
   columnFilters,
@@ -123,6 +121,7 @@ export function TargetSetsPanel({
   error: unknown;
   onRetry: () => void;
   selectedId: string | null;
+  focusActionsId?: string;
   sortState: DataTableSortState | null;
   onSortChange: (next: DataTableSortState | null) => void;
   columnFilters: Record<string, string[]>;
@@ -141,6 +140,18 @@ export function TargetSetsPanel({
   const canCreate = can("CREATE", "PLAYBOOK_TARGET_SET");
   const canUpdate = can("UPDATE", "PLAYBOOK_TARGET_SET");
   const canDelete = can("DELETE", "PLAYBOOK_TARGET_SET");
+  const returnTrigger = useRef<HTMLButtonElement>(null);
+  const focusHandled = useRef(false);
+  useEffect(() => {
+    if (!focusActionsId || loading || focusHandled.current) return;
+    // Consume even a miss: later filtering or refetching must not steal focus.
+    focusHandled.current = true;
+    const button = returnTrigger.current;
+    if (button?.isConnected && !button.matches(":disabled, [aria-disabled='true']")
+      && document.activeElement === document.body) {
+      button.focus();
+    }
+  }, [focusActionsId, loading]);
   const sanitizedSortState = useMemo(
     () => sanitizeDataTableSortState(sortState, PLAYBOOK_TARGET_SETS_TABLE_CONFIG.sortKeys),
     [sortState],
@@ -225,6 +236,7 @@ export function TargetSetsPanel({
         canCreate || canUpdate || canDelete ? (
           <TargetSetActions
             targetSet={targetSet}
+            triggerRef={targetSet.id === focusActionsId ? returnTrigger : undefined}
             canCreate={canCreate}
             canUpdate={canUpdate}
             canDelete={canDelete}
@@ -263,6 +275,7 @@ export function TargetSetsPanel({
 
 export function TargetSetActions({
   targetSet,
+  triggerRef,
   canCreate,
   canUpdate,
   canDelete,
@@ -271,6 +284,7 @@ export function TargetSetActions({
   onDuplicate,
 }: Readonly<{
   targetSet: PlaybookTargetSetListItem;
+  triggerRef?: RefObject<HTMLButtonElement | null>;
   canCreate: boolean;
   canUpdate: boolean;
   canDelete: boolean;
@@ -279,20 +293,21 @@ export function TargetSetActions({
   onDuplicate: (targetSet: PlaybookTargetSet) => void;
 }>) {
   const { t } = useTranslation();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const closeMenuThen = (action: () => void) => {
-    setMenuOpen(false);
-    window.setTimeout(action, 180);
-  };
+  const localTrigger = useRef<HTMLButtonElement>(null);
+  const trigger = triggerRef ?? localTrigger;
+  const pendingAction = useRef<(() => void) | null>(null);
 
   return (
-    <RowActions label={`${t("actions")}: ${targetSet.name}`} open={menuOpen} onOpenChange={setMenuOpen}>
+    <RowActions ref={trigger} label={`${t("actions")}: ${targetSet.name}`} contentProps={{
+      onCloseAutoFocus: () => {
+        const action = pendingAction.current;
+        pendingAction.current = null;
+        if (trigger.current?.isConnected && !trigger.current.disabled) action?.();
+      },
+    }}>
         {canUpdate && (
           <DropdownMenuItem
-            onSelect={(event) => {
-              event.preventDefault();
-              closeMenuThen(() => onEdit(targetSet));
-            }}
+            onSelect={() => { pendingAction.current ??= () => onEdit(targetSet); }}
           >
             <Pencil className="h-3.5 w-3.5" />
             {t("playbooks.page.actions.editTargetSet")}
@@ -300,10 +315,7 @@ export function TargetSetActions({
         )}
         {canCreate && (
           <DropdownMenuItem
-            onSelect={(event) => {
-              event.preventDefault();
-              closeMenuThen(() => onDuplicate(targetSet));
-            }}
+            onSelect={() => { pendingAction.current ??= () => onDuplicate(targetSet); }}
           >
             <Copy className="h-3.5 w-3.5" />
             {t("playbooks.page.actions.duplicateTargetSet")}
@@ -313,11 +325,8 @@ export function TargetSetActions({
           <>
             {canUpdate && <DropdownMenuSeparator />}
             <DropdownMenuItem
-              variant="destructive"
-              onSelect={(event) => {
-                event.preventDefault();
-                closeMenuThen(() => onDelete(targetSet));
-              }}
+              data-variant="destructive"
+              onSelect={() => { pendingAction.current ??= () => onDelete(targetSet); }}
             >
               <Trash2 className="h-3.5 w-3.5" />
               {t("playbooks.page.actions.deleteTargetSet")}

@@ -137,6 +137,32 @@ describe("dataflow endpoint resolution authorization scope", () => {
     expect(calls).toBe(2);
   });
 
+  it("does not let a pending read from a closed preview satisfy the next one", async () => {
+    const store = client();
+    let release!: (data: DataflowEndpointResolution) => void;
+    const previous = new Promise<DataflowEndpointResolution>(resolve => { release = resolve; });
+    resolveEndpoint.mockReturnValueOnce(previous)
+      .mockRejectedValueOnce(Object.assign(new Error("forbidden"), { status: 403 }));
+    const tree = (open: boolean) => <QueryClientProvider client={store}>
+      <PermissionsContext.Provider value={permissions("scope-a")}>
+        {open && <DataflowEndpointMembers value={selector} label="Source" fresh />}
+      </PermissionsContext.Provider>
+    </QueryClientProvider>;
+    const { rerender } = render(tree(true));
+    await screen.findByText("Resolving inventory members and addresses…");
+    const signal = resolveEndpoint.mock.calls[0]?.[1] as AbortSignal;
+    rerender(tree(false));
+    expect(signal.aborted).toBe(true);
+    rerender(tree(true));
+    await act(async () => {
+      release(resolution("Old member", "10.0.0.8/32"));
+      await previous;
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not resolve this endpoint");
+    expect(screen.queryByText("Old member")).not.toBeInTheDocument();
+    expect(resolveEndpoint).toHaveBeenCalledTimes(2);
+  });
+
   it("rechecks a populated scope when the same open preview switches readers", async () => {
     const store = client();
     const pending: { resolve: (value: DataflowEndpointResolution) => void } = { resolve: () => {} };
@@ -187,6 +213,7 @@ describe("dataflow endpoint resolution authorization scope", () => {
     expect(screen.queryByText("Applied address mode")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Current member")).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "db-primary-01 member hosts" })).toHaveFocus();
     expect(screen.getByText("Applied address mode")).toBeInTheDocument();
   });
 

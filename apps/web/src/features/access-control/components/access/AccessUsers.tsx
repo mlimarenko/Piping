@@ -7,7 +7,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/shared/ui-primitives/dialog";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { KeyRound, Users } from "lucide-react";
 import { AccessEntityList } from "./AccessEntityList";

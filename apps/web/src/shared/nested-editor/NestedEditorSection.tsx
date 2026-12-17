@@ -17,6 +17,7 @@ import FormSection from "@/shared/ui-shared/FormSection";
 import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import EntityFormBody from "@/shared/forms/EntityFormBody";
 import type { EntityPickerOption } from "@/shared/forms/EntityPicker";
+import { ipAddressDraftFamily } from "@/shared/forms/entityForm";
 import { fieldsByTab } from "@/features/inventory/components/inventory/inventoryTypes";
 import { cn } from "@/shared/lib/utils";
 import type { InventoryEntityKey } from "@/shared/api/types";
@@ -67,7 +68,8 @@ export interface NestedEditorSectionProps {
 export interface PrimarySelection {
   current4?: string;
   current6?: string;
-  onSelect: (ipRealId: string, isV6: boolean) => void;
+  /** `null` clears the selected family; an id replaces it. */
+  onSelect: (ipRealId: string | null, isV6: boolean) => void;
 }
 
 const NOOP_OPTIONS = (): EntityPickerOption[] => [];
@@ -76,18 +78,9 @@ const NOOP_OPTIONS = (): EntityPickerOption[] => [];
  *  to rows at this level. */
 const IP_ADDRESS_ENTITY = "IP Addresses";
 
-/** A short, human row label drawn from the draft (name, else address/prefix,
- *  else the first non-empty value). Keeps the collapsed row readable without a
- *  full column set. */
 function rowLabel(node: NestedNode, fallback: string): string {
   const d = node.draft;
-  const primary =
-    d.name?.trim() ||
-    d.prefix?.trim() ||
-    d.address?.trim() ||
-    d.interfaceName?.trim() ||
-    Object.values(d).find((v) => v && v.trim())?.trim();
-  return primary || fallback;
+  return d.name?.trim() || d.prefix?.trim() || d.address?.trim() || d.interfaceName?.trim() || fallback;
 }
 
 const STATUS_BADGE: Record<string, { labelKey: string; className: string }> = {
@@ -123,10 +116,11 @@ export default function NestedEditorSection({
   // A truncated level can't tell a removed row from a never-loaded one, so
   // deletes are blocked there even when otherwise editable.
   const deletesDisabled = readOnly || truncated;
+  const linkToInterfaces = depth === 0 && !readOnly && (spec.childEntity === "Interfaces" || spec.childEntity === "VM Interfaces");
 
   return (
     <FormSection
-      title={t(spec.title)}
+      title={linkToInterfaces ? <span id="interfaces" tabIndex={-1} className="scroll-mt-3 rounded-sm focus-visible:outline-2 focus-visible:outline-ring">{t(spec.title)}</span> : t(spec.title)}
       action={
         <div className="flex items-center gap-2">
           <Badge variant="outline" className="h-5 px-1.5 text-xs tabular-nums">
@@ -222,15 +216,18 @@ function NestedEditorRow({
   const hiddenFkKey = spec.parentFkField as string;
   const configEntity: InventoryEntityKey | null =
     spec.rowForm.kind === "config" ? spec.rowForm.entity : null;
-  // Primary-IP toggle: only on persisted IP-address rows, and only when the host
-  // wired the selection. The address (v6 has ":") routes to the v4 vs v6 FK.
-  const ipText = node.draft.prefix || node.draft.address || "";
-  const isV6Ip = ipText.includes(":");
+  const savedFamily = ipAddressDraftFamily(node.baseline);
+  const familyChanged = savedFamily !== ipAddressDraftFamily(node.draft);
   const showPrimary =
     configEntity === IP_ADDRESS_ENTITY && !!primarySelection && !!node.realId;
-  const isPrimary =
-    !!node.realId &&
-    (node.realId === primarySelection?.current4 || node.realId === primarySelection?.current6);
+  const isPrimary = !!node.realId && (node.realId === primarySelection?.current4 || node.realId === primarySelection?.current6);
+  // An older edit could leave either or both host fields pointing at this row.
+  // Clear the mismatched field first; never clear two slots with one click.
+  const otherSlot = savedFamily === 6 ? primarySelection?.current4 : primarySelection?.current6;
+  const mismatched = !!node.realId && node.realId === otherSlot;
+  const targetV6 = mismatched ? savedFamily !== 6 : savedFamily === 6;
+  const primaryAction = mismatched ? t("nestedEditor.clearPrimaryFamily", { family: targetV6 ? 6 : 4 })
+    : t(isPrimary ? "nestedEditor.clearPrimaryIp" : familyChanged ? "nestedEditor.setPrimaryIpAfterSave" : "nestedEditor.setPrimaryIp");
   // Render every config field except the parent-FK field (and `name`/`status`,
   // which EntityFormBody always shows unless filtered out — they stay on).
   const visibleKeys = useMemo(() => {
@@ -268,7 +265,7 @@ function NestedEditorRow({
           </Badge>
         )}
         {showPrimary && (
-          <Hint content={isPrimary ? t("nestedEditor.primaryIp") : t("nestedEditor.setPrimaryIp")} disabled={readOnly}><Button
+          <Hint content={primaryAction}><Button
             type="button"
             variant="ghost"
             size="icon-sm"
@@ -276,10 +273,10 @@ function NestedEditorRow({
               "size-8 shrink-0",
               isPrimary ? "text-primary" : "text-muted-foreground hover:text-primary",
             )}
-            disabled={readOnly}
-            aria-label={isPrimary ? t("nestedEditor.primaryIp") : t("nestedEditor.setPrimaryIp")}
+            disabled={readOnly || (familyChanged && !isPrimary)}
+            aria-label={primaryAction}
             aria-pressed={isPrimary}
-            onClick={() => node.realId && primarySelection?.onSelect(node.realId, isV6Ip)}
+            onClick={() => node.realId && primarySelection?.onSelect(isPrimary ? null : node.realId, targetV6)}
           >
             <Star className={cn("h-3.5 w-3.5", isPrimary && "fill-current")} />
           </Button></Hint>

@@ -17,6 +17,8 @@ import PageChrome from "@/shared/ui-shared/PageChrome";
 import PageState from "@/shared/ui-shared/PageState";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import FormSection from "@/shared/ui-shared/FormSection";
 import DataTable, {
   type DataTableSortState,
@@ -37,11 +39,9 @@ import {
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
 import { useSearchSeed } from "@/shared/hooks/useSearchSeed";
-import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
-import { Input } from "@/shared/ui-primitives/input";
 import { Label } from "@/shared/ui-primitives/label";
 import FormField from "@/shared/ui-shared/FormField";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
@@ -160,6 +160,7 @@ const WebhooksPage = () => {
 
   // Debounced search — reset page on change
   const debouncedSearch = useDebouncedValue(search);
+  const filtered = Boolean(debouncedSearch.trim() || Object.keys(webhookFilterParams).length);
 
   const { data, isPending, isError, error, refetch } = useQuery({
     queryKey: [
@@ -454,8 +455,8 @@ const WebhooksPage = () => {
           )}
           {(canUpdate || canDelete) && <RowActions label={`${t("actions")}: ${w.name}`} ref={node => { if (node) actionTriggers.current.set(w.id, node); else actionTriggers.current.delete(w.id); }}>
             {canUpdate && <DropdownMenuItem onSelect={() => openEdit(w)}><Pencil />{t("webhooks.actions.edit")}</DropdownMenuItem>}
-            {canUpdate && w.secret_set && <DropdownMenuItem variant="destructive" disabled={clearSecretMutation.isPending} onSelect={() => { if (canUpdate) clearSecretMutation.mutate(w.id); }}><KeyRound />{t("webhooks.actions.clearSecret")}</DropdownMenuItem>}
-            {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => { deleteInvoker.current = actionTriggers.current.get(w.id) ?? null; setDeleteTarget(w); }}><Trash2 />{t("webhooks.actions.delete")}</DropdownMenuItem>}
+            {canUpdate && w.secret_set && <DropdownMenuItem data-variant="destructive" disabled={clearSecretMutation.isPending} onSelect={() => { if (canUpdate) clearSecretMutation.mutate(w.id); }}><KeyRound />{t("webhooks.actions.clearSecret")}</DropdownMenuItem>}
+            {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => { deleteInvoker.current = actionTriggers.current.get(w.id) ?? null; setDeleteTarget(w); }}><Trash2 />{t("webhooks.actions.delete")}</DropdownMenuItem>}
           </RowActions>}
         </div>
       ),
@@ -468,11 +469,11 @@ const WebhooksPage = () => {
         title={t("webhooks.title")}
         description={t("webhooks.description")}
         icon={Webhook}
-        badge={total > 0 ? String(total) : undefined}
+        badge={data?.total ?? null}
         actions={
           canCreate ? (
             <Button onClick={openCreate}>
-              <Plus className="h-4 w-4 mr-1.5" />
+              <Plus />
               {t("webhooks.add")}
             </Button>
           ) : undefined
@@ -504,10 +505,8 @@ const WebhooksPage = () => {
           ) : (
             <EmptyState
               icon={Webhook}
-              title={t("webhooks.empty.title")}
-              description={t("webhooks.empty.description")}
-              actionLabel={canCreate ? t("webhooks.add") : undefined}
-              onAction={canCreate ? openCreate : undefined}
+              title={t(filtered ? "noResults" : "webhooks.empty.title")}
+              description={t(filtered ? "noResultsDescription" : "webhooks.empty.description")}
             />
           )
         }
@@ -589,16 +588,13 @@ const WebhooksPage = () => {
               }
             />
 
-            <div className="flex items-center gap-2">
+            <Label className="flex w-fit max-w-full cursor-pointer items-center gap-2 font-normal leading-normal max-md:min-h-[44px] pointer-coarse:min-h-[44px]">
               <Checkbox
-                id="wh-enabled"
                 checked={form.enabled}
                 onCheckedChange={(v) => setForm((f) => ({ ...f, enabled: Boolean(v) }))}
               />
-              <Label htmlFor="wh-enabled" className="font-normal cursor-pointer">
-                {t("webhooks.fields.enabled")}
-              </Label>
-            </div>
+              {t("webhooks.fields.enabled")}
+            </Label>
             </FormSection>
             </fieldset>
           </div>

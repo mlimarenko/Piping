@@ -224,6 +224,7 @@ async fn content_type_id(pool: &PgPool, app_label: &str, model: &str) -> TestRes
 
 async fn seed_contact(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO tenancy_contact \
          (id, custom_field_data, name, title, phone, email, address, comments, link, description) \
@@ -231,13 +232,15 @@ async fn seed_contact(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     )
     .bind(id)
     .bind(name)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
 async fn seed_contact_role(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO tenancy_contactrole \
          (id, custom_field_data, name, slug, description, comments) \
@@ -245,12 +248,14 @@ async fn seed_contact_role(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     )
     .bind(id)
     .bind(name)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
 async fn seed_site(pool: &PgPool, id: Uuid, name: &str) -> TestResult<()> {
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO dcim_site \
          (id, custom_field_data, name, slug, status, facility, description, \
@@ -260,12 +265,14 @@ async fn seed_site(pool: &PgPool, id: Uuid, name: &str) -> TestResult<()> {
     .bind(id)
     .bind(name)
     .bind(format!("{name}-slug"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 async fn seed_region(pool: &PgPool, id: Uuid, name: &str) -> TestResult<()> {
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO dcim_region \
          (id, custom_field_data, name, slug, description, lft, rght, tree_id, level, comments) \
@@ -274,13 +281,15 @@ async fn seed_region(pool: &PgPool, id: Uuid, name: &str) -> TestResult<()> {
     .bind(id)
     .bind(name)
     .bind(format!("{name}-slug"))
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 
 async fn seed_virtual_machine(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO virtualization_virtualmachine (id,name,custom_field_data,status,comments,\
          description,interface_count,virtual_disk_count,serial,start_on_boot) \
@@ -288,8 +297,9 @@ async fn seed_virtual_machine(pool: &PgPool, name: &str) -> TestResult<Uuid> {
     )
     .bind(id)
     .bind(name)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -302,6 +312,7 @@ async fn seed_assignment(
     priority: Option<&str>,
 ) -> TestResult<Uuid> {
     let id = Uuid::now_v7();
+    let mut tx = common::begin_native_fixture(pool).await?;
     sqlx::query(
         "INSERT INTO tenancy_contactassignment \
          (id, object_type_id, object_id, contact_id, role_id, priority, custom_field_data, tags) \
@@ -313,8 +324,9 @@ async fn seed_assignment(
     .bind(contact_id)
     .bind(role_id)
     .bind(priority)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(id)
 }
 
@@ -345,6 +357,141 @@ async fn assignments_targeting(
     .bind(object_id)
     .fetch_one(pool)
     .await?)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn responsibility_contacts_require_a_role_and_return_its_name() -> TestResult {
+    let h = isolated_app::harness("responsibility_role", 8).await?;
+    let pool = &h.state.db_pool;
+    let (device, _) = common::seed_device(pool, "contact-device").await?;
+    let vm = seed_virtual_machine(pool, "contact-vm").await?;
+    let contact = seed_contact(pool, "On-call operator").await?;
+    let role = seed_contact_role(pool, "on-call").await?;
+    let mut tx = common::begin_native_fixture(pool).await?;
+    let owner: Uuid = sqlx::query_scalar("INSERT INTO users_owner(name) VALUES ($1) RETURNING id")
+        .bind("Network team")
+        .fetch_one(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    let path = "/api/v1/inventory/responsibility";
+    for (kind, id) in [
+        ("dcim.device", device),
+        ("virtualization.virtualmachine", vm),
+    ] {
+        let body = json!({"object_type": kind, "object_id": id, "contact_id": contact});
+        let post = format!("{path}/contacts");
+        let mut no_role = body.clone();
+        no_role["role_id"] = Value::Null;
+        for invalid in [body.clone(), no_role] {
+            let (status, _) = request(&h.app, &h.cookie, "POST", &post, Some(invalid)).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+        let mut complete = body;
+        complete["role_id"] = json!(role);
+        let (status, assigned) =
+            request(&h.app, &h.cookie, "POST", &post, Some(complete.clone())).await?;
+        assert_eq!(status, StatusCode::CREATED, "{assigned}");
+        assert_eq!(assigned["role_id"], json!(role));
+        assert_eq!(assigned["role_name"], "on-call");
+        let (status, _) = request(&h.app, &h.cookie, "POST", &post, Some(complete)).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let detail = format!("{path}?object_type={kind}&object_id={id}");
+        let (status, _) = request(
+            &h.app,
+            &h.cookie,
+            "PATCH",
+            &format!("{path}/owner"),
+            Some(json!({"object_type": kind, "object_id": id, "owner_id": owner})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, read) = request(&h.app, &h.cookie, "GET", &detail, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["owner"]["id"], json!(owner));
+        assert_eq!(read["contacts"], json!([assigned]));
+        let assignment_id = assigned["id"].as_str().ok_or("missing assignment id")?;
+        let (status, _) = request(
+            &h.app,
+            &h.cookie,
+            "DELETE",
+            &format!("{post}/{assignment_id}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = request(
+            &h.app,
+            &h.cookie,
+            "DELETE",
+            &format!("{post}/{assignment_id}"),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = request(
+            &h.app,
+            &h.cookie,
+            "PATCH",
+            &format!("{path}/owner"),
+            Some(json!({"object_type": kind, "object_id": id, "owner_id": null})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, read) = request(&h.app, &h.cookie, "GET", &detail, None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read["owner"], Value::Null);
+        assert_eq!(read["contacts"], json!([]));
+    }
+    isolated_app::shutdown(h).await
+}
+
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn responsibility_owner_action_matches_session_collection_authority() -> TestResult {
+    let h = isolated_app::harness("responsibility_scope", 8).await?;
+    let (device, _) = common::seed_device(&h.state.db_pool, "owner-scope").await?;
+    let (user, name) = seed_restricted_user(&h.state.db_pool, "owner-scope").await?;
+    publish_policy(
+        &h.app,
+        &h.cookie,
+        &action_policy(user, "update one host", &["UPDATE"], &[device]),
+    )
+    .await?;
+    let limited = login(&h.app, &name).await?;
+    let update = json!({"action": "UPDATE", "resource_type": "INVENTORY"});
+    let clear = json!({"object_type": "dcim.device", "object_id": device, "owner_id": null});
+    for (cookie, expected) in [(limited.as_str(), false), (h.cookie.as_str(), true)] {
+        let (status, me) = request(&h.app, cookie, "GET", "/api/v1/auth/me", None).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            me["capabilities"]
+                .as_array()
+                .ok_or("missing capabilities")?
+                .contains(&update)
+        );
+        let entry = me["ui_capabilities"]
+            .as_array()
+            .ok_or("missing UI capabilities")?;
+        assert_eq!(entry.contains(&update), expected);
+        let (status, _) = request(
+            &h.app,
+            cookie,
+            "PATCH",
+            "/api/v1/inventory/responsibility/owner",
+            Some(clear.clone()),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            if expected {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+    isolated_app::shutdown(h).await
 }
 
 #[tokio::test]

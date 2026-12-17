@@ -16,9 +16,10 @@ use std::time::Duration as StdDuration;
 use piping_contracts::execution_image::{
     ResolveImageRequest, ResolveImageResponse, parse_image_reference,
 };
+use piping_contracts::outbound_runner::ACQUISITION_BODY_LIMIT;
 use piping_contracts::playbook_runner::{
     AcquireAuth, AcquireAuthKind, AcquireFailure, AcquireFailureCode, AcquireProjectRequest,
-    AcquireProjectResponse, snapshot_tree_sha256,
+    AcquireProjectResponse, validate_acquired_snapshot,
 };
 pub use piping_contracts::playbook_runner::{
     RUNNER_CONTRACT_VERSION, RunnerDispatchReceipt as AnsibleDispatchReceipt,
@@ -38,6 +39,7 @@ pub struct AnsibleRunnerClient {
     http_client: reqwest::Client,
     base_url: String,
     shared_secret: String,
+    disabled: bool,
 }
 
 /// Result of dispatching or reconciling one durable runner acceptance.
@@ -88,17 +90,33 @@ impl AnsibleRunnerClient {
             http_client,
             base_url: base_url.trim().to_string(),
             shared_secret,
+            disabled: false,
         })
     }
 
     /// Build a client from settings. Fails only if the underlying reqwest client
     /// cannot be constructed; URL/secret validity is enforced at config load.
     pub fn from_settings(settings: &Arc<Settings>) -> Result<Self, AppError> {
-        Self::new(
+        let mut client = Self::new(
             settings.ansible_runner.base_url.clone(),
             settings.ansible_runner.shared_secret.clone(),
             StdDuration::from_millis(settings.ansible_runner.request_timeout_ms),
-        )
+        )?;
+        client.disabled = settings.ansible_runner.local_replicas == Some(0);
+        Ok(client)
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.disabled
+    }
+
+    fn ensure_enabled(&self) -> Result<(), AppError> {
+        if !self.is_enabled() {
+            return Err(AppError::Validation(
+                "endpoint_runner_disabled: The local runner is disabled".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn endpoint(&self, suffix: &str) -> String {
@@ -111,6 +129,7 @@ impl AnsibleRunnerClient {
         &self,
         request: &ResolveImageRequest,
     ) -> Result<ResolveImageResponse, AppError> {
+        self.ensure_enabled()?;
         if request.protocol_version != RUNNER_CONTRACT_VERSION {
             return Err(AppError::Validation(
                 "Execution image resolution requires the current runner protocol".into(),
@@ -124,7 +143,7 @@ impl AnsibleRunnerClient {
             .json(request)
             .send()
             .await
-            .map_err(|_| AppError::External("Execution image resolver is unavailable".into()))?;
+            .map_err(|error| AppError::ExternalSource(error.without_url()))?;
         if !response.status().is_success() {
             return Err(AppError::External(format!(
                 "Execution image resolution failed (status {})",
@@ -150,6 +169,7 @@ impl AnsibleRunnerClient {
         &self,
         request: &AcquireProjectRequest,
     ) -> Result<AcquireProjectResponse, ProjectAcquisitionError> {
+        self.ensure_enabled()?;
         if request.protocol_version != RUNNER_CONTRACT_VERSION {
             return Err(AppError::Validation(format!(
                 "Runner acquisition requires protocol version {RUNNER_CONTRACT_VERSION}"
@@ -164,11 +184,7 @@ impl AnsibleRunnerClient {
                 .json(request)
                 .send()
                 .await
-                .map_err(|error| {
-                    AppError::External(format!(
-                        "Failed to reach ansible-runner for project acquisition: {error}"
-                    ))
-                })?;
+                .map_err(|error| AppError::ExternalSource(error.without_url()))?;
         let status = response.status();
         if !status.is_success() {
             if status == reqwest::StatusCode::BAD_GATEWAY {
@@ -192,15 +208,26 @@ impl AnsibleRunnerClient {
             ))
             .into());
         }
-        let receipt = response
-            .json::<AcquireProjectResponse>()
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(|error| {
-                AppError::External(format!(
-                    "ansible-runner acquisition response was invalid: {error}"
-                ))
-            })?;
-        validate_acquire_receipt(request, &receipt)?;
+            .map_err(|_| AppError::External("Invalid acquisition response".into()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > ACQUISITION_BODY_LIMIT {
+                return Err(AppError::External("Acquisition response exceeds limit".into()).into());
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let receipt = serde_json::from_slice::<AcquireProjectResponse>(&bytes)
+            .map_err(|_| AppError::External("Invalid acquisition response".into()))?;
+        validate_acquire_receipt(
+            request.acquisition_id,
+            &request.url,
+            &request.reference,
+            auth_kind(&request.auth),
+            &receipt,
+        )?;
         call.succeeded();
         Ok(receipt)
     }
@@ -357,39 +384,45 @@ fn auth_kind(auth: &AcquireAuth) -> AcquireAuthKind {
     }
 }
 
-/// Compare destinations after the same harmless normalization the runner
-/// applies: surrounding whitespace and one trailing slash are not a difference.
-fn normalize_destination(value: &str) -> &str {
-    value.trim().trim_end_matches('/')
-}
-
-fn validate_acquire_receipt(
-    request: &AcquireProjectRequest,
+pub(crate) fn validate_acquire_receipt(
+    acquisition_id: Uuid,
+    url: &str,
+    reference: &str,
+    auth_kind: AcquireAuthKind,
     receipt: &AcquireProjectResponse,
 ) -> Result<(), AppError> {
-    if receipt.acquisition_id != request.acquisition_id {
+    if receipt.acquisition_id != acquisition_id {
         return Err(AppError::External(
             "ansible-runner returned an acquisition receipt for a different request".to_string(),
         ));
     }
-    if normalize_destination(&receipt.destination) != normalize_destination(&request.url) {
-        return Err(AppError::External(format!(
-            "ansible-runner acquired `{}` instead of the requested destination",
-            receipt.destination
-        )));
+    if receipt.destination != url {
+        return Err(AppError::External(
+            "ansible-runner acquired a different destination".to_string(),
+        ));
     }
-    if receipt.auth_kind != auth_kind(&request.auth) {
+    if receipt.auth_kind != auth_kind {
         return Err(AppError::External(
             "ansible-runner acquisition used a different authentication kind".to_string(),
         ));
     }
-    if receipt.source_commit_oid.trim().is_empty() {
+    if !is_full_git_oid(&receipt.source_commit_oid)
+        || receipt
+            .source_commit_oid
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase())
+    {
         return Err(AppError::External(
-            "ansible-runner acquisition did not report a source commit".to_string(),
+            "ansible-runner acquisition reported an invalid source commit".to_string(),
         ));
     }
-    let recomputed = snapshot_tree_sha256(&receipt.entries)
-        .map_err(|error| AppError::External(format!("Invalid acquired snapshot: {error}")))?;
+    if is_full_git_oid(reference) && !receipt.source_commit_oid.eq_ignore_ascii_case(reference) {
+        return Err(AppError::External(
+            "ansible-runner acquired a different pinned commit".into(),
+        ));
+    }
+    let recomputed = validate_acquired_snapshot(&receipt.entries)
+        .map_err(|_| AppError::External("Invalid acquired snapshot".into()))?;
     if recomputed != receipt.tree_sha256 {
         return Err(AppError::External(
             "ansible-runner acquisition snapshot digest does not match its entries".to_string(),
@@ -398,13 +431,17 @@ fn validate_acquire_receipt(
     Ok(())
 }
 
+fn is_full_git_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use piping_contracts::playbook_runner::{
         ProjectSnapshot, ResolvedInventory, ResolvedLaunch, ResolvedTarget, SnapshotContent,
-        SnapshotEntry, SupervisorCallbacks,
+        SnapshotEntry, SupervisorCallbacks, snapshot_tree_sha256,
     };
     use serde_json::json;
 
@@ -456,6 +493,39 @@ mod tests {
                 (Err(ProjectAcquisitionError::Other(_)), None) => {}
                 other => panic!("unexpected acquisition result: {other:?}"),
             }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn acquisition_client_bounds_and_validates_success_response() {
+        use axum::{Router, routing::post};
+        use std::time::Duration;
+
+        let request = acquire_request();
+        let valid = serde_json::to_string(&acquire_response(&request)).unwrap();
+        for (body, accepted) in [
+            (valid, true),
+            (" ".repeat(ACQUISITION_BODY_LIMIT + 1), false),
+            ("not json and not safe to echo".to_string(), false),
+        ] {
+            let app = Router::new().route(
+                "/projects/acquire",
+                post(move || {
+                    let body = body.clone();
+                    async move { body }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = AnsibleRunnerClient::new(
+                format!("http://{address}"),
+                "test".into(),
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(client.acquire_project(&request).await.is_ok(), accepted);
             server.abort();
         }
     }
@@ -595,18 +665,31 @@ mod tests {
         let entries = vec![snapshot_entry()];
         AcquireProjectResponse {
             acquisition_id: request.acquisition_id,
-            destination: "https://git.example.org/team/repo.git/".to_string(),
+            destination: request.url.clone(),
             auth_kind: AcquireAuthKind::Anonymous,
-            source_commit_oid: "abc123".to_string(),
+            source_commit_oid: "a".repeat(40),
             tree_sha256: snapshot_tree_sha256(&entries).unwrap(),
             entries,
         }
     }
 
+    fn check_receipt(
+        request: &AcquireProjectRequest,
+        receipt: &AcquireProjectResponse,
+    ) -> Result<(), AppError> {
+        validate_acquire_receipt(
+            request.acquisition_id,
+            &request.url,
+            &request.reference,
+            auth_kind(&request.auth),
+            receipt,
+        )
+    }
+
     #[test]
     fn acquire_receipt_matches_identity_destination_and_digest() {
         let request = acquire_request();
-        validate_acquire_receipt(&request, &acquire_response(&request)).unwrap();
+        check_receipt(&request, &acquire_response(&request)).unwrap();
     }
 
     #[test]
@@ -614,11 +697,25 @@ mod tests {
         let request = acquire_request();
         let mut foreign = acquire_response(&request);
         foreign.acquisition_id = Uuid::from_u128(8);
-        assert!(validate_acquire_receipt(&request, &foreign).is_err());
+        assert!(check_receipt(&request, &foreign).is_err());
 
         let mut wrong_destination = acquire_response(&request);
         wrong_destination.destination = "https://git.example.org/other/repo.git".to_string();
-        assert!(validate_acquire_receipt(&request, &wrong_destination).is_err());
+        assert!(check_receipt(&request, &wrong_destination).is_err());
+        wrong_destination.destination = format!("{}/", request.url);
+        assert!(check_receipt(&request, &wrong_destination).is_err());
+    }
+
+    #[test]
+    fn acquire_receipt_rejects_a_commit_other_than_the_explicit_pin() {
+        let mut request = acquire_request();
+        request.reference = "b".repeat(40);
+        let mut receipt = acquire_response(&request);
+        assert!(check_receipt(&request, &receipt).is_err());
+        receipt.source_commit_oid = request.reference.clone();
+        check_receipt(&request, &receipt).unwrap();
+        request.reference.make_ascii_uppercase();
+        check_receipt(&request, &receipt).unwrap();
     }
 
     #[test]
@@ -629,10 +726,59 @@ mod tests {
             bytes: b"other".to_vec(),
             executable: false,
         };
-        assert!(validate_acquire_receipt(&request, &drifted).is_err());
+        assert!(check_receipt(&request, &drifted).is_err());
 
         let mut wrong_auth = acquire_response(&request);
         wrong_auth.auth_kind = AcquireAuthKind::HttpsBearer;
-        assert!(validate_acquire_receipt(&request, &wrong_auth).is_err());
+        assert!(check_receipt(&request, &wrong_auth).is_err());
+    }
+
+    #[test]
+    fn acquire_receipt_rejects_validly_hashed_unsupported_git_trees() {
+        let request = acquire_request();
+        for entries in [
+            vec![SnapshotEntry {
+                path: ".git/config".into(),
+                content: SnapshotContent::File {
+                    bytes: b"x".to_vec(),
+                    executable: false,
+                },
+            }],
+            vec![SnapshotEntry {
+                path: "asset".into(),
+                content: SnapshotContent::File {
+                    bytes: b"version https://git-lfs.github.com/spec/v1\n".to_vec(),
+                    executable: false,
+                },
+            }],
+            (0..2049)
+                .map(|index| SnapshotEntry {
+                    path: format!("f{index}"),
+                    content: SnapshotContent::File {
+                        bytes: vec![],
+                        executable: false,
+                    },
+                })
+                .collect(),
+        ] {
+            let mut receipt = acquire_response(&request);
+            receipt.tree_sha256 = snapshot_tree_sha256(&entries).unwrap();
+            receipt.entries = entries;
+            assert!(check_receipt(&request, &receipt).is_err());
+        }
+    }
+
+    #[test]
+    fn acquire_receipt_rejects_invalid_commit_and_hides_destination() {
+        let request = acquire_request();
+        for oid in ["abc123".to_string(), "A".repeat(40)] {
+            let mut receipt = acquire_response(&request);
+            receipt.source_commit_oid = oid;
+            assert!(check_receipt(&request, &receipt).is_err());
+        }
+        let mut receipt = acquire_response(&request);
+        receipt.destination = "https://user:secret@example.invalid/repo".into();
+        let error = check_receipt(&request, &receipt).unwrap_err();
+        assert!(!error.to_string().contains("secret"));
     }
 }

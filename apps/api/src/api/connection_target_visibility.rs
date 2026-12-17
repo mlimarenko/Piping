@@ -8,6 +8,7 @@
 //! gating: the same attribute constraints (site/role/tenant/…) that scope a
 //! connect now also scope which hosts appear in a list.
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 use crate::api::access_control_helpers::build_access_control_service;
@@ -326,16 +327,18 @@ impl InventoryReadPolicyContext {
         state: &AppState,
         request: &RequestContext,
         policies: Vec<Policy>,
+        at: DateTime<Utc>,
     ) -> Result<Self, AppError> {
         let token_patterns = inventory_token_scope_patterns(request);
         let granted = policies.iter().any(is_inventory_read_allow)
             && token_patterns
                 .as_ref()
                 .is_none_or(|patterns| !patterns.is_empty());
-        let context = build_access_control_service(state).constraint_context_for_request(
+        let context = build_access_control_service(state).constraint_context_for_request_at(
             request,
             ResourceType::Inventory,
             None,
+            at,
         )?;
         Ok(Self {
             policies,
@@ -412,7 +415,7 @@ pub async fn resolve_inventory_read_context(
     // A personal token's scope only narrows the subject's grant: it must carry
     // an Inventory read scope to reach any row, and the subject must still hold
     // an Inventory read allow.
-    InventoryReadPolicyContext::for_request_policies(state, request_context, policies)
+    InventoryReadPolicyContext::for_request_policies(state, request_context, policies, Utc::now())
 }
 
 fn is_inventory_read_allow(policy: &Policy) -> bool {
@@ -500,7 +503,7 @@ async fn resolve_policy_visibility(
     let policies = service
         .resolve_policies_for_request(request_context)
         .await?;
-    connection_target_visibility_for_request_policies(state, request_context, &policies)
+    connection_target_visibility_for_request_policies(state, request_context, &policies, Utc::now())
 }
 
 /// Compile the Inventory host leg from the same snapshot as the Inventory leg.
@@ -508,11 +511,13 @@ pub(crate) fn connection_target_visibility_for_request_policies(
     state: &AppState,
     request_context: &RequestContext,
     policies: &[Policy],
+    at: DateTime<Utc>,
 ) -> Result<ConnectionTargetVisibility, AppError> {
-    let context = build_access_control_service(state).constraint_context_for_request(
+    let context = build_access_control_service(state).constraint_context_for_request_at(
         request_context,
         ResourceType::ConnectionTarget,
         None,
+        at,
     )?;
     Ok(visibility_from_predicate(
         compile_connection_target_visibility(policies, &context),

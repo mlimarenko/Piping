@@ -41,18 +41,14 @@ describe("mobile session workspace", () => {
     expect(container.firstElementChild).not.toHaveClass("flex-row");
   });
 
-  it("keeps identity compact and exposes the complete session name in the switcher", () => {
+  it("exposes the complete session name and a visible close action in the tab strip", () => {
     const callbacks = props();
     const hostName = "production-terminal-with-an-unabridged-hostname.example.test";
     render(<ConnectionsPanel {...callbacks} sessions={[{ ...callbacks.sessions[0]!, hostName }]} />);
-    expect(screen.queryByRole("tablist")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Close session" })).not.toBeInTheDocument();
-    openMenu("Switch session or playbook");
-    const selected = screen.getByRole("menuitemradio", { name: new RegExp(hostName) });
-    expect(selected).toHaveAttribute("aria-checked", "true");
+    const selected = screen.getByRole("tab", { name: new RegExp(hostName) });
+    expect(selected).toHaveAttribute("aria-selected", "true");
     expect(selected).toHaveTextContent("SSH");
-    fireEvent.click(selected);
-    expect(callbacks.onSelectSession).toHaveBeenCalledExactlyOnceWith("ssh-1");
+    expect(screen.getByRole("button", { name: `Close session: ${hostName}` })).toBeVisible();
   });
 
   it("shows permitted details and close only on request through the shared tools", () => {
@@ -85,21 +81,18 @@ describe("mobile session workspace", () => {
     render(<Fixture />);
     const terminal = screen.getByRole("textbox", { name: "Terminal ssh-1" });
     fireEvent.change(terminal, { target: { value: "kept draft" } });
-    openMenu("Switch session or playbook");
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /second-host/ }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /second-host/ }), { button: 0 });
     const second = screen.getByRole("textbox", { name: "Terminal ssh-2" });
     expect(second).toHaveAttribute("data-active", "true");
     expect(terminal).toHaveAttribute("data-active", "false");
     expect(terminal.closest("[inert]")).not.toBeNull();
-    openMenu("Switch session or playbook");
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /Inventory update/ }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Inventory update/ }), { button: 0 });
     expect(await screen.findByText("Playbook output")).toBeInTheDocument();
     expect(second).toHaveAttribute("data-active", "false");
-    fireEvent.click(screen.getByRole("button", { name: "Close tab" }));
+    fireEvent.click(screen.getByRole("button", { name: "Close tab: Inventory update" }));
     expect(callbacks.onClosePlaybookTab).toHaveBeenCalledExactlyOnceWith(tab.id);
     expect(callbacks.onCloseSession).not.toHaveBeenCalled();
-    openMenu("Switch session or playbook");
-    fireEvent.click(screen.getByRole("menuitemradio", { name: /mobile-host/ }));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /mobile-host/ }), { button: 0 });
     expect(screen.getByRole("textbox", { name: "Terminal ssh-1" })).toBe(terminal);
     expect(terminal).toHaveValue("kept draft");
   });

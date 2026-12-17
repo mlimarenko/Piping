@@ -1221,7 +1221,7 @@ async fn owner_sqlx_concurrent_updates_and_identity_cascades() -> TestResult {
         infrastructure::persistence::{OwnerChanges, OwnerRepository, SqlxOwnerRepository},
     };
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let uid = Uuid::now_v7();
     let oid = Uuid::now_v7();
     let suffix = unique_suffix();

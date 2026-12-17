@@ -1,6 +1,9 @@
 .git
 .github
 .gitlab-ci.yml
+AGENTS.md
+CLAUDE.md
+CONTRIBUTING.md
 
 # Agent/tool runtime state, mirrored from .gitignore. `docker build .` sends the
 # working tree, so whatever these tools leave in a checkout must stay out of the

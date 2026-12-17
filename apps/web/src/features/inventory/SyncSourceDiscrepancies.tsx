@@ -14,11 +14,11 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
 import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import { RadioGroup, RadioGroupItem } from "@/shared/ui-primitives/radio-group";
 import DefinitionGrid from "@/shared/ui-shared/DefinitionGrid";
 import EmptyState from "@/shared/ui-shared/EmptyState";
@@ -434,7 +434,7 @@ function ConflictDetailPanel({
               {selectedConsequence} {t("inventory.sync.discrepancy.applyConfirmDescription")}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("inventory.sync.discrepancy.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               className={selectedDecision === "unlink" ? "bg-destructive text-destructive-foreground hover:bg-destructive/90" : undefined}
@@ -444,7 +444,7 @@ function ConflictDetailPanel({
             >
               {t("inventory.sync.discrepancy.apply")}
             </AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
     </div>
     </AlertDialog>
@@ -739,9 +739,8 @@ export default function SyncSourceDiscrepancies({ providerId }: Readonly<{ provi
                   aria-current={active ? "true" : undefined}
                   onClick={() => select(row.id)}
                   className={cn(
-                    "flex w-full flex-col gap-1 rounded-md border border-border px-3 py-2 text-left transition-colors",
-                    "hover:border-primary/40 hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
-                    active && "selection-ring",
+                     "flex w-full flex-col gap-1 rounded-md bg-surface-1 px-3 py-2 text-left transition-colors hover:bg-surface-2",
+                     active && "selection-accent bg-accent hover:bg-accent",
                   )}
                 >
                   <span className="flex flex-wrap items-center gap-2">

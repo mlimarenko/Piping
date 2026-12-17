@@ -1,5 +1,6 @@
-import { type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
+import { ActionGroup } from "@/shared/ui-primitives/action-group";
 import { Button } from "@/shared/ui-primitives/button";
 import { cn } from "@/shared/lib/utils";
 import { useUnsavedChangesGuard } from "@/shared/ui-shared/useUnsavedChangesGuard";
@@ -44,8 +45,9 @@ export interface EntityEditorPageProps {
   children: ReactNode;
   /** Replaces the whole footer when supplied. */
   footer?: ReactNode;
-  /** Default footer: Save action. Omit `onSave` for a read-only page. */
+  /** Editors without a native form handle the save action directly. */
   onSave?: () => void;
+  saveFormId?: string;
   saveLabel?: string;
   saving?: boolean;
   saveDisabled?: boolean;
@@ -74,6 +76,7 @@ const EntityEditorPage = ({
   children,
   footer,
   onSave,
+  saveFormId,
   saveLabel = "Save",
   saving = false,
   saveDisabled = false,
@@ -87,6 +90,35 @@ const EntityEditorPage = ({
   testId = "entity-editor-page",
 }: EntityEditorPageProps) => {
   const { allowExit, confirmExit, discardDialog } = useUnsavedChangesGuard(dirty, saving);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const footerRef = useRef<HTMLElement>(null);
+
+  // A sticky footer overlays the bottom of the scrollport, so the browser's
+  // own focus scrolling can leave the focused field behind the buttons. Pad the
+  // scrollport by the footer height while it is sticky; a static footer (large
+  // text, narrow editor) is already in flow and needs no padding.
+  useLayoutEffect(() => {
+    let scroller = rootRef.current?.parentElement;
+    while (scroller) {
+      const overflowY = getComputedStyle(scroller).overflowY;
+      if (overflowY === "auto" || overflowY === "scroll") break;
+      scroller = scroller.parentElement;
+    }
+    const footer = footerRef.current;
+    if (!scroller || !footer) return;
+    const previous = scroller.style.scrollPaddingBottom;
+    const update = () => {
+      const sticky = getComputedStyle(footer).position === "sticky";
+      scroller.style.scrollPaddingBottom = sticky ? `${Math.ceil(footer.getBoundingClientRect().height) + 8}px` : previous;
+    };
+    update();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(update);
+    observer?.observe(footer);
+    return () => {
+      observer?.disconnect();
+      scroller.style.scrollPaddingBottom = previous;
+    };
+  }, []);
 
   const navigation = <>
         <Button
@@ -133,9 +165,10 @@ const EntityEditorPage = ({
   </>;
   return (
     <div
+      ref={rootRef}
       data-slot="entity-editor-page"
       data-testid={testId}
-      className={cn("flex min-h-0 min-w-0 w-full flex-col", className)}
+      className={cn("@container flex min-h-0 min-w-0 w-full flex-col", className)}
     >
       {scope === "routed" ? <PageChrome title={title} description={description} actions={navigation} /> :
       <header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-4 pb-6">
@@ -154,7 +187,7 @@ const EntityEditorPage = ({
 
       {dirty && dirtyMessage && (
         <output
-          className="mt-4 block rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-status-warning"
+          className="mt-4 mb-3 block rounded-md border border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs text-status-warning"
         >
           {dirtyMessage}
         </output>
@@ -165,6 +198,7 @@ const EntityEditorPage = ({
       </div>
 
       <footer
+        ref={footerRef}
         onClickCapture={event => {
           const button = (event.target as HTMLElement).closest<HTMLButtonElement>("[data-editor-cancel]");
           if (button && saving) { event.preventDefault(); event.stopPropagation(); return; }
@@ -172,8 +206,9 @@ const EntityEditorPage = ({
           event.preventDefault(); event.stopPropagation();
           confirmExit(() => button.click());
         }}
-        className="sticky bottom-0 z-10 mt-4 flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-border bg-background py-4"
+        className="@max-[16rem]:static sticky bottom-0 z-10 mt-[min(1rem,16px)] shrink-0 border-t border-border bg-background py-[min(1rem,16px)]"
       >
+        <ActionGroup align="end">
         {footer ?? (
           <>
             <Button
@@ -184,10 +219,11 @@ const EntityEditorPage = ({
             >
               {cancelLabel}
             </Button>
-            {onSave && (
+            {(onSave || saveFormId) && (
               <Button
-                type="button"
-                onClick={onSave}
+                type={saveFormId ? "submit" : "button"}
+                form={saveFormId}
+                onClick={saveFormId ? undefined : onSave}
                 disabled={saving || saveDisabled}
               >
                 {saveLabel}
@@ -195,6 +231,7 @@ const EntityEditorPage = ({
             )}
           </>
         )}
+        </ActionGroup>
       </footer>
       {discardDialog}
     </div>

@@ -42,6 +42,8 @@ export interface RelationSpec {
   parentSubdeviceRole?: "parent";
   /** Backend list-filter param that scopes children to one parent real id. */
   listFilterKey: "device_id" | "assigned_object_id" | "virtual_machine_id" | "module_id" | "device_type_id" | "module_type_id" | "cooling_source_id";
+  /** Scope polymorphic IP rows to the host as well as the interface UUID. */
+  hostFilter?: { device_id: string } | { virtual_machine_id: string };
   /** Backend list route for the child entity (kebab/underscore as deployed). */
   listRoute: string;
   /** FK field on the child Resource (`idKey`) that must carry the parent id. */
@@ -141,6 +143,7 @@ export function descriptorFromSpec(spec: RelationSpec, t: TFunc): RelationDescri
     pageLimit,
     listByParent: async (parentRealId, page) => {
       const result = await listChildResourcesByRouteQuery(spec.childEntity, spec.listRoute as never, {
+        ...spec.hostFilter,
         [spec.listFilterKey]: parentRealId,
         limit: page.limit,
         offset: page.offset,

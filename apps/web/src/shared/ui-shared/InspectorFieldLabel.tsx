@@ -31,7 +31,11 @@ const InspectorFieldLabel = ({
       )}
       tabIndex={help ? 0 : undefined}
     >
-      {Icon ? <Icon className={cn("h-3 w-3 shrink-0", iconClassName)} aria-hidden="true" /> : null}
+      {Icon ? (
+        <span className="grid h-[1lh] shrink-0 place-items-center" aria-hidden="true">
+          <Icon className={cn("size-3", iconClassName)} />
+        </span>
+      ) : null}
       <span className="min-w-0 whitespace-normal [overflow-wrap:anywhere]">{label}</span>
     </span>
   );

@@ -9,6 +9,7 @@ use piping_contracts::playbook_runner::{
 };
 use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use piping_inventory_domain::secrets::application::JOB_TEMPLATE_RUNTIME_ENV_CONSUMER_TYPE;
+use piping_inventory_domain::secrets::infrastructure::create_named_secret_with_value_in_transaction;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -278,29 +279,84 @@ pub(super) async fn delete_template_secret_usage_tx(
 pub(super) async fn create_project(
     pool: &PgPool,
     record: super::CreateProjectRecord,
+    initial_entries: Option<Vec<ProjectEntry>>,
 ) -> Result<Project, AppError> {
-    if matches!(record.source, ProjectSource::System { .. }) {
+    let super::CreateProjectRecord {
+        name,
+        description,
+        source,
+        new_credential,
+        user_id,
+    } = record;
+    if matches!(source, ProjectSource::System { .. }) {
         return Err(AppError::Validation(
             "system project is managed by the bundled catalog loader".to_string(),
         ));
     }
+    if initial_entries.is_some() && !matches!(source, ProjectSource::Editable) {
+        return Err(AppError::Validation(
+            "initial entries require an editable project".into(),
+        ));
+    }
+    let entries = initial_entries.unwrap_or_default();
+    let hash = if matches!(source, ProjectSource::Editable) {
+        Some(tree_hash(&entries)?)
+    } else {
+        None
+    };
     let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
     let id = Uuid::now_v7();
-    let editable = matches!(record.source, ProjectSource::Editable);
+    let (source, provisioned_by_consumer) = match new_credential {
+        None => (source, false),
+        Some(credential) => {
+            let ProjectSource::Git {
+                url,
+                reference,
+                auth: ProjectAuth::Anonymous,
+            } = source
+            else {
+                return Err(AppError::Validation(
+                    "a new credential requires an anonymous Git source".to_string(),
+                ));
+            };
+            let secret_id = create_named_secret_with_value_in_transaction(
+                &mut tx,
+                &format!("playbook-project-{id}"),
+                None,
+                user_id,
+                &credential.value,
+            )
+            .await?;
+            let auth = match credential.username {
+                Some(username) => ProjectAuth::HttpsBasic {
+                    username,
+                    secret_id,
+                },
+                None => ProjectAuth::HttpsBearer { secret_id },
+            };
+            (
+                ProjectSource::Git {
+                    url,
+                    reference,
+                    auth,
+                },
+                true,
+            )
+        }
+    };
     sqlx::query("INSERT INTO playbook_project (id, name, description, source, created_by_user_id, updated_by_user_id) VALUES ($1,$2,$3,$4,$5,$5)")
-        .bind(id).bind(&record.name).bind(&record.description).bind(serde_json::to_value(&record.source)?).bind(record.user_id).execute(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
+        .bind(id).bind(&name).bind(&description).bind(serde_json::to_value(&source)?).bind(user_id).execute(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
     super::sqlx_impl::reconcile_project_credential_binding_tx(
         &mut tx,
         id,
-        project_secret(&record.source),
+        &source,
+        provisioned_by_consumer,
     )
     .await?;
-    if editable {
+    if let Some(hash) = hash {
         let revision_id = Uuid::now_v7();
-        let entries: Vec<ProjectEntry> = Vec::new();
-        let hash = tree_hash(&entries)?;
         sqlx::query("INSERT INTO playbook_project_revision (revision_id, project_id, tree_sha256, created_by, entries) VALUES ($1,$2,$3,$4,$5)")
-            .bind(revision_id).bind(id).bind(hash).bind(record.user_id).bind(serde_json::to_value(entries)?).execute(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
+            .bind(revision_id).bind(id).bind(hash).bind(user_id).bind(serde_json::to_value(entries)?).execute(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
         sqlx::query("UPDATE playbook_project SET current_revision_id = $2 WHERE id = $1")
             .bind(id)
             .bind(revision_id)
@@ -316,16 +372,6 @@ pub(super) async fn create_project(
     let project = project_from_row(&row)?;
     tx.commit().await.map_err(classify_sqlx_error_owned)?;
     Ok(project)
-}
-
-pub(super) fn project_secret(source: &ProjectSource) -> Option<Uuid> {
-    match source {
-        ProjectSource::Git {
-            auth: ProjectAuth::HttpsBasic { secret_id, .. } | ProjectAuth::HttpsBearer { secret_id },
-            ..
-        } => Some(*secret_id),
-        _ => None,
-    }
 }
 
 fn apply(
@@ -552,6 +598,30 @@ pub(super) async fn import(
     base: Option<Uuid>,
     expected_updated_at: chrono::DateTime<chrono::Utc>,
     source_commit_oid: String,
+    entries: Vec<ProjectEntry>,
+    created_by: Option<Uuid>,
+) -> Result<ProjectRevision, AppError> {
+    let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+    let revision = import_on(
+        &mut tx,
+        project_id,
+        base,
+        expected_updated_at,
+        source_commit_oid,
+        entries,
+        created_by,
+    )
+    .await?;
+    tx.commit().await.map_err(classify_sqlx_error_owned)?;
+    Ok(revision)
+}
+
+pub(super) async fn import_on(
+    connection: &mut sqlx::PgConnection,
+    project_id: Uuid,
+    base: Option<Uuid>,
+    expected_updated_at: chrono::DateTime<chrono::Utc>,
+    source_commit_oid: String,
     mut entries: Vec<ProjectEntry>,
     created_by: Option<Uuid>,
 ) -> Result<ProjectRevision, AppError> {
@@ -564,12 +634,11 @@ pub(super) async fn import(
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     let hash = tree_hash(&entries)?;
-    let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
     let row = sqlx::query(
         "SELECT current_revision_id, updated_at, source FROM playbook_project WHERE id = $1 FOR UPDATE",
     )
     .bind(project_id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut *connection)
     .await
     .map_err(classify_sqlx_error_owned)?
     .ok_or_else(|| AppError::Validation("project not found".into()))?;
@@ -597,7 +666,7 @@ pub(super) async fn import(
     // pinned job is rewritten.
     let rows = sqlx::query("SELECT * FROM playbook_job_template WHERE project_id = $1")
         .bind(project_id)
-        .fetch_all(&mut *tx)
+        .fetch_all(&mut *connection)
         .await
         .map_err(classify_sqlx_error_owned)?;
     let templates = rows
@@ -607,16 +676,15 @@ pub(super) async fn import(
     validate_current_templates(&templates, &entries)?;
     let id = Uuid::now_v7();
     let created_at = sqlx::query_scalar("INSERT INTO playbook_project_revision (revision_id, project_id, tree_sha256, source_commit_oid, created_by, entries) VALUES ($1,$2,$3,$4,$5,$6) RETURNING created_at")
-        .bind(id).bind(project_id).bind(&hash).bind(&source_commit_oid).bind(created_by).bind(serde_json::to_value(&entries)?).fetch_one(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
+        .bind(id).bind(project_id).bind(&hash).bind(&source_commit_oid).bind(created_by).bind(serde_json::to_value(&entries)?).fetch_one(&mut *connection).await.map_err(classify_sqlx_error_owned)?;
     sqlx::query(
         "UPDATE playbook_project SET current_revision_id = $2, updated_at = now() WHERE id = $1",
     )
     .bind(project_id)
     .bind(id)
-    .execute(&mut *tx)
+    .execute(&mut *connection)
     .await
     .map_err(classify_sqlx_error_owned)?;
-    tx.commit().await.map_err(classify_sqlx_error_owned)?;
     Ok(ProjectRevision {
         revision_id: id,
         project_id,

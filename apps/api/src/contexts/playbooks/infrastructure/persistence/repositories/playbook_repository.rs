@@ -18,6 +18,7 @@ mod cancel_tx;
 mod catalog_seed;
 mod console;
 mod event_rows;
+mod git_acquisition;
 mod identity_search;
 mod list_columns;
 mod preview;
@@ -34,6 +35,10 @@ mod target_set_lock;
 mod target_set_summary;
 mod workspace_revision;
 
+pub(crate) use git_acquisition::{
+    AcquisitionClaim, AcquisitionLease, AcquisitionOutcome, AcquisitionPhase, FencedAcquisition,
+    FencedAcquisitionInputs, NewAcquisition,
+};
 pub use list_columns::{
     PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS, PLAYBOOK_RUN_GROUP_COLUMNS,
     PLAYBOOK_SCHEDULE_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter,
@@ -47,9 +52,10 @@ pub use records::{
     CreateExecutionEnvironmentRecord, CreateJobTemplateRecord, CreateJobTokenRecord,
     CreateProjectRecord, CreateRunEventRecord, CreateRunGroupCallbackTokenRecord,
     CreateRunGroupEventRecord, CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord,
-    CreatedRunGroupRecord, DueScheduleRecord, FinalizeRunGroupCancelRecord,
+    CreatedRunGroupRecord, DueScheduleRecord, FencedOutboundRun, FinalizeRunGroupCancelRecord,
     FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
-    LeasedScheduleOccurrenceRecord, ReleaseScheduleOccurrenceRecord, RunGroupWithRuns,
+    LeasedScheduleOccurrenceRecord, OutboundRunCheck, OutboundRunnerAuthority,
+    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns, RunLeaseQueue,
     ScheduleOccurrenceAdvanceRecord, SeedSystemCatalogRecord, SeedSystemTemplateRecord,
     SeededSystemCatalog, SetActiveRunTimeoutsRecord, StartLeasedRunsRecord, StartedRunRecord,
     StaticTargetMemberRecord, TargetAssignmentRecord, TargetAssignmentsRecord, TimedOutRunsRecord,
@@ -77,6 +83,7 @@ fn page_result<T>(
 #[derive(Clone)]
 pub struct SqlxPlaybookRepository {
     pool: PgPool,
+    outbound_fence_pool: Option<PgPool>,
     // Service and direct worker handles must use the same post-commit sink.
     audit_post_commit: Arc<OnceLock<Arc<dyn AuditPostCommit>>>,
     target_set_counts: target_set_summary::TargetSetCountCache,
@@ -86,9 +93,34 @@ impl SqlxPlaybookRepository {
     pub fn new(pool: PgPool) -> Self {
         Self {
             pool,
+            outbound_fence_pool: None,
             audit_post_commit: Arc::new(OnceLock::new()),
             target_set_counts: target_set_summary::TargetSetCountCache::default(),
         }
+    }
+
+    pub(crate) fn with_outbound_fence_pool(mut self, enabled: bool) -> Self {
+        if enabled {
+            // Hold at most one lease fence on a connection reserved for this
+            // feature. Its protected reads still use the ordinary repositories,
+            // including on installations with a one-connection application pool.
+            self.outbound_fence_pool = Some(
+                self.pool
+                    .options()
+                    .clone()
+                    .min_connections(0)
+                    .max_connections(1)
+                    .connect_lazy_with(self.pool.connect_options().as_ref().clone()),
+            );
+        }
+        self
+    }
+
+    pub(crate) async fn seed_packaged_environment(
+        &self,
+        image: &str,
+    ) -> Result<uuid::Uuid, AppError> {
+        catalog_seed::seed_packaged_environment(&self.pool, image).await
     }
 
     /// Configure the canonical sink once during application boot, before mutations start.

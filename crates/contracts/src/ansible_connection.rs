@@ -161,7 +161,7 @@ fn validate_windows(payload: &Value) -> Result<()> {
     Ok(())
 }
 
-fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
+fn ssh_hops(payload: &Value) -> Result<&[Value]> {
     require(
         payload.get("jump").is_none_or(Value::is_array),
         "invalid resolved jump route",
@@ -172,6 +172,17 @@ fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
         .map(Vec::as_slice)
         .unwrap_or(&[]);
     require(hops.len() <= 8, "too many resolved SSH hops")?;
+    Ok(hops)
+}
+
+/// Check trust for a resolved target and all jumps before loading private keys.
+pub fn validate_ssh_endpoint_host_pins(payload: &Value) -> Result<()> {
+    let hops = ssh_hops(payload)?;
+    validate_ssh_host_pins(payload, hops.iter().chain(std::iter::once(payload)))
+}
+
+fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
+    let hops = ssh_hops(payload)?;
     for (index, endpoint) in hops.iter().chain(std::iter::once(payload)).enumerate() {
         if index < hops.len() || mode == TargetMode::Endpoint {
             let host = field(endpoint, "host")?;
@@ -217,38 +228,11 @@ fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
             "nested jump routes are unsupported",
         )?;
     }
-    let pins = payload
-        .get("known_hosts_lines")
-        .and_then(Value::as_array)
-        .ok_or(ConnectionValidationError(
-            "stored SSH host pins are required",
-        ))?;
-    require(
-        !pins.is_empty()
-            && pins.iter().all(|line| {
-                line.as_str()
-                    .is_some_and(|line| !line.is_empty() && !line.contains(['\n', '\r', '\0']))
-            }),
-        "stored SSH host pins are required",
+    validate_ssh_host_pins(
+        payload,
+        hops.iter()
+            .chain((mode == TargetMode::Endpoint).then_some(payload)),
     )?;
-    // A bastion's pin does not establish trust in the target (or another hop).
-    for endpoint in hops
-        .iter()
-        .chain((mode == TargetMode::Endpoint).then_some(payload))
-    {
-        let host = field(endpoint, "host")?;
-        let port = port(endpoint)?;
-        let bracketed = format!("[{host}]:{port}");
-        require(
-            pins.iter().filter_map(Value::as_str).any(|line| {
-                line.split_whitespace().next().is_some_and(|name| {
-                    name.eq_ignore_ascii_case(&bracketed)
-                        || port == 22 && name.eq_ignore_ascii_case(host)
-                })
-            }),
-            "stored SSH host pins are required for every endpoint",
-        )?;
-    }
     for (index, endpoint) in hops.iter().chain(std::iter::once(payload)).enumerate() {
         if let Some(options) = endpoint.get("options") {
             let parsed = crate::ssh_options::validate_ssh_options_value(options)
@@ -267,6 +251,42 @@ fn validate_ssh(payload: &Value, mode: TargetMode) -> Result<()> {
                 .map_err(|_| ConnectionValidationError("unsupported SSH option for Ansible"))?;
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_ssh_host_pins<'a>(
+    payload: &Value,
+    endpoints: impl Iterator<Item = &'a Value>,
+) -> Result<()> {
+    let pins = payload
+        .get("known_hosts_lines")
+        .and_then(Value::as_array)
+        .ok_or(ConnectionValidationError(
+            "stored SSH host pins are required",
+        ))?;
+    require(
+        !pins.is_empty()
+            && pins.iter().all(|line| {
+                line.as_str()
+                    .is_some_and(|line| !line.is_empty() && !line.contains(['\n', '\r', '\0']))
+            }),
+        "stored SSH host pins are required",
+    )?;
+    // A bastion's pin does not establish trust in the target (or another hop).
+    for endpoint in endpoints {
+        let host = field(endpoint, "host")?;
+        let port = port(endpoint)?;
+        let bracketed = format!("[{host}]:{port}");
+        require(
+            pins.iter().filter_map(Value::as_str).any(|line| {
+                line.split_whitespace().next().is_some_and(|name| {
+                    name.eq_ignore_ascii_case(&bracketed)
+                        || port == 22 && name.eq_ignore_ascii_case(host)
+                })
+            }),
+            "stored SSH host pins are required for every endpoint",
+        )?;
     }
     Ok(())
 }

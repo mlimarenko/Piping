@@ -33,7 +33,7 @@ async fn migrated_pool() -> Result<PgPool, Box<dyn std::error::Error + Send + Sy
     if schema_exists {
         return Ok(pool);
     }
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|e| format!("run migrations: {e}"))?;
     pool.close().await;

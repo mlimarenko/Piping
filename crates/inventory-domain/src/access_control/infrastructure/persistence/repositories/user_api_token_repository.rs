@@ -266,6 +266,7 @@ impl UserApiTokenRepository for SqlxUserApiTokenRepository {
         token: UserApiToken,
         audit_event: AuditEvent,
     ) -> Result<UserApiToken, AppError> {
+        let recovery = token.is_recovery();
         let mut tx = self.pool.begin().await.map_err(|error| {
             AppError::Database(format!("Failed to start token create transaction: {error}"))
         })?;
@@ -290,6 +291,22 @@ impl UserApiTokenRepository for SqlxUserApiTokenRepository {
             return Err(AppError::Forbidden(
                 "LICENSE_SEAT_LIMIT_EXCEEDED: no active license seat".to_string(),
             ));
+        }
+        if recovery {
+            let eligible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM identity_user u WHERE u.id = $1 \
+                 AND u.status = 'active' AND u.auth_source = 'local' AND u.external_id IS NULL \
+                 AND NOT EXISTS(SELECT 1 FROM auth_user_credential c WHERE c.user_id = u.id))",
+            )
+            .bind(token.user_id)
+            .fetch_one(tx.as_mut())
+            .await
+            .map_err(|error| {
+                AppError::Database(format!("Failed to check recovery owner: {error}"))
+            })?;
+            if !eligible {
+                return Err(AppError::Forbidden("RECOVERY_OWNER_REFUSED".into()));
+            }
         }
 
         let row = sqlx::query(
@@ -370,6 +387,17 @@ impl UserApiTokenRepository for SqlxUserApiTokenRepository {
         let mut token = Self::parse_token_row(&row)?;
         token.scopes = Self::load_scopes(tx.as_mut(), token.id).await?;
         insert_audit_event(tx.as_mut(), &audit_event).await?;
+        if recovery {
+            let now: DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(tx.as_mut())
+                .await
+                .map_err(|error| {
+                    AppError::Database(format!("Failed to check recovery expiry: {error}"))
+                })?;
+            if token.expires_at.is_none_or(|expires_at| expires_at <= now) {
+                return Err(AppError::Forbidden("RECOVERY_APPROVAL_REFUSED".into()));
+            }
+        }
         tx.commit().await.map_err(|error| {
             AppError::Database(format!("Failed to commit token create: {error}"))
         })?;

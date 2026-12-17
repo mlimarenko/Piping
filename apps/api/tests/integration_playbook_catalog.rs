@@ -32,6 +32,60 @@ use piping_backend::contexts::playbooks::infrastructure::persistence::{
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[tokio::test]
+async fn compose_catalog_seeds_both_jobs_without_resetting_edits() -> TestResult {
+    use piping_backend::contexts::playbooks::domain::catalog::{
+        EXPORTER_DISCOVERY_SLUG, exporter_target_set_id, inventory_target_set_id,
+    };
+    let fixture = fixture().await?;
+    let outcome = async {
+        let repository = fixture.repository();
+        for _ in 0..2 {
+            load_catalog_with_owner(
+                &shipped_catalog(),
+                Some(seeded_execution_environment()),
+                &repository,
+                Some(fixture_admin()),
+                true,
+            )
+            .await?;
+        }
+        for (slug, target_set_id) in [
+            (INVENTORY_SLUG, inventory_target_set_id()),
+            (EXPORTER_DISCOVERY_SLUG, exporter_target_set_id()),
+        ] {
+            let job = repository.get_job_template(job_id(slug)).await?.expect("job");
+            assert_eq!(job.execution_environment_id, seeded_execution_environment());
+            assert_eq!(
+                job.inventory,
+                InventorySelection::Managed { target_set_id }
+            );
+        }
+        let selector: serde_json::Value = sqlx::query_scalar(
+            "SELECT selector FROM playbook_target_set WHERE id = $1",
+        )
+        .bind(inventory_target_set_id())
+        .fetch_one(&fixture.pool)
+        .await?;
+        assert_eq!(selector, serde_json::json!({"runtime":["ansible"],"connection_protocol":["ssh","winrm","psrp"],"address_bound":true}));
+        let changed = serde_json::json!({"runtime": ["ansible"], "address_bound": true});
+        sqlx::query("UPDATE playbook_target_set SET selector = $2 WHERE id = $1")
+            .bind(inventory_target_set_id())
+            .bind(&changed)
+            .execute(&fixture.pool)
+            .await?;
+        load_catalog_with_owner(&shipped_catalog(), Some(seeded_execution_environment()), &repository, Some(fixture_admin()), true).await?;
+        let after: serde_json::Value = sqlx::query_scalar("SELECT selector FROM playbook_target_set WHERE id = $1")
+            .bind(inventory_target_set_id())
+            .fetch_one(&fixture.pool)
+            .await?;
+        assert_eq!(after, changed);
+        Ok(())
+    }.await;
+    teardown(fixture).await?;
+    outcome
+}
+
 async fn load_system_catalog(
     root: &Path,
     environment: Option<Uuid>,
@@ -40,7 +94,7 @@ async fn load_system_catalog(
     piping_backend::contexts::playbooks::domain::LoadedSystemCatalog,
     piping_inventory_domain::errors::AppError,
 > {
-    load_catalog_with_owner(root, environment, repository, Some(fixture_admin())).await
+    load_catalog_with_owner(root, environment, repository, Some(fixture_admin()), false).await
 }
 
 fn fixture_admin() -> Uuid {
@@ -159,6 +213,7 @@ async fn inventory_waits_for_owner_then_seeds_managed_job() -> TestResult {
             Some(seeded_execution_environment()),
             &repository,
             None,
+            false,
         )
         .await?;
         assert_eq!(
@@ -196,6 +251,7 @@ async fn inventory_waits_for_owner_then_seeds_managed_job() -> TestResult {
             Some(seeded_execution_environment()),
             &repository,
             Some(fixture_admin()),
+            false,
         )
         .await?;
         assert_eq!(
@@ -234,6 +290,7 @@ async fn inventory_waits_for_owner_then_seeds_managed_job() -> TestResult {
             Some(seeded_execution_environment()),
             &repository,
             Some(fixture_admin()),
+            false,
         )
         .await?;
         let authors_after: (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
@@ -279,7 +336,7 @@ async fn catalog_seed_is_idempotent_and_seeds_both_builtin_jobs() -> TestResult 
         )
         .await?;
         assert_eq!(first.project_id, project_id());
-        assert_eq!(first.templates.len(), 2);
+        assert_eq!(first.entries.iter().filter(|entry| entry.system).count(), 2);
         assert_eq!(fixture.catalog_counts().await?, (1, 1, 2));
         assert!(
             !repository
@@ -465,7 +522,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             RevisionSelection::Current
         );
         let fixed_schema = service
-            .get_job_template_vars_schema(template_id)
+            .get_job_template_vars_schema(template_id, None, |_, _| Ok(true))
             .await?
             .expect("schema");
         service
@@ -479,7 +536,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             )
             .await?;
         let following_schema = service
-            .get_job_template_vars_schema(template_id)
+            .get_job_template_vars_schema(template_id, None, |_, _| Ok(true))
             .await?
             .expect("schema");
         assert_ne!(fixed_schema.revision, following_schema.revision);
@@ -497,7 +554,7 @@ async fn changed_catalog_appends_an_immutable_revision_and_keeps_instance_settin
             .await?;
         assert_eq!(
             service
-                .get_job_template_vars_schema(template_id)
+                .get_job_template_vars_schema(template_id, None, |_, _| Ok(true))
                 .await?
                 .expect("schema")
                 .revision,
@@ -666,6 +723,7 @@ async fn builtin_project_and_jobs_reject_public_mutation() -> TestResult {
                         name: Some("renamed".to_string()),
                         description: None,
                         source: None,
+                        new_credential: None,
                     },
                     None,
                 )
@@ -994,9 +1052,11 @@ async fn builtin_job_cannot_move_into_an_editable_project() -> TestResult {
         let editable = service
             .create_project(
                 CreateProjectInput {
+                    initial_entries: None,
                     name: "operator project".to_string(),
                     description: None,
                     source: ProjectSource::Editable,
+                    new_credential: None,
                 },
                 None,
             )
@@ -1114,7 +1174,7 @@ async fn instance_options_survive_reseed_and_parameter_resolution() -> TestResul
         // Launch parameter resolution reads the preserved overrides, and the
         // secret identifier never appears among the variables.
         let resolved = service
-            .get_job_template_vars_schema(template_id)
+            .get_job_template_vars_schema(template_id, None, |_, _| Ok(true))
             .await?
             .expect("effective schema");
         let rendered = serde_json::to_string(&resolved)?;
@@ -1265,9 +1325,11 @@ async fn user_job_cannot_move_into_the_catalog_project() -> TestResult {
         let user_project = service
             .create_project(
                 CreateProjectInput {
+                    initial_entries: None,
                     name: "own project".to_string(),
                     description: None,
                     source: ProjectSource::Editable,
+                    new_credential: None,
                 },
                 None,
             )

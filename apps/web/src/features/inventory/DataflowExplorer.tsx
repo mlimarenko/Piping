@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -31,11 +31,8 @@ export type DataflowExplorerContextChange = (
  * Readable object neighbourhood explorer. The page keeps its list view and the
  * single shared inspector; this component owns only the graph and its focus.
  */
-export default function DataflowExplorer({ flows, loading, failed, onRetry, topologyContext, onTopologyContextChange, selected, onSelect }: Readonly<{
+export default function DataflowExplorer({ flows, topologyContext, onTopologyContextChange, selected, onSelect }: Readonly<{
   flows: Dataflow[];
-  loading: boolean;
-  failed: boolean;
-  onRetry: () => void;
   topologyContext?: DataflowExplorerContext;
   onTopologyContextChange?: DataflowExplorerContextChange;
   selected?: Dataflow;
@@ -49,6 +46,8 @@ export default function DataflowExplorer({ flows, loading, failed, onRetry, topo
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
   const [edgeKey, setEdgeKey] = useState<string | null>(null);
+  const focusRequest = useRef<string | null>(null);
+  const centerButton = useRef<HTMLButtonElement>(null);
   const nodeParam = params.get(NODE_PARAM) || null;
   const selectedEndpoint = selected?.sources[0] ?? selected?.destinations[0];
   const selectedKey = selectedEndpoint ? dataflowObjectKey(selectedEndpoint) : null;
@@ -63,6 +62,13 @@ export default function DataflowExplorer({ flows, loading, failed, onRetry, topo
   }, [flows, graph.nodes, requestedFocus]);
   const activePage = topologyContext ? (topologyContext.page !== null ? topologyContext.page - 1 : 0) : page;
   const relations = useMemo(() => dataflowRelations(graph, resolvedFocus, activePage), [activePage, graph, resolvedFocus]);
+
+  // Selecting the current center still removes the focused search result.
+  useLayoutEffect(() => {
+    if (search || relations.center?.key !== focusRequest.current) return;
+    focusRequest.current = null;
+    centerButton.current?.focus();
+  }, [relations.center?.key, search]);
 
   useEffect(() => {
     if (!topologyContext?.settled || !onTopologyContextChange) return;
@@ -98,6 +104,7 @@ export default function DataflowExplorer({ flows, loading, failed, onRetry, topo
   const changeNode = (key: string) => {
     setEdgeKey(null);
     setSearch("");
+    focusRequest.current = key;
     if (onTopologyContextChange) {
       onTopologyContextChange({ focus: key, page: null });
       return;
@@ -117,9 +124,7 @@ export default function DataflowExplorer({ flows, loading, failed, onRetry, topo
     setPage(next);
   };
 
-  if (loading) return <SurfaceCard><PageState kind="loading" title={t("dataflows.overviewLoading")} /></SurfaceCard>;
-  if (failed) return <SurfaceCard><PageState kind="error" title={t("dataflows.loadFailed")} action={<Button variant="outline" onClick={onRetry}>{t("retry")}</Button>} /></SurfaceCard>;
-  if (!flows.length) return <SurfaceCard><PageState kind="empty" title={t("dataflows.empty")} /></SurfaceCard>;
+  if (!flows.length) return <PageState kind="empty" title={t("dataflows.empty")} />;
 
   return <SurfaceCard role="region" aria-label={t("dataflows.topologyTitle")} className="overflow-hidden">
     <div className="flex flex-col gap-2 border-b border-border p-3">
@@ -159,6 +164,7 @@ export default function DataflowExplorer({ flows, loading, failed, onRetry, topo
       </div>}
     </div>
     <DataflowTopology
+      centerButton={centerButton}
       graph={graph}
       relations={relations}
       selectedEdgeKey={edgeKey}

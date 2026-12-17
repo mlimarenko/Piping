@@ -388,7 +388,7 @@ const CustomMap = ({
   const markers = useMemo(
     () => {
       const labelBoxes: { left: number; right: number; top: number; bottom: number }[] = [];
-      const labelOffsets = new Map<string, number>();
+      const labelOffsets = new Map<string, { x: number; y: number }>();
       const groupedPoints = groups.map(group => group.point);
       const selectedGroupId = groups.find(group => group.members.some(point => point.id === selectedId))?.point.id;
       const priorityPoints = [...groupedPoints].sort((a, b) => Number(b.id === selectedGroupId) - Number(a.id === selectedGroupId) || (b.labelCount ?? 0) - (a.labelCount ?? 0));
@@ -408,16 +408,19 @@ const CustomMap = ({
       for (const point of priorityPoints) {
         if (!point.label || !visiblePinIds.has(point.id)) continue;
         const [x, y] = project(point.lng, point.lat);
-        const halfWidth = point.label.length * 3.5 + 6;
+        const halfWidth = point.label.length * 3.5 + 8;
+        const screenX = x * k + tx;
+        const labelX = Math.max(halfWidth, Math.min(size.w - halfWidth, screenX)) - screenX;
         const baseRadius = point.radius ?? BASE_R;
         const radius = point.id === selectedId ? Math.max(SELECTED_R, baseRadius + 1.5) : baseRadius;
         for (const offset of [radius + 18, -radius - 12]) {
           const top = y * k + offset - 12;
-          const box = { left: x * k - halfWidth, right: x * k + halfWidth, top, bottom: top + 20 };
+          const box = { left: x * k + labelX - halfWidth, right: x * k + labelX + halfWidth, top, bottom: top + 20 };
           const overlaps = (other: typeof box) => box.left < other.right && box.right > other.left && box.top < other.bottom && box.bottom > other.top;
+          if (box.top + ty < 0 || box.bottom + ty > size.h) continue;
           if (labelBoxes.some(overlaps) || visiblePins.some(other => other.id !== point.id && overlaps(other))) continue;
           labelBoxes.push(box);
-          labelOffsets.set(point.id, offset);
+          labelOffsets.set(point.id, { x: labelX, y: offset });
           break;
         }
       }
@@ -508,12 +511,12 @@ const CustomMap = ({
               </text>
             )}
             {group.members.length > 1 && <text x={0} y={r + 19} textAnchor="middle" fontSize={12} fontWeight={600} fill="hsl(var(--foreground))" stroke="hsl(var(--card))" strokeWidth={4} paintOrder="stroke" style={{ pointerEvents: "none", userSelect: "none" }}>{markerLabel}</text>}
-            {point.label && labelOffsets.has(point.id) && <text x={0} y={labelOffsets.get(point.id)} textAnchor="middle" fontSize={12} fontWeight={selected ? 600 : 500} fill="hsl(var(--foreground))" stroke="hsl(var(--card))" strokeWidth={4} paintOrder="stroke" style={{ pointerEvents: "none", userSelect: "none" }}>{point.label}</text>}
+            {point.label && labelOffsets.has(point.id) && <text x={labelOffsets.get(point.id)?.x} y={labelOffsets.get(point.id)?.y} textAnchor="middle" fontSize={12} fontWeight={selected ? 600 : 500} fill="hsl(var(--foreground))" stroke="hsl(var(--card))" strokeWidth={4} paintOrder="stroke" style={{ pointerEvents: "none", userSelect: "none" }}>{point.label}</text>}
           </g>
         );
       });
     },
-    [groups, k, selectedId, onSelect, visibleLayerIds, activateGroup, t],
+    [groups, k, tx, ty, size.w, size.h, selectedId, onSelect, visibleLayerIds, activateGroup, t],
   );
 
   return (

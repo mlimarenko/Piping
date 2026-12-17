@@ -6,7 +6,8 @@ import { expect, test } from "./fixtures";
  * GlobalSearch acceptance:
  * - a list-only automation hit seeds the canonical list search and reveals the
  *   matching row;
- * - a service-principal hit opens the read-only settings list, never an editor;
+ * - a service-principal hit stays a record row with no Playbooks destination,
+ *   because that surface is no longer offered in the web app;
  * - a component-port hit resolves to its read-only identity detail, never the
  *   generic Devices list.
  *
@@ -48,46 +49,21 @@ test.describe("search destination follow-up", () => {
     await page.screenshot({ path: test.info().outputPath("destination-target-set-seeded-narrow.png"), fullPage: true, animations: "disabled" });
   });
 
-  test("a service-principal hit opens the read-only list with its name seeded", async ({ page }) => {
+  test("a service-principal record no longer offers a destination", async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.goto("/connections");
     const { dialog, input } = await openSearch(page);
     await input.fill("Synthetic demo runner");
-    const link = dialog.getByRole("link", { name: "Synthetic demo runner", exact: true });
-    await expect(link).toBeVisible();
-    // READY, not merely "Searching…": the result row is present and the loading
-    // status has cleared before the hit is followed.
     await expect(dialog.getByText("Searching…")).toHaveCount(0);
-    await page.screenshot({ path: test.info().outputPath("service-principal-search-ready-desktop.png"), animations: "disabled" });
-    await link.click();
+    // The record still reaches the client, but its Playbooks surface is no longer
+    // mounted, so the row keeps its text and offers no link.
+    await expect(dialog.getByText("Synthetic demo runner").first()).toBeVisible();
+    await expect(dialog.getByRole("link", { name: "Synthetic demo runner", exact: true })).toHaveCount(0);
+    await expect(dialog.getByText("This destination is unavailable.").first()).toBeVisible();
+    await page.screenshot({ path: test.info().outputPath("service-principal-unavailable-desktop.png"), animations: "disabled" });
 
-    await expect(page).toHaveURL(/\/playbooks\/settings\/service-principals\?search=Synthetic\+demo\+runner/);
-    await expect(page.getByTestId("page-not-found")).toHaveCount(0);
-    const search = page.getByRole("textbox", { name: /Search service principals/i }).first();
-    await expect(search).toHaveValue("Synthetic demo runner");
-    const main = page.locator("#main-content");
-    await expect(main.getByText("Synthetic demo runner", { exact: true }).first()).toBeVisible();
-    await expect(main.getByText("Active", { exact: true })).toBeVisible();
-    // The seed narrowed the real list: the other demo principals are filtered out.
-    await expect(main.getByText("Nightly inventory sync")).toHaveCount(0);
-    await expect(main.getByText("1–1 of 1")).toBeVisible();
-    // The session is the demo administrator: even here the list exposes no
-    // create, edit, revoke, delegation or credential action.
-    for (const action of ["create", "edit", "revoke", "delete", "delegate", "rotate", "credential", "secret"]) {
-      await expect(main.getByRole("button", { name: new RegExp(action, "i") })).toHaveCount(0);
-      await expect(main.getByRole("link", { name: new RegExp(action, "i") })).toHaveCount(0);
-    }
-    await page.screenshot({ path: test.info().outputPath("service-principal-seeded-tab-desktop.png"), fullPage: true, animations: "disabled" });
-
-    await page.setViewportSize({ width: 390, height: 844 });
-    await page.reload();
-    await expect(search).toHaveValue("Synthetic demo runner");
-    await expect(main.getByText("Synthetic demo runner", { exact: true }).first()).toBeVisible();
-    await expect(main.getByText("Nightly inventory sync")).toHaveCount(0);
-    await expect(main.getByText("1–1 of 1")).toBeVisible();
-    const documentWidth = await page.evaluate(() => [document.documentElement.clientWidth, document.documentElement.scrollWidth]);
-    expect(documentWidth[1]!).toBeLessThanOrEqual(documentWidth[0]! + 1);
-    await page.screenshot({ path: test.info().outputPath("service-principal-seeded-tab-narrow.png"), fullPage: true, animations: "disabled" });
+    await page.goto("/playbooks/settings/service-principals");
+    await expect(page.getByTestId("page-not-found")).toHaveCount(1);
   });
 
   test("a component-port hit resolves to its read-only identity detail, not Devices", async ({ page }) => {

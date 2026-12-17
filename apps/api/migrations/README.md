@@ -1,32 +1,33 @@
 # Public database migrations
 
-Piping.App 1.0.1 keeps the 28 migrations published in 1.0.0 unchanged. A
-single new SQLx migration, `0029_release_1_0_1.sql`, upgrades a public 1.0.0
-database. Fresh installations apply the same files in order.
+Piping 1.0.3 preserves the 29 migrations shipped in 1.0.2 and adds
+`0030_release_1_0_3.sql`. A fresh database runs all 30 in order. Upgrades
+from 1.0.1 and 1.0.2 run only the new migration. From 1.0.0, review the
+[1.0.1 migration notes](https://github.com/mlimarenko/Piping/blob/1.0.1/apps/api/migrations/README.md)
+as well. Public and internal RC databases have different SQLx histories.
+Never switch channels on an existing database.
 
-For an upgrade, follow [Release with database migrations](../../../README.md#release-with-database-migrations).
-Stop writers and verify a private backup by restoring it before running the
-migration. Keep the previous application's images and configuration with the
-backup. If migration fails, inspect the cause while writes are stopped. Do not
-edit `_sqlx_migrations` or start the old application on a changed database.
+## Before upgrading
 
-The migration refuses ambiguous or missing Site ASN links and unresolved
-policy or audit identities. Resolve those issues and rehearse the upgrade on
-the restored copy first. Existing Zabbix alert sources are disabled until an
-administrator selects the metric source used to identify hosts and re-enables
-them. Their configuration and credentials are retained.
+Follow [Release with database migrations](../../../README.md#release-with-database-migrations).
+Take an online backup, restore it in isolation and test the upgrade there.
+Keep the previous images and configuration. If migration fails, keep writers
+stopped until you fix the cause or restore the verified backup. Do not edit
+`_sqlx_migrations` or start the old application on a changed database.
 
-Internal release candidates have a different SQLx history. Do not use the
-public image to replace an internal RC on the same database.
+- Resolve any mapping rule whose active and draft versions refer to different
+  source providers. The migration refuses to select an owner. It retires
+  superseded active versions, preserving a later retirement.
+- Check that each project credential binding points to its own project and
+  that the project has a nonempty Git URL. Existing credentials retain their
+  delegation requirements. A change of repository cannot silently transfer
+  the old authorization.
+- Existing schedules keep their runner route. Previously attempted outbound
+  creates with uncertain outcomes retain a hold by native row. Reconcile
+  the remote object before attempting another create.
 
 ## Existing installations: explicit offline transition
 
-A pre-1.0 database needs the [1.0.0 offline transition](https://github.com/mlimarenko/piping/blob/1.0.0/apps/api/migrations/README.md#existing-installations-explicit-offline-transition)
-before this upgrade. Use the procedure and files from that version; startup
-does not rewrite old migration records.
-
-## Legacy FHRP auth keys
-
-For existing plaintext FHRP authentication keys, follow the
-[1.0.0 offline conversion procedure](https://github.com/mlimarenko/piping/blob/1.0.0/apps/api/migrations/README.md#fhrp-auth-key-retirement-0004).
-Migration and startup do not convert plaintext keys on their own.
+For pre-1.0 databases, complete the [offline transition](https://github.com/mlimarenko/Piping/blob/1.0.0/apps/api/migrations/README.md#existing-installations-explicit-offline-transition)
+first. Follow the [FHRP conversion procedure](https://github.com/mlimarenko/Piping/blob/1.0.0/apps/api/migrations/README.md#fhrp-auth-key-retirement-0004)
+for legacy plaintext keys. Startup does not convert those keys.

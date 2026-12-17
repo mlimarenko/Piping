@@ -1,50 +1,20 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSetting } from "@/shared/settings";
-import {
-  readCachedSettingValue,
-  readRetiredLocalValue,
-  retireLocalKey,
-  writeCachedSettingValue,
-} from "@/shared/settings";
 import { normalizeThemeSetting } from "@/shared/settings";
+import {
+  applyThemeToDom,
+  DEFAULT_THEME,
+  getSystemTheme,
+  readCachedTheme,
+  THEME_SETTING_KEY,
+  writeCachedTheme,
+} from "@/shared/theme/preference";
 
 import { ThemeContext, type Theme } from "./theme-context";
 
-const LS_KEY = "piping-theme";
-const THEME_SETTING_KEY = "app.theme";
-
 interface ThemePreference {
   mode: Theme;
-}
-
-const DEFAULT_THEME: Theme = "system";
-
-function getSystemTheme(): "light" | "dark" {
-  if (typeof window === "undefined") return "dark";
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-/** Read the cached theme from localStorage for instant first-paint. */
-function readCachedTheme(): Theme {
-  const cached = readCachedSettingValue(THEME_SETTING_KEY, normalizeThemeSetting);
-  if (cached) return cached.mode;
-  const retired = readRetiredLocalValue(LS_KEY, normalizeThemeSetting);
-  if (retired) return retired.mode;
-  return DEFAULT_THEME;
-}
-
-/** Write theme to localStorage as a fast-load cache (not the source of truth). */
-function writeCachedTheme(t: Theme): void {
-  writeCachedSettingValue(THEME_SETTING_KEY, { mode: t });
-  retireLocalKey(LS_KEY);
-}
-
-/** Apply the effective theme to the document root. */
-function applyThemeToDom(effective: "light" | "dark"): void {
-  const root = document.documentElement;
-  root.classList.remove("light", "dark");
-  root.classList.add(effective);
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

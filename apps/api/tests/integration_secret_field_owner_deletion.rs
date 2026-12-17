@@ -13,8 +13,8 @@ use piping_inventory_domain::custom_fields::infrastructure::persistence::reposit
 use piping_inventory_domain::inventory::infrastructure::persistence::repositories::delete_guard::delete_inventory_record;
 use piping_inventory_domain::secrets::application::{ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService};
 use piping_inventory_domain::secrets::infrastructure::{SecretRepository, SqlxSecretRepository};
-use piping_backend::contexts::sync::domain::{Provider, ProviderType};
-use piping_backend::contexts::sync::infrastructure::persistence::repositories::{ProviderRepository, SqlxProviderRepository};
+use piping_sync::domain::{Provider, ProviderType};
+use piping_sync::infrastructure::persistence::repositories::{ProviderRepository, SqlxProviderRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 

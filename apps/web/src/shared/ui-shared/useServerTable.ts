@@ -18,6 +18,7 @@ import {
   type DataTableFilterParamConfig,
   type DataTableFilterParamValue,
   type DataTableSortKeyMap,
+  type TableSnapshot,
 } from "./tableState";
 
 /**
@@ -46,6 +47,7 @@ export interface UseServerTableOptions<TItem, TParams extends ServerTableListPar
   filterColumns?: readonly DataTableFilterParamConfig[];
   /** Fixed page size. Omit to use the persisted `table.page_size` preference. */
   pageSizeDefault?: number;
+  initialState?: TableSnapshot;
   /** Keep the previous page visible while refetching (avoids a list flicker). */
   keepPreviousData?: boolean;
   refetchInterval?:
@@ -98,16 +100,17 @@ export function useServerTable<TItem, TParams extends ServerTableListParams>(
     sortKeyByColumn,
     filterColumns = [],
     pageSizeDefault,
+    initialState,
     keepPreviousData = false,
     refetchInterval,
     staleTime,
     enabled = true,
   } = options;
 
-  const [page, setPageState] = useState(0);
-  const [sortState, setSortStateRaw] = useState<DataTableSortState | null>(null);
-  const [columnFilters, setColumnFiltersState] = useState<Record<string, string[]>>({});
-  const [search, setSearchState] = useState("");
+  const [page, setPageState] = useState(initialState?.page ?? 0);
+  const [sortState, setSortStateRaw] = useState<DataTableSortState | null>(initialState?.sort ?? null);
+  const [columnFilters, setColumnFiltersState] = useState<Record<string, string[]>>(initialState?.columnFilters ?? {});
+  const [search, setSearchState] = useState(initialState?.search ?? "");
 
   // Persisted page size (shared `table.page_size` preference) vs a fixed size
   // for bounded widgets such as the "recent runs" section. The persisted query
@@ -124,7 +127,7 @@ export function useServerTable<TItem, TParams extends ServerTableListParams>(
   useSearchSeed((term) => {
     setSearchState(term);
     setPageState(0);
-  });
+  }, { restored: !!initialState });
 
   const sanitizedSortState = useMemo(
     () => sanitizeDataTableSortState(sortState, sortKeys),

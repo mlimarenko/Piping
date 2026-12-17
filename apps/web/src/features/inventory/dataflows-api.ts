@@ -27,14 +27,14 @@ export function dataflowEndpoints(flow: Pick<Dataflow, "sources" | "destinations
   return [...flow.sources, ...flow.destinations];
 }
 
-export async function resolveDataflowEndpoint(body: DataflowEndpoint): Promise<DataflowEndpointResolution> {
-  return unwrap(await apiClient.POST("/api/v1/inventory/dataflows/endpoint-resolution", { body }));
+export async function resolveDataflowEndpoint(body: DataflowEndpoint, signal?: AbortSignal): Promise<DataflowEndpointResolution> {
+  return unwrap(await apiClient.POST("/api/v1/inventory/dataflows/endpoint-resolution", { body, signal }));
 }
 
 
-export async function listDataflows(): Promise<Dataflow[]> {
+export async function listDataflows(signal?: AbortSignal): Promise<Dataflow[]> {
   return collectAllPages<Dataflow>(async (limit, offset) =>
-    unwrap(await apiClient.GET("/api/v1/inventory/dataflows", { params: { query: { limit, offset } } })), 100);
+    unwrap(await apiClient.GET("/api/v1/inventory/dataflows", { params: { query: { limit, offset } }, signal })), 100);
 }
 
 export async function getDataflow(id: string): Promise<Dataflow> {

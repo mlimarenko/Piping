@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import { ApiError } from "@/shared/api/client";
 import PlaybooksPage from "./PlaybooksPage";
 import { PLAYBOOK_TABS, PLAYBOOK_TAB_ROUTES, type PlaybooksTab } from "./playbookNavigation";
 import { consumeTargetSetReturnFlow, startTargetSetReturnFlow, TARGET_SET_RETURN_LABELS } from "./targetSetReturnFlow";
@@ -13,14 +14,16 @@ import type * as Api from "./api";
 import type * as SecretsApi from "@/features/automation-secrets/api";
 
 const mock = vi.hoisted(() => ({
-  projects: vi.fn(), jobs: vi.fn(), environments: vi.fn(), targets: vi.fn(), schedules: vi.fn(), principals: vi.fn(), runs: vi.fn(), launch: vi.fn(), preview: vi.fn(), assignments: vi.fn(),
+  projects: vi.fn(), jobs: vi.fn(), environments: vi.fn(), targets: vi.fn(), schedules: vi.fn(), runs: vi.fn(), launch: vi.fn(), preview: vi.fn(), assignments: vi.fn(),
+  catalog: vi.fn(), getJob: vi.fn(), getProject: vi.fn(), getSchema: vi.fn(), getEnvironment: vi.fn(),
 }));
 vi.mock("./api", async original => ({
   ...await original<typeof Api>(), listProjects: mock.projects, listJobTemplates: mock.jobs,
   listExecutionEnvironments: mock.environments, listPlaybookTargetSets: mock.targets,
   listPlaybookSchedules: mock.schedules, listPlaybookAssignments: mock.assignments,
-  listPlaybookServicePrincipals: mock.principals,
   listPlaybookRunGroups: mock.runs, launchJobTemplate: mock.launch, previewPlaybookTargetSet: mock.preview,
+  listPlaybookCatalog: mock.catalog, getJobTemplate: mock.getJob, getProject: mock.getProject,
+  getJobTemplateVarsSchema: mock.getSchema, getExecutionEnvironment: mock.getEnvironment,
 }));
 vi.mock("@/features/automation-secrets/api", async original => ({
   ...await original<typeof SecretsApi>(), listAutomationSecrets: () => Promise.resolve([]),
@@ -54,52 +57,103 @@ beforeEach(() => {
   vi.resetAllMocks();
   mock.projects.mockResolvedValue(list([project])); mock.jobs.mockResolvedValue(list([job]));
   mock.environments.mockResolvedValue(list()); mock.targets.mockResolvedValue(list());
-  mock.schedules.mockResolvedValue(list()); mock.principals.mockResolvedValue(list()); mock.runs.mockResolvedValue(list());
+  mock.schedules.mockResolvedValue(list()); mock.runs.mockResolvedValue(list());
   mock.assignments.mockResolvedValue(list());
+  mock.catalog.mockResolvedValue(list());
+  mock.getJob.mockResolvedValue(job);
+  mock.getProject.mockResolvedValue(project);
+  mock.getSchema.mockResolvedValue({ source: { kind: "none" }, project_revision_id: "revision-1" });
+  mock.getEnvironment.mockResolvedValue({ id: "environment-1", name: "Packaged Ansible", enabled: true, image: "runner:1" });
   mock.preview.mockResolvedValue(launchPreview);
 });
 describe("automation workspace", () => {
-  it("exposes four primary collections and subordinate settings", async () => {
+  it("exposes catalog, schedules, history and settings as primary tabs", async () => {
     show("/playbooks/projects");
     expect(await screen.findByText("Ops project")).toBeInTheDocument();
-    const nav = screen.getByRole("navigation", { name: "Playbook sections" });
-    expect(within(nav).getByRole("link", { name: "Projects" })).toHaveAttribute("aria-current", "page");
-    expect(within(nav).getByRole("link", { name: "Jobs" })).toHaveAttribute("href", "/playbooks/jobs");
-    expect(within(nav).getByRole("link", { name: "Runs" })).toHaveAttribute("href", "/playbooks/runs");
-    expect(within(nav).getByRole("link", { name: "Schedules" })).toHaveAttribute("href", "/playbooks/schedules");
-    expect(within(nav).getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/playbooks/settings");
-    expect(within(nav).queryByRole("link", { name: /assignments/i })).toBeNull();
+    const nav = screen.getByRole("navigation", { name: i18n.t("playbooks.page.sectionsLabel") });
+    expect(within(nav).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+      PLAYBOOK_TAB_ROUTES.catalog,
+      PLAYBOOK_TAB_ROUTES.schedules,
+      PLAYBOOK_TAB_ROUTES.runs,
+      PLAYBOOK_TAB_ROUTES.settings,
+    ]);
+    expect(within(nav).getByRole("link", { name: tabLabel("settings") })).toHaveAttribute("aria-current", "page");
+    expect(within(nav).getByRole("link", { name: i18n.t("playbooks.page.runs.tab") })).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES.runs);
+    expect(within(nav).queryByRole("link", { name: tabLabel("projects") })).toBeNull();
+    expect(within(nav).queryByRole("link", { name: tabLabel("job-templates") })).toBeNull();
+    expect(within(nav).queryByRole("link", { name: /service principals/i })).toBeNull();
+    const settings = screen.getByRole("navigation", { name: i18n.t("navItems.automationSetup") });
+    expect(within(settings).getByRole("link", { name: tabLabel("projects") })).toHaveAttribute("aria-current", "page");
+    expect(within(settings).getByRole("link", { name: tabLabel("job-templates") })).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES["job-templates"]);
+  });
+  it("keeps the jobs route and highlights it in settings", async () => {
+    show("/playbooks/jobs");
+    const settings = await screen.findByRole("navigation", { name: i18n.t("navItems.automationSetup") });
+    expect(within(settings).getByRole("link", { name: tabLabel("job-templates") })).toHaveAttribute("aria-current", "page");
+    expect(within(settings).getByRole("link", { name: tabLabel("projects") })).not.toHaveAttribute("aria-current");
+    expect(within(screen.getByRole("navigation", { name: i18n.t("playbooks.page.sectionsLabel") })).getByRole("link", { name: tabLabel("settings") })).toHaveAttribute("aria-current", "page");
+  });
+  it("renders no principal list for the retired service-principal deep link", async () => {
+    show("/playbooks/settings/service-principals");
+    const nav = await screen.findByRole("navigation", { name: i18n.t("playbooks.page.sectionsLabel") });
+    expect(within(nav).getByRole("link", { name: tabLabel("catalog") })).toHaveAttribute("aria-current", "page");
+    expect(screen.queryByRole("region", { name: /service principals|сервисные принципалы/i })).toBeNull();
+    expect(screen.queryByRole("textbox", { name: /search service principals/i })).toBeNull();
   });
   it("opens a job confirmation and launches the persisted job", async () => {
     mock.launch.mockResolvedValue({ run_group: { id: "group-1" }, runs: [] });
     show("/playbooks/jobs");
     expect(await screen.findByText("Deploy job")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare launch: Deploy job" }));
+    expect(mock.launch).not.toHaveBeenCalled();
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Ops project")).toBeInTheDocument();
     expect(await within(dialog).findByText("Edge set")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Launch" }));
     await waitFor(() => expect(mock.launch).toHaveBeenCalledWith("job-1", {}));
-    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("/playbooks/runs?group=group-1&name=Deploy+job"));
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("/playbooks/runs?group=group-1"));
+    expect(screen.getByTestId("route-location")).not.toHaveTextContent("name=");
+  });
+  it("does not expose a project id when the launch cannot resolve its project", async () => {
+    mock.projects.mockResolvedValue(list());
+    show("/playbooks/jobs");
+    expect(await screen.findByText("Deploy job")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Prepare launch: Deploy job" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Unavailable")).toBeInTheDocument();
+    expect(within(dialog).queryByText("project-1")).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("job-1")).not.toBeInTheDocument();
+  });
+  it("states the bundled executor on the saved native job confirmation", async () => {
+    mock.jobs.mockResolvedValue(list([{ ...job, inventory: { kind: "native", sources: ["inventory.ini"] } }]));
+    show("/playbooks/jobs");
+    expect(await screen.findByText("Deploy job")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Prepare launch: Deploy job" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(i18n.t("playbooks.launchDraft.runner"))).toBeVisible();
+    expect(within(dialog).getByText(i18n.t("siteRunnerField.bundled"))).toBeVisible();
   });
   it("hides launch and unrelated sections without their capabilities", async () => {
     show("/playbooks/jobs", readable(["PLAYBOOK_JOB_TEMPLATE", "PLAYBOOK_PROJECT"]));
     expect(await screen.findByText("Deploy job")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Run" })).toBeNull();
-    expect(screen.queryByRole("link", { name: "Settings" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Prepare launch:/ })).toBeNull();
+    const settings = screen.getByRole("navigation", { name: i18n.t("navItems.automationSetup") });
+    expect(within(settings).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+      PLAYBOOK_TAB_ROUTES.projects, PLAYBOOK_TAB_ROUTES["job-templates"],
+    ]);
   });
   it("blocks launch and offers retry when projects cannot be loaded", async () => {
     mock.projects.mockRejectedValue(new Error("unavailable"));
     show("/playbooks/jobs");
     expect(await screen.findByText("Deploy job")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Run" }));
+    fireEvent.click(screen.getByRole("button", { name: "Prepare launch: Deploy job" }));
     const dialog = await screen.findByRole("dialog");
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Projects could not be loaded.");
     expect(within(dialog).getByRole("button", { name: "Launch" })).toBeDisabled();
     expect(within(dialog).getByRole("button", { name: /retry/i })).toBeEnabled();
   });
   it("opens and closes a linked run group", async () => {
-    show("/playbooks/runs?group=group-1&name=Deploy");
+    show("/playbooks/runs?group=group-1");
     expect(await screen.findByText("Run detail group-1")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close detail" }));
     expect(screen.queryByText("Run detail group-1")).toBeNull();
@@ -107,38 +161,81 @@ describe("automation workspace", () => {
   it("opens a run selected from history", async () => {
     mock.runs.mockResolvedValue(list([{ id: "run-1234", status: "succeeded", created_at: "2026-01-01T00:00:00Z", total_runs: 1 }]));
     show("/playbooks/runs?status=succeeded");
-    const row = (await screen.findByText(/run-1234/i)).closest("tr");
+    const row = (await screen.findByText("Succeeded")).closest("tr");
     expect(row).not.toBeNull();
     fireEvent.click(row!);
     expect(await screen.findByText("Run detail run-1234")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
     expect(screen.getByTestId("route-location")).toHaveTextContent("status=succeeded&group=run-1234");
     fireEvent.click(screen.getByRole("button", { name: "History back" }));
     await waitFor(() => expect(screen.queryByText("Run detail run-1234")).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "History forward" }));
     expect(await screen.findByText("Run detail run-1234")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close detail" }));
+    expect(row).toHaveFocus();
     expect(screen.getByTestId("route-location")).toHaveTextContent("/playbooks/runs?status=succeeded");
     expect(screen.getByTestId("route-location")).not.toHaveTextContent("group=");
   });
-  it("opens the settings overview with five navigable surfaces", async () => {
+  it("renders a native completed run without a short id, repeated time, or zero targets", async () => {
+    mock.runs.mockResolvedValue(list([{
+      id: "00000000-0000-4000-8000-000000000198",
+      status: "succeeded",
+      created_at: "2026-12-11T03:03:19.318Z",
+      started_at: "2026-12-11T03:03:19.864Z",
+      finished_at: "2026-12-11T03:03:22.864Z",
+      total_runs: 0, succeeded_runs: 0, failed_runs: 0, canceled_runs: 0,
+      timeout_runs: 0, unreported_runs: 0, dispatch_attempt: 1,
+      dispatch_id: "00000000-0000-4000-8000-000000000199",
+      launch_spec: { inventory: { kind: "native", sources: ["inventory.ini"] }, playbook_paths: ["hello.yml"] },
+      metadata: {},
+    }]));
+    show("/playbooks/runs");
+    const row = (await screen.findByText("Succeeded")).closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row!).getByText("hello.yml")).toBeInTheDocument();
+    expect(within(row!).queryByText("01a26269")).not.toBeInTheDocument();
+    expect(within(row!).queryByText(/Queued/)).not.toBeInTheDocument();
+    expect(within(row!).queryByText("Project inventory")).not.toBeInTheDocument();
+    expect(within(row!).queryByText("0 targets")).not.toBeInTheDocument();
+  });
+  it("uses the authorized job name instead of a label from the URL", async () => {
+    mock.runs.mockResolvedValue(list([{ id: "run-1234", template_name: "Deploy", status: "succeeded", created_at: "2026-01-01T00:00:00Z", total_runs: 1 }]));
+    show("/playbooks/runs?name=Untrusted");
+    const row = (await screen.findByText("Deploy")).closest("tr");
+    expect(row).not.toBeNull();
+    expect(within(row!).queryByText("run-1234")).not.toBeInTheDocument();
+    expect(screen.queryByText("Untrusted", { exact: true })).not.toBeInTheDocument();
+  });
+  it("offers the catalog from an empty run history instead of an absent launch action", async () => {
+    mock.runs.mockResolvedValue(list());
+    show("/playbooks/runs");
+    expect(await screen.findByText(i18n.t("playbooks.page.empty.runs"))).toBeInTheDocument();
+    expect(screen.getByText(i18n.t("playbooks.page.emptyHints.runs"))).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: i18n.t("playbooks.page.emptyHints.runsAction") })).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES.catalog);
+  });
+  it("opens projects, jobs and execution settings from the same overview", async () => {
     show("/playbooks/settings");
     const overview = await screen.findByRole("region", { name: "Settings" });
+    expect(within(overview).getByRole("link", { name: "Projects" })).toHaveAttribute("href", "/playbooks/projects");
+    expect(within(overview).getByRole("link", { name: "Jobs" })).toHaveAttribute("href", "/playbooks/jobs");
     expect(within(overview).getByRole("heading", { name: "Execution environments" })).toBeInTheDocument();
     expect(within(overview).getByRole("heading", { name: "Target sets" })).toBeInTheDocument();
     expect(within(overview).getByRole("heading", { name: "Assignments" })).toBeInTheDocument();
-    expect(within(overview).getByRole("heading", { name: "Service principals" })).toBeInTheDocument();
-    expect(within(overview).getByRole("link", { name: "Open Execution environments" })).toHaveAttribute("href", "/playbooks/settings/execution-environments");
-    expect(within(overview).getByRole("link", { name: "Open Target sets" })).toHaveAttribute("href", "/playbooks/settings/target-sets");
-    expect(within(overview).getByRole("link", { name: "Open Assignments" })).toHaveAttribute("href", "/playbooks/settings/assignments");
-    expect(within(overview).getByRole("link", { name: "Open Service principals" })).toHaveAttribute("href", "/playbooks/settings/service-principals");
+    expect(within(overview).queryByRole("heading", { name: "Service principals" })).toBeNull();
+    expect(within(overview).getByRole("link", { name: "Execution environments" })).toHaveAttribute("href", "/playbooks/settings/execution-environments");
+    expect(within(overview).getByRole("link", { name: "Target sets" })).toHaveAttribute("href", "/playbooks/settings/target-sets");
+    expect(within(overview).getByRole("link", { name: "Assignments" })).toHaveAttribute("href", "/playbooks/settings/assignments");
+    expect(within(overview).queryByRole("link", { name: "Open Service principals" })).toBeNull();
+    expect(screen.queryByRole("button", { name: i18n.t("refresh") })).not.toBeInTheDocument();
+    expect(within(overview).getAllByRole("link")).toHaveLength(5);
     const nav = screen.getByRole("navigation", { name: "Playbook sections" });
     expect(within(nav).getByRole("link", { name: "Settings" })).toHaveAttribute("aria-current", "page");
   });
   it("offers only the settings surfaces the user can read", async () => {
     show("/playbooks/settings", readable(["PLAYBOOK_TARGET_SET"]));
     const overview = await screen.findByRole("region", { name: "Settings" });
-    expect(within(overview).getByRole("link", { name: "Open Target sets" })).toBeInTheDocument();
-    expect(within(overview).queryByRole("link", { name: "Open Execution environments" })).toBeNull();
+    expect(within(overview).getByRole("link", { name: "Target sets" })).toBeInTheDocument();
+    expect(within(overview).queryByRole("link", { name: "Execution environments" })).toBeNull();
     // A surface the caller cannot open renders no card at all, not a placeholder.
     expect(within(overview).getAllByRole("link")).toHaveLength(1);
   });
@@ -205,13 +302,13 @@ describe("automation workspace", () => {
     expect(await screen.findByRole("alert")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /retry/i })).toBeInTheDocument();
   });
-  it("offers empty-state templates and a create action with CREATE permission", async () => {
+  it("offers empty-state templates and one create action with CREATE permission", async () => {
     show("/playbooks/settings/target-sets");
     expect(await screen.findByText("No target sets yet.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Active hosts with an address" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "All hosts" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Pick hosts manually" })).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /^Create$/ })).not.toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Create" })).toBeVisible();
   });
   it("hides empty-state templates and create without CREATE permission", async () => {
     show("/playbooks/settings/target-sets", readable(["PLAYBOOK_TARGET_SET"]));
@@ -223,7 +320,7 @@ describe("automation workspace", () => {
     show("/playbooks/projects");
     expect(await screen.findByText("Ops project")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Section help" }));
-    expect(await screen.findByText("Ansible project trees stored in Piping or acquired from Git.")).toBeInTheDocument();
+    expect(await screen.findByText(i18n.t("playbooks.page.projects.description"))).toBeInTheDocument();
     expect(screen.getByText("Related sections: Jobs.")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Documentation/ })).toHaveAttribute("href", "https://piping.space/en/docs/repositories");
   });
@@ -234,19 +331,23 @@ describe("automation workspace", () => {
     expect(trigger).toHaveFocus();
     expect(trigger).toBeEnabled();
   });
-  it("explains an empty section and offers its create action", async () => {
+  it("explains an empty section and offers one create action", async () => {
     mock.jobs.mockResolvedValue(list());
     show("/playbooks/jobs");
     expect(await screen.findByText("No job templates yet.")).toBeInTheDocument();
     expect(screen.getByText(/A job combines a project, an entrypoint/)).toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: /^Create$/ }).length).toBeGreaterThan(0);
+    expect(screen.getByRole("button", { name: "Create" })).toBeVisible();
   });
-  it("keeps Settings reachable with a single readable settings surface", async () => {
-    show("/playbooks/settings", readable(["PLAYBOOK_TARGET_SET"]));
+  it.each([
+    ["PLAYBOOK_PROJECT", "projects"],
+    ["PLAYBOOK_JOB_TEMPLATE", "job-templates"],
+    ["PLAYBOOK_TARGET_SET", "target-sets"],
+  ] as const)("keeps only the accessible destination in Settings for %s", async (resource, tab) => {
+    show("/playbooks/settings", readable([resource]));
     const nav = await screen.findByRole("navigation", { name: "Playbook sections" });
     expect(within(nav).getByRole("link", { name: "Settings" })).toHaveAttribute("href", "/playbooks/settings");
     const overview = await screen.findByRole("region", { name: "Settings" });
-    expect(within(overview).getByRole("link", { name: "Open Target sets" })).toBeInTheDocument();
+    expect(within(overview).getByRole("link")).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES[tab]);
   });
   it("seeds the job template filter from the canonical URL search parameter", async () => {
     show("/playbooks/jobs?search=Deploy");
@@ -308,7 +409,6 @@ function playbookGrants(scope: "any" | "entry"): PermissionsValue {
     "PLAYBOOK_TARGET_SET",
     "PLAYBOOK_ASSIGNMENT",
     "PLAYBOOK_SCHEDULE",
-    "SERVICE_PRINCIPAL",
   ];
   const can = (action: string, resource: string, requested?: string) =>
     action === "READ" &&
@@ -326,6 +426,128 @@ function playbookGrants(scope: "any" | "entry"): PermissionsValue {
   };
 }
 
+describe("operator catalog", () => {
+  const entry = {
+    id: job.id, project_id: project.id, template_id: job.id, name: job.name,
+    source: "editable", configuration: { status: "configured" }, revision: { id: "revision-1" },
+  };
+
+  it("launches a configured native catalogue job from one confirmation without auto-start", async () => {
+    const nativeJob = { ...job, inventory: { kind: "native" as const, sources: ["inventory.ini"] } };
+    const nativeEntry = { ...entry, template_id: job.id, revision: { id: "revision-1" } };
+    mock.catalog.mockResolvedValue(list([nativeEntry]));
+    mock.getJob.mockResolvedValue(nativeJob);
+    mock.launch.mockResolvedValue({ run_group: { id: "group-native" }, runs: [] });
+    show(`/playbooks/catalog?source=own&item=${job.id}&prepare=revision-1`);
+    const dialog = await screen.findByRole("dialog");
+    const launch = await within(dialog).findByRole("button", { name: i18n.t("playbooks.launchDraft.launch") });
+    expect(launch).toBeEnabled();
+    expect(within(dialog).getByText(i18n.t("playbooks.launchDraft.currentRevision"))).toBeVisible();
+    expect(await within(dialog).findByText("Packaged Ansible")).toBeVisible();
+    expect(mock.launch).not.toHaveBeenCalled();
+    fireEvent.click(launch);
+    await waitFor(() => expect(mock.launch).toHaveBeenCalledWith(job.id, {}));
+    await waitFor(() => expect(screen.getByTestId("route-location")).toHaveTextContent("group=group-native"));
+  });
+
+  it("keeps custom jobs reachable after the addressed built-in request is denied", async () => {
+    mock.catalog.mockImplementation(({ source }) => source === "builtin"
+      ? Promise.reject(new ApiError({ status: 403, message: "private backend detail" }))
+      : Promise.resolve(list([entry])));
+    show("/playbooks/catalog", playbookGrants("any"));
+    expect(await screen.findByText(i18n.t("playbooks.catalog.denied"))).toBeVisible();
+    expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
+    const own = screen.getByRole("tab", { name: i18n.t("playbooks.catalog.own") });
+    fireEvent.keyDown(own, { key: "Enter" });
+    await waitFor(() => expect(own).toHaveAttribute("aria-selected", "true"));
+    fireEvent.click(await screen.findByRole("button", { name: /Deploy job/ }));
+    const card = await screen.findByRole("region", { name: job.name });
+    expect(within(card).getByText(i18n.t("playbooks.catalog.noExecute"))).toBeVisible();
+    expect(within(card).queryByRole("button", { name: i18n.t("playbooks.catalog.prepare") })).not.toBeInTheDocument();
+    expect(within(card).queryByRole("link", { name: i18n.t("playbooks.catalog.editJob") })).not.toBeInTheDocument();
+    expect(mock.getJob).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed list and refuses to substitute a newer revision in preparation", async () => {
+    mock.catalog.mockRejectedValueOnce(new ApiError({ status: 503, message: "private backend detail" }));
+    mock.catalog.mockResolvedValue(list([entry]));
+    mock.getProject.mockResolvedValue({ ...project, current_revision_id: "revision-2" });
+    show("/playbooks/catalog?source=own");
+    expect(await screen.findByText(i18n.t("playbooks.catalog.loadFailed"))).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("retry") }));
+    fireEvent.click(await screen.findByRole("button", { name: /Deploy job/ }));
+    fireEvent.click(within(await screen.findByRole("region", { name: job.name })).getByRole("button", { name: i18n.t("playbooks.catalog.prepare") }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(i18n.t("playbooks.catalog.revisionChanged"));
+    const form = screen.getByRole("dialog");
+    expect(within(form).queryByText("revision-2")).not.toBeInTheDocument();
+    expect(within(form).queryByRole("button", { name: i18n.t("playbooks.launchDraft.launch") })).not.toBeInTheDocument();
+    expect(mock.getJob).toHaveBeenCalledWith(job.id, expect.any(AbortSignal));
+    expect(mock.getProject).toHaveBeenCalledWith(project.id, expect.any(AbortSignal));
+    expect(mock.getSchema).not.toHaveBeenCalled();
+    expect(mock.preview).not.toHaveBeenCalled();
+    expect(mock.launch).not.toHaveBeenCalled();
+  });
+
+  it("does not show inline parameters if addressed revision Read was revoked", async () => {
+    mock.catalog.mockResolvedValue(list([entry]));
+    mock.getJob.mockResolvedValue({ ...job, vars_schema: { kind: "inline", schema: {
+      type: "object", properties: { confidential: { type: "string", title: "Hidden parameter" } },
+    } } });
+    mock.getSchema.mockRejectedValue(new ApiError({ status: 403, message: "private backend detail" }));
+    show(`/playbooks/catalog?source=own&item=${job.id}&prepare=revision-1`);
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("playbooks.catalog.noLongerVisible"));
+    expect(mock.getSchema).toHaveBeenCalledWith(job.id, { expectedRevisionId: "revision-1", signal: expect.any(AbortSignal) });
+    expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: /Hidden parameter/ })).not.toBeInTheDocument();
+    expect(mock.preview).not.toHaveBeenCalled();
+  });
+
+  it.each([409, 200])("keeps the selected revision when the schema response disagrees (%s)", async (status) => {
+    const varsSource = { kind: "project_file", path: "vars.json" };
+    mock.catalog.mockResolvedValue(list([entry]));
+    mock.getJob.mockResolvedValue({ ...job, vars_schema: varsSource });
+    if (status === 409) mock.getSchema.mockRejectedValue(new ApiError({ status, message: "private backend detail" }));
+    else mock.getSchema.mockResolvedValue({ source: varsSource, project_revision_id: "revision-2", schema: {
+      type: "object", properties: { new_field: { type: "string", title: "New revision field" } },
+    } });
+    show(`/playbooks/catalog?source=own&item=${job.id}&prepare=revision-1`);
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("playbooks.catalog.revisionChanged"));
+    expect(mock.getSchema).toHaveBeenCalledWith(job.id, { expectedRevisionId: "revision-1", signal: expect.any(AbortSignal) });
+    expect(screen.queryByRole("textbox", { name: /New revision field/ })).not.toBeInTheDocument();
+    expect(mock.preview).not.toHaveBeenCalled();
+    expect(mock.launch).not.toHaveBeenCalled();
+  });
+
+  it("requires another Prepare click to use a revision different from the return context", async () => {
+    mock.catalog.mockResolvedValue(list([{ ...entry, revision: { id: "revision-2" } }]));
+    mock.getProject.mockResolvedValue({ ...project, current_revision_id: "revision-2" });
+    mock.getSchema.mockResolvedValue({ source: { kind: "none" }, project_revision_id: "revision-2" });
+    show(`/playbooks/catalog?source=own&item=${job.id}&prepare=revision-1`);
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("playbooks.catalog.prepareAgain"));
+    expect(mock.getSchema).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("region", { name: job.name })).getByRole("button", { name: i18n.t("playbooks.catalog.prepare") }));
+    expect(await within(screen.getByRole("dialog")).findByText("Current revision")).toBeVisible();
+    expect(within(screen.getByRole("dialog")).queryByText("revision-2")).not.toBeInTheDocument();
+    expect(mock.getSchema).toHaveBeenCalledExactlyOnceWith(job.id, { expectedRevisionId: "revision-2", signal: expect.any(AbortSignal) });
+    expect(screen.getByTestId("route-location")).toHaveTextContent("prepare=revision-2");
+    expect(mock.launch).not.toHaveBeenCalled();
+  });
+
+  it("passes only the selected job to history and refuses a malformed filter", async () => {
+    const templateId = "00000000-0000-4000-8000-000000000218";
+    const view = show(`/playbooks/runs?template=${templateId}`);
+    await waitFor(() => expect(mock.runs).toHaveBeenCalledWith(expect.objectContaining({ template_id: templateId })));
+    expect(screen.getByText(i18n.t("playbooks.catalog.historyFiltered"))).toBeVisible();
+    view.unmount();
+    mock.runs.mockClear();
+
+    show("/playbooks/runs?template=not-a-job");
+    expect(screen.getByText(i18n.t("playbooks.catalog.historyInvalidFilter"))).toBeVisible();
+    expect(mock.runs).not.toHaveBeenCalled();
+  });
+});
+
 /** Accessible name of a tab: the label key its owner declares. */
 function tabLabel(tab: PlaybooksTab): string {
   const definition = PLAYBOOK_TABS.find((candidate) => candidate.tab === tab);
@@ -340,7 +562,7 @@ describe("automation tab strip gates", () => {
       name: i18n.t("playbooks.page.sectionsLabel"),
     });
 
-    expect(within(strip).queryAllByRole("link")).toHaveLength(0);
+    expect(within(strip).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([PLAYBOOK_TAB_ROUTES.catalog]);
     expect(screen.queryByRole("link", { name: tabLabel("projects") })).toBeNull();
     expect(screen.queryByRole("link", { name: tabLabel("settings") })).toBeNull();
     expect(screen.queryByRole("link", { name: tabLabel("execution-environments") })).toBeNull();
@@ -352,34 +574,36 @@ describe("automation tab strip gates", () => {
       name: i18n.t("playbooks.page.sectionsLabel"),
     });
 
-    for (const tab of ["projects", "job-templates", "runs", "schedules", "settings"] as const) {
-      expect(within(strip).getByRole("link", { name: tabLabel(tab) })).toHaveAttribute(
-        "href",
-        PLAYBOOK_TAB_ROUTES[tab],
-      );
-    }
+    // Catalog keeps its any-scope gate, so an entry-scoped reader sees only the
+    // entry-gated tabs and the settings section.
+    expect(within(strip).getAllByRole("link").map(link => link.getAttribute("href"))).toEqual([
+      PLAYBOOK_TAB_ROUTES.schedules,
+      PLAYBOOK_TAB_ROUTES.runs,
+      PLAYBOOK_TAB_ROUTES.settings,
+    ]);
 
     const settingsStrip = screen.getByRole("navigation", {
       name: i18n.t("navItems.automationSetup"),
     });
     for (const tab of [
+      "projects",
+      "job-templates",
       "execution-environments",
       "target-sets",
       "assignments",
-      "service-principals",
     ] as const) {
       expect(within(settingsStrip).getByRole("link", { name: tabLabel(tab) })).toHaveAttribute(
         "href",
         PLAYBOOK_TAB_ROUTES[tab],
       );
     }
+    expect(within(settingsStrip).queryByRole("link", { name: /service principals/i })).toBeNull();
   });
 
-  it("renders no settings overview card or Open link for an any-scope-only reader", async () => {
+  it("renders no settings overview for an any-scope-only reader", async () => {
     show("/playbooks/settings", playbookGrants("any"));
     await screen.findByRole("navigation", { name: i18n.t("playbooks.page.sectionsLabel") });
 
-    expect(screen.queryAllByRole("link", { name: /^Open / })).toHaveLength(0);
     expect(screen.queryAllByRole("region", { name: i18n.t("playbooks.page.settings") })).toHaveLength(0);
   });
 
@@ -387,13 +611,9 @@ describe("automation tab strip gates", () => {
     show("/playbooks/settings", playbookGrants("entry"));
     const overview = await screen.findByRole("region", { name: i18n.t("playbooks.page.settings") });
 
-    expect(within(overview).getAllByRole("link", { name: /^Open / })).toHaveLength(4);
-    expect(
-      within(overview).getByRole("link", {
-        name: i18n.t("playbooks.page.settingsOverview.openSurface", {
-          name: i18n.t("playbooks.page.executionEnvironments.title"),
-        }),
-      }),
-    ).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES["execution-environments"]);
+    expect(within(overview).getAllByRole("link")).toHaveLength(5);
+    const link = within(overview).getByRole("link", { name: i18n.t("playbooks.page.executionEnvironments.title") });
+    expect(link).toHaveAttribute("href", PLAYBOOK_TAB_ROUTES["execution-environments"]);
+    expect(within(link).getByRole("heading")).toBeInTheDocument();
   });
 });

@@ -6,9 +6,9 @@ import { RequireCapability } from "@/shared/auth/permissions";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { useApiMutation } from "@/shared/api/hooks";
 import { ApiError } from "@/shared/api/client";
-import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { Input } from "@/shared/ui-primitives/input";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
@@ -80,13 +80,13 @@ export function ProfileAssignmentForm({ editing, profiles, entities, refreshErro
     onBack={back} backLabel={t("back")} onCancel={back} cancelLabel={t("cancel")} onSave={allowed ? submit : undefined} saveLabel={t(editing ? "save" : "create")} saving={mutation.isPending} saveDisabled={!allowed || !valid || !canPreview || !previewAccepted || mutation.isPending}
     dirty={JSON.stringify(draft) !== JSON.stringify(baseline)} dirtyMessage={t("editor.unsavedChanges")} error={!allowed || !canPreview || mutation.isError || refreshError ? <>{!allowed && <p>{t("accessDenied.title")}</p>}{!canPreview && <p>{t("accessDenied.body")}</p>}{mutation.isError && t("observability.workflow.saveFailed")}{refreshError}</> : undefined}>
     <fieldset disabled={mutation.isPending || !allowed} className="grid min-w-0 gap-4">
-      <FormSelect label={t("observability.profiles.profile")} value={draft.profile_id} onValueChange={value => set("profile_id", value)} options={options} required />
-      <ScopeFields scopeType={draft.scope_type as MonitoringScopeType} scopeId={draft.scope_id} onScopeTypeChange={value => { set("scope_type", value); set("scope_id", ""); }} onScopeIdChange={value => set("scope_id", value)} entities={entities} />
+      <FormSelect label={t("observability.profiles.profile")} placeholder={t(options.length ? "observability.profiles.pickProfile" : "observability.profiles.noProfiles")} disabled={!options.length} value={draft.profile_id} onValueChange={value => set("profile_id", value)} options={options} required />
+      <ScopeFields scopeType={draft.scope_type as MonitoringScopeType} scopeId={draft.scope_id} onScopeTypeChange={value => set("scope_type", value)} onScopeIdChange={value => set("scope_id", value)} entities={entities} />
       <FormSelect label={t("observability.profiles.mode")} value={draft.mode} onValueChange={value => set("mode", value)} options={modeOptions} />
       <FormField htmlFor="assignment-priority" label={t("observability.profiles.priority")} help={t("observability.profiles.precedenceHint")}><FormFieldControl><Input id="assignment-priority" type="number" step="1" min={-2147483648} max={2147483647} value={draft.priority} onChange={event => set("priority", event.target.value)} /></FormFieldControl></FormField>
       <FormField htmlFor="assignment-target" label={t("observability.sd.target")}><FormFieldControl><Input id="assignment-target" value={draft.target} onChange={event => set("target", event.target.value)} /></FormFieldControl></FormField>
       <FormField htmlFor="assignment-weight" label={t("observability.profiles.weight")}><FormFieldControl><Input id="assignment-weight" type="number" step="1" min={-2147483648} max={2147483647} value={draft.weight} onChange={event => set("weight", event.target.value)} /></FormFieldControl></FormField>
-      <FormField htmlFor="assignment-enabled" label={t("enabled")}><FormFieldControl><Switch id="assignment-enabled" checked={draft.enabled} onCheckedChange={value => set("enabled", value)} /></FormFieldControl></FormField>
+      <SwitchRow label={t("enabled")} checked={draft.enabled} onCheckedChange={value => set("enabled", value)} />
     </fieldset>
     {valid && canPreview && <ProfilePreviewPanel profileId={draft.profile_id} scopeType={draft.scope_type} scopeId={draft.scope_id} target={draft.target} accepted={previewAccepted} onAcceptedChange={setPreviewAccepted} />}
   </EntityEditorPage>;

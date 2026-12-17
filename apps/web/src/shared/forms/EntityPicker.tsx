@@ -6,7 +6,7 @@ import { Button } from "@/shared/ui-primitives/button";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import type { InventoryEntityKey } from "@/shared/api/types";
 import { CommandPickerContent, CommandPickerInline } from "@/shared/ui-shared/CommandPicker";
-import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
+import { Hint } from "@/shared/ui-shared/Hint";
 
 export interface EntityPickerOption {
   id: string;
@@ -106,29 +106,28 @@ const EntityPicker = ({
       aria-invalid={invalid}
       aria-describedby={describedBy}
       type="button"
-      variant="field"
+      variant="outline"
       role="combobox"
       aria-label={label}
       aria-expanded={open}
       disabled={disabled || loading}
-      className="h-9 w-full min-w-0 justify-between px-3 text-left text-sm font-normal"
+      className="w-full min-w-0 justify-between gap-[8px] px-[min(.75rem,12px)] text-left font-normal"
       onClick={() => setOpen((current) => !current)}
     >
-      {selected ? <span className="min-w-0 truncate">{selected.name}</span>
-        : <TooltipText className="text-muted-foreground">{placeholderText}</TooltipText>}
+      <span className={cn("min-w-0", !selected && "text-muted-foreground")}>{selected?.name ?? placeholderText}</span>
       {loading ? (
-        <Loader2 className="ml-2 h-3.5 w-3.5 shrink-0 animate-spin opacity-70" />
+        <Loader2 className="size-[min(1rem,20px)] motion-safe:animate-spin opacity-70" />
       ) : (
-        <ChevronsUpDown className="ml-2 h-3.5 w-3.5 shrink-0 opacity-50" />
+        <ChevronsUpDown className="size-[min(1rem,20px)] opacity-50" />
       )}
     </Button>
   );
-  const trigger = selected && !disabled && !loading
-    ? <Hint content={keywordsOf(selected).join(" · ")}>{triggerButton}</Hint>
+  const trigger = selected?.subtitle && !disabled && !loading
+    ? <Hint content={selected.subtitle}>{triggerButton}</Hint>
     : triggerButton;
 
   return (
-    <div className={cn("grid gap-2", onRequestCreate && !disabled && "grid-cols-[minmax(0,1fr)_2.25rem]")} data-entity-picker-root="">
+    <div className={cn("grid gap-2", onRequestCreate && !disabled && "grid-cols-[minmax(0,1fr)_auto]")} data-entity-picker-root="">
       <div className="min-w-0">
         <CommandPickerInline open={open} onOpenChange={setOpen} trigger={trigger}>
           <CommandPickerContent
@@ -201,19 +200,19 @@ const EntityPickerItem = ({
     <CommandItem
       value={option.id}
       keywords={keywords}
-      className="min-h-9 gap-2 text-sm"
+      className="items-start gap-[8px] px-[8px] text-sm [overflow-wrap:anywhere]"
       onSelect={onSelect}
     >
       <Check
         className={cn(
-          "h-3.5 w-3.5 shrink-0",
+          "mt-0.5 size-[min(1rem,20px)] shrink-0",
           selected ? "opacity-100" : "opacity-0",
         )}
       />
       <span className="min-w-0 flex-1">
-        <span className="block truncate">{option.name}</span>
+        <span className="block">{option.name}</span>
         {subtitle && (
-          <span className="block truncate text-xs text-muted-foreground">
+          <span className="block text-xs text-muted-foreground">
             {subtitle}
           </span>
         )}

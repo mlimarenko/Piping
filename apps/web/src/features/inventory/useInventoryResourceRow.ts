@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef } from "react";
+import { useContext, useId, useLayoutEffect, useRef } from "react";
 import { hashKey, useQuery } from "@tanstack/react-query";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import type { InventoryEntityKey } from "@/shared/api/types";
@@ -43,7 +43,9 @@ export function useInventoryResourceRow(
   const readable = scopeKey !== null && (permissions?.can("READ", "INVENTORY") ?? false);
   const normalizedId = id ? normalizeId(id) : null;
   const usable = readable && enabled && !!entity && !!normalizedId;
-  const queryKey = ["inventory", "resources", "scoped-detail", scopeKey, entity, normalizedId] as const;
+  // Two open inspectors can refer to the same host. Neither may inherit the other's pending check.
+  const reader = useId();
+  const queryKey = ["inventory", "resources", "scoped-detail", scopeKey, entity, normalizedId, reader] as const;
   const result = useQuery({
     queryKey,
     queryFn: ({ signal }) => {
@@ -51,6 +53,7 @@ export function useInventoryResourceRow(
       return getResourceWithRaw(entity as InventoryEntityKey, normalizedId, signal);
     },
     enabled: usable,
+    gcTime: 0,
     // A key change on an existing observer uses staleness, never a retained entry.
     staleTime: 0,
     refetchOnMount: "always",

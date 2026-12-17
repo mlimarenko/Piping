@@ -117,7 +117,9 @@ netbox-test:
 else ifeq ($(NETBOX_TEST_PROFILE),seeded)
 netbox-test: export NETBOX_REAL_E2E := 1
 netbox-test: netbox-seed
-	@cd $(BACKEND_DIR) && \
+	@set -euo pipefail; \
+	cd $(BACKEND_DIR); \
+	export \
 	PIPING_DATABASE__URL="$${PIPING_DATABASE__URL:-postgresql://piping:piping-dev-password@localhost:$${PIPING_POSTGRES_PORT:-5432}/piping}" \
 	PIPING_REDIS__URL="$${PIPING_REDIS__URL:-redis://:dev-redis-password@localhost:$${PIPING_REDIS_PORT:-6379}/0}" \
 	REDIS_URL="$${REDIS_URL:-redis://:dev-redis-password@localhost:$${PIPING_REDIS_PORT:-6379}/0}" \
@@ -126,6 +128,7 @@ netbox-test: netbox-seed
 	PIPING_AUTH__PASSWORD_PEPPER="$${PIPING_AUTH__PASSWORD_PEPPER:-dev-pepper}" \
 	NETBOX_URL="$${NETBOX_URL:-http://localhost:$${NETBOX_PORT:-28080}}" \
 	NETBOX_API_TOKEN="$${NETBOX_API_TOKEN:?NETBOX_API_TOKEN is required}" \
+	; \
 	cargo test --test integration_provider_sources -- --ignored --test-threads=1 && \
 	cargo test --test integration_netbox_source_flow -- --ignored --test-threads=1 && \
 	cargo test --test integration_netbox_webhook_security -- --ignored --test-threads=1 && \

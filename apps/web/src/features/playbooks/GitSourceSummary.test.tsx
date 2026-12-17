@@ -17,6 +17,8 @@ const withoutRevisionRead: PermissionsValue = { roles: [], userId: "test", scope
 const project: Project = { id: "project", name: "Operations", source: { kind: "git", url: "https://git.example.test/ops.git", reference: "main", auth: { kind: "anonymous" } }, current_revision_id: "revision-a", created_at: "", updated_at: "" };
 const a: ProjectRevision = { project_id: project.id, revision_id: "revision-a", source_commit_oid: "a".repeat(40), tree_sha256: "1".repeat(64), created_at: "2026-11-01T10:00:00Z", entries: [] };
 const b: ProjectRevision = { ...a, revision_id: "revision-b", source_commit_oid: "b".repeat(40), created_at: "2026-11-02T10:00:00Z" };
+const commitA = a.source_commit_oid!.slice(0, 8);
+const commitB = b.source_commit_oid!.slice(0, 8);
 
 function setup(selection: RevisionSelection, initial = project) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -32,22 +34,22 @@ describe("Git source selection", () => {
 
   it("follows the successfully synchronized revision and refreshes the displayed commit", async () => {
     const { update } = setup({ kind: "current" });
-    expect(await screen.findByText(a.source_commit_oid!)).toBeInTheDocument();
+    expect(await screen.findByText(commitA)).toBeInTheDocument();
     expect(screen.getByText("Follow branch")).toBeInTheDocument();
     expect(screen.getByText("main")).toBeInTheDocument();
     update({ ...project, current_revision_id: b.revision_id });
-    expect(await screen.findByText(b.source_commit_oid!)).toBeInTheDocument();
-    expect(screen.queryByText(a.source_commit_oid!)).not.toBeInTheDocument();
+    expect(await screen.findByText(commitB)).toBeInTheDocument();
+    expect(screen.queryByText(commitA)).not.toBeInTheDocument();
     expect(screen.getByText("Last successful sync").parentElement?.querySelector("time")).toHaveAttribute("datetime", b.created_at);
   });
 
   it("keeps the pinned commit while reporting the newer successful project sync", async () => {
     const { update } = setup({ kind: "fixed", revision_id: a.revision_id });
-    expect(await screen.findByText(a.source_commit_oid!)).toBeInTheDocument();
+    expect(await screen.findByText(commitA)).toBeInTheDocument();
     update({ ...project, current_revision_id: b.revision_id });
     await vi.waitFor(() => expect(screen.getByText("Last successful sync").parentElement?.querySelector("time")).toHaveAttribute("datetime", b.created_at));
-    expect(screen.getByText(a.source_commit_oid!)).toBeInTheDocument();
-    expect(screen.queryByText(b.source_commit_oid!)).not.toBeInTheDocument();
+    expect(screen.getByText(commitA)).toBeInTheDocument();
+    expect(screen.queryByText(commitB)).not.toBeInTheDocument();
     expect(screen.getByText("Pin commit")).toBeInTheDocument();
   });
 
@@ -65,7 +67,7 @@ describe("Git source selection", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("No other revision is substituted");
     const commit = screen.getByText("Selected commit").parentElement!;
     expect(within(commit).getByText("Unavailable")).toBeInTheDocument();
-    expect(screen.queryByText(b.source_commit_oid!)).not.toBeInTheDocument();
+    expect(screen.queryByText(commitB)).not.toBeInTheDocument();
     expect(screen.queryByText("private upstream diagnostic")).not.toBeInTheDocument();
   });
 
@@ -77,7 +79,7 @@ describe("Git source selection", () => {
       </PermissionsContext.Provider>
     );
     const result = render(view(allowAll));
-    expect(await screen.findByText(a.source_commit_oid!)).toBeInTheDocument();
+    expect(await screen.findByText(commitA)).toBeInTheDocument();
     expect(screen.getByText("Last successful sync").parentElement?.querySelector("time")).toHaveAttribute("datetime", a.created_at);
     expect(api.revision).toHaveBeenCalledTimes(1);
 
@@ -86,13 +88,13 @@ describe("Git source selection", () => {
     // The cache still holds the revision; the mask comes from the permission owner.
     expect(client.getQueryData(projectRevisionQueryKey(project.id, a.revision_id))).toBeDefined();
     expect(screen.getByRole("status")).toHaveTextContent("Commit and sync details are not available to your role.");
-    expect(screen.queryByText(a.source_commit_oid!)).not.toBeInTheDocument();
+    expect(screen.queryByText(commitA)).not.toBeInTheDocument();
     expect(screen.queryByText("Selected commit")).not.toBeInTheDocument();
     expect(screen.queryByText("Last successful sync")).not.toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByText("Follow branch")).toBeInTheDocument();
     expect(screen.getByText("main")).toBeInTheDocument();
-    expect(screen.getByText(a.revision_id)).toBeInTheDocument();
+    expect(screen.queryByText(a.revision_id)).not.toBeInTheDocument();
     expect(api.revision).toHaveBeenCalledTimes(1);
   });
 

@@ -6,7 +6,7 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
@@ -393,15 +393,7 @@ export function ProvisioningWorkflow({ sourceId, catalog }: { sourceId: string; 
             {Object.entries(summary.data).map(([key, value]) => `${key}: ${value}`).join(" · ")}
           </p>
         )}
-        <FormField htmlFor="provisioning-include-retired" label={t("observability.provisioning.includeRetired")}>
-          <FormFieldControl>
-            <Switch
-              id="provisioning-include-retired"
-              checked={includeRetired}
-              onCheckedChange={setIncludeRetired}
-            />
-          </FormFieldControl>
-        </FormField>
+        <SwitchRow label={t("observability.provisioning.includeRetired")} checked={includeRetired} onCheckedChange={setIncludeRetired} />
         {listState(bindings.isPending, bindings.isError, bindings.error)}
         {bindings.data && (bindings.data.length ? (
           <div className="overflow-x-auto">

@@ -15,7 +15,7 @@ use piping_backend::contexts::playbooks::domain::{
 use piping_backend::contexts::playbooks::infrastructure::persistence::{
     CallbackTokenAuth, CompleteRunBatchItemRecord, CompleteRunGroupBatchRecord, CompleteRunRecord,
     CreateJobTokenRecord, CreateRunGroupCallbackTokenRecord, CreateRunGroupEventRecord,
-    FinalizeRunGroupCancelRecord, LeaseQueuedRunsRecord, PlaybookRepository,
+    FinalizeRunGroupCancelRecord, LeaseQueuedRunsRecord, PlaybookRepository, RunLeaseQueue,
     SqlxPlaybookRepository, StartLeasedRunsRecord, TimeoutStuckRunsRecord,
 };
 use piping_contracts::playbook_runner::{ConsoleChunk, ConsoleStream, RunnerConsoleBatch};
@@ -307,7 +307,7 @@ async fn console_storage_is_durable_and_sealed() -> TestResult {
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|error| format!("run migrations: {error}"))?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
@@ -1022,23 +1022,26 @@ async fn console_storage_is_durable_and_sealed() -> TestResult {
     .execute(&pool)
     .await?;
     let expired = repo
-        .start_leased_runs(StartLeasedRunsRecord {
-            run_group_id: empty_start.group_id,
-            run_ids: Vec::new(),
-            lease_owner: "console-test".to_string(),
-            dispatch_id: Uuid::now_v7(),
-            dispatch_attempt: 1,
-            now: Utc::now(),
-            job_tokens: Vec::new(),
-            sandbox_job_tokens: Vec::new(),
-            group_callback_token: CreateRunGroupCallbackTokenRecord {
-                id: Uuid::now_v7(),
-                token_hash: "start-hash".to_string(),
-                token_prefix: "pjt_abcdefgh".to_string(),
-                expires_at: Utc::now() + Duration::hours(1),
-                metadata: json!({}),
+        .start_leased_runs(
+            StartLeasedRunsRecord {
+                run_group_id: empty_start.group_id,
+                run_ids: Vec::new(),
+                lease_owner: "console-test".to_string(),
+                dispatch_id: Uuid::now_v7(),
+                dispatch_attempt: 1,
+                now: Utc::now(),
+                job_tokens: Vec::new(),
+                sandbox_job_tokens: Vec::new(),
+                group_callback_token: CreateRunGroupCallbackTokenRecord {
+                    id: Uuid::now_v7(),
+                    token_hash: "start-hash".to_string(),
+                    token_prefix: "pjt_abcdefgh".to_string(),
+                    expires_at: Utc::now() + Duration::hours(1),
+                    metadata: json!({}),
+                },
             },
-        })
+            RunLeaseQueue::Bundled,
+        )
         .await;
     assert!(matches!(expired, Err(AppError::Conflict(_))));
 
@@ -1049,23 +1052,26 @@ async fn console_storage_is_durable_and_sealed() -> TestResult {
     .execute(&pool)
     .await?;
     let canceled = repo
-        .start_leased_runs(StartLeasedRunsRecord {
-            run_group_id: empty_start.group_id,
-            run_ids: Vec::new(),
-            lease_owner: "console-test".to_string(),
-            dispatch_id: Uuid::now_v7(),
-            dispatch_attempt: 1,
-            now: Utc::now(),
-            job_tokens: Vec::new(),
-            sandbox_job_tokens: Vec::new(),
-            group_callback_token: CreateRunGroupCallbackTokenRecord {
-                id: Uuid::now_v7(),
-                token_hash: "start-hash".to_string(),
-                token_prefix: "pjt_abcdefgh".to_string(),
-                expires_at: Utc::now() + Duration::hours(1),
-                metadata: json!({}),
+        .start_leased_runs(
+            StartLeasedRunsRecord {
+                run_group_id: empty_start.group_id,
+                run_ids: Vec::new(),
+                lease_owner: "console-test".to_string(),
+                dispatch_id: Uuid::now_v7(),
+                dispatch_attempt: 1,
+                now: Utc::now(),
+                job_tokens: Vec::new(),
+                sandbox_job_tokens: Vec::new(),
+                group_callback_token: CreateRunGroupCallbackTokenRecord {
+                    id: Uuid::now_v7(),
+                    token_hash: "start-hash".to_string(),
+                    token_prefix: "pjt_abcdefgh".to_string(),
+                    expires_at: Utc::now() + Duration::hours(1),
+                    metadata: json!({}),
+                },
             },
-        })
+            RunLeaseQueue::Bundled,
+        )
         .await;
     assert!(matches!(canceled, Err(AppError::Conflict(_))));
 
@@ -1131,7 +1137,7 @@ async fn terminal_audit_fanout_follows_commit_and_failed_insert_rolls_back() -> 
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let sink = Arc::new(CommitVisibleEvents {
         pool: pool.clone(),
@@ -1255,7 +1261,7 @@ async fn unreported_terminal_runs_keep_the_authoritative_group_outcome() -> Test
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
 
     // A succeeded process may finish with a host that never reported a
@@ -1417,7 +1423,7 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
 
     let fixture = seed_group(&pool, "internal-unobserved").await?;
@@ -1443,7 +1449,8 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
         ..record.clone()
     };
     assert!(matches!(
-        repo.complete_run_group_batch(unsupported_success).await,
+        repo.complete_run_group_batch(unsupported_success, None)
+            .await,
         Err(AppError::Validation(_))
     ));
     let status: String = sqlx::query_scalar("SELECT status FROM playbook_run WHERE id = $1")
@@ -1452,7 +1459,7 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
         .await?;
     assert_eq!(status, "running");
 
-    let completed = repo.complete_run_group_batch(record.clone()).await?;
+    let completed = repo.complete_run_group_batch(record.clone(), None).await?;
     assert_eq!(completed.run_group.status, PlaybookRunStatus::Failed);
     assert_eq!(completed.run_group.unreported_runs, 1);
     assert_eq!(completed.run_group.failed_runs, 0);
@@ -1475,7 +1482,7 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
     assert_eq!(events, 1);
 
     // Exact replay of the internal empty-run failure is idempotent.
-    let replay = repo.complete_run_group_batch(record.clone()).await?;
+    let replay = repo.complete_run_group_batch(record.clone(), None).await?;
     assert!(replay.newly_completed_runs.is_empty());
     assert_eq!(replay.run_group.status, PlaybookRunStatus::Failed);
     let replay_events: i64 = sqlx::query_scalar(
@@ -1492,7 +1499,7 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
         ..record.clone()
     };
     assert!(matches!(
-        repo.complete_run_group_batch(altered).await,
+        repo.complete_run_group_batch(altered, None).await,
         Err(AppError::Conflict(_))
     ));
     let altered_message = CompleteRunGroupBatchRecord {
@@ -1500,10 +1507,79 @@ async fn internal_unobserved_failure_replay_is_idempotent() -> TestResult {
         ..record
     };
     assert!(matches!(
-        repo.complete_run_group_batch(altered_message).await,
+        repo.complete_run_group_batch(altered_message, None).await,
         Err(AppError::Conflict(_))
     ));
 
+    pool.close().await;
+    drop_disposable_database(&database_url).await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated postgres database and CREATEDB"]
+async fn replay_cannot_add_a_refusal_to_terminal_native_group() -> TestResult {
+    use piping_backend::contexts::playbooks::domain::PlaybookPreDispatchRefusal;
+
+    let database_url = isolated_database_url()?;
+    create_disposable_database(&database_url).await?;
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
+    let repo = SqlxPlaybookRepository::new(pool.clone());
+    let chain = seed_template_chain(&pool, "native-refusal-replay").await?;
+    let now = Utc::now();
+    let group_id = seed_queued_group(&pool, &chain, 0, now).await?;
+    repo.lease_queued_groups(
+        LeaseQueuedRunsRecord {
+            lease_owner: "native-worker".into(),
+            limit: 1,
+            max_concurrent_groups: 1,
+            max_concurrent_runs_per_group: 1,
+            now: now + Duration::seconds(1),
+            lease_expires_at: now + Duration::minutes(1),
+        },
+        RunLeaseQueue::Bundled,
+    )
+    .await?;
+    let record = CompleteRunGroupBatchRecord {
+        run_group_id: group_id,
+        lease_owner: "native-worker".into(),
+        runs: Vec::new(),
+        group_status: PlaybookRunStatus::Failed,
+        exit_code: None,
+        error_message: Some("initial failure".into()),
+        dispatch_id: None,
+        dispatch_attempt: None,
+        console_next_sequence: None,
+        finished_at: now + Duration::seconds(2),
+    };
+    let completed = repo.complete_run_group_batch(record.clone(), None).await?;
+    assert_eq!(completed.run_group.status, PlaybookRunStatus::Failed);
+    let replay = repo
+        .complete_run_group_batch(
+            CompleteRunGroupBatchRecord {
+                lease_owner: "different-worker".into(),
+                ..record
+            },
+            Some(PlaybookPreDispatchRefusal::CredentialsUnavailable),
+        )
+        .await?;
+    assert_eq!(replay.run_group.status, PlaybookRunStatus::Failed);
+    let observed = repo
+        .get_run_group_with_runs(group_id, 1)
+        .await?
+        .expect("native group");
+    assert!(observed.pre_dispatch_refusal.is_none());
+    let events: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM playbook_run_event WHERE run_group_id = $1 AND event_kind = 'result'",
+    )
+    .bind(group_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(events, 1);
     pool.close().await;
     drop_disposable_database(&database_url).await?;
     Ok(())
@@ -1518,7 +1594,7 @@ async fn incomplete_managed_completion_is_rejected_without_partial_writes() -> T
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
 
     let fixture = seed_group(&pool, "incomplete-managed").await?;
@@ -1668,7 +1744,7 @@ async fn mixed_reported_and_unreported_batch_keeps_group_succeeded() -> TestResu
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
 
     let fixture = seed_group(&pool, "mixed-unreported").await?;
@@ -1741,7 +1817,7 @@ async fn queued_group_lease_hands_out_native_zero_run_and_member_runs() -> TestR
         .max_connections(2)
         .connect(&database_url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
 
     let now = Utc::now();
@@ -1770,14 +1846,17 @@ async fn queued_group_lease_hands_out_native_zero_run_and_member_runs() -> TestR
 
     let lease_owner = "lease-test-owner";
     let first_lease = repo
-        .lease_queued_groups(LeaseQueuedRunsRecord {
-            lease_owner: lease_owner.to_owned(),
-            limit: 10,
-            max_concurrent_groups: 10,
-            max_concurrent_runs_per_group: 1,
-            now,
-            lease_expires_at: now + Duration::seconds(60),
-        })
+        .lease_queued_groups(
+            LeaseQueuedRunsRecord {
+                lease_owner: lease_owner.to_owned(),
+                limit: 10,
+                max_concurrent_groups: 10,
+                max_concurrent_runs_per_group: 1,
+                now,
+                lease_expires_at: now + Duration::seconds(60),
+            },
+            RunLeaseQueue::Bundled,
+        )
         .await?;
     let leased_group_ids = first_lease.iter().map(|group| group.id).collect::<Vec<_>>();
     assert_eq!(
@@ -1835,14 +1914,17 @@ async fn queued_group_lease_hands_out_native_zero_run_and_member_runs() -> TestR
     // A wider per-group cap hands out the remaining member, ranked after the
     // unexpired lease that now counts as active work.
     let second_lease = repo
-        .lease_queued_groups(LeaseQueuedRunsRecord {
-            lease_owner: lease_owner.to_owned(),
-            limit: 10,
-            max_concurrent_groups: 10,
-            max_concurrent_runs_per_group: 2,
-            now: now + Duration::seconds(5),
-            lease_expires_at: now + Duration::seconds(120),
-        })
+        .lease_queued_groups(
+            LeaseQueuedRunsRecord {
+                lease_owner: lease_owner.to_owned(),
+                limit: 10,
+                max_concurrent_groups: 10,
+                max_concurrent_runs_per_group: 2,
+                now: now + Duration::seconds(5),
+                lease_expires_at: now + Duration::seconds(120),
+            },
+            RunLeaseQueue::Bundled,
+        )
         .await?;
     assert!(second_lease.iter().any(|group| group.id == member_group));
     let members = repo

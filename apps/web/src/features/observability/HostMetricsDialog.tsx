@@ -1,10 +1,12 @@
 import { useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Activity, AlertTriangle, ChevronDown, Gauge, LineChart, Loader2, RefreshCw } from "lucide-react";
+import { Activity, AlertTriangle, ChevronRight, Gauge, LineChart, Loader2, RefreshCw } from "lucide-react";
 
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import { Button } from "@/shared/ui-primitives/button";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/shared/ui-primitives/collapsible";
+import { ApiError } from "@/shared/api/client";
 import {
   Dialog,
   DialogContent,
@@ -19,8 +21,8 @@ import {
 import { filterMetricsWithResolvedSources, metricKey, metricRequestKey } from "@/features/observability/metricHelpers";
 import MetricHistoryChart from "@/features/observability/MetricHistoryChart";
 import MetricWidgetCard from "@/features/observability/MetricWidgetCard";
+import MetricGroups from "./MetricGroups";
 import { INSPECTOR_LATEST_KEY, INSPECTOR_PREVIEW_KEY } from "./keys";
-import { cn } from "@/shared/lib/utils";
 
 interface HostRef {
   id: string;
@@ -85,6 +87,47 @@ const HostMetricsDialog = ({ host, open, onOpenChange }: HostMetricsDialogProps)
       .map((item) => [metricKey(item), item])),
     [latestQuery.data, selectedLatestQuery.data],
   );
+  const failureStatus = observabilityQuery.error instanceof ApiError ? observabilityQuery.error.status : null;
+  const denied = failureStatus === 403;
+  const missing = failureStatus === 404;
+
+  const renderMetric = (metric: MonitoringMetricDescriptor) => {
+    const key = metricKey(metric);
+    const expanded = expandedMetric === key;
+    const canInspect = Boolean(host?.id && metric.query);
+    const latest = latestByMetric.get(key);
+    return (
+      <Collapsible open={expanded} onOpenChange={next => setExpandedMetric(next ? key : null)} className="min-w-0">
+        <div className="flex min-w-0 items-center gap-1 py-1">
+          <div className="min-w-0 flex-1">
+            <MetricWidgetCard metric={metric} latest={latest} variant="row"
+              loading={!latest && ((latestMetricKeys.has(key) && latestQuery.isFetching)
+                || (expanded && selectedLatestQuery.isFetching))}
+              stale={latestQuery.isError && Boolean(latest)} />
+          </div>
+          {canInspect && (
+            <CollapsibleTrigger asChild>
+              <Button type="button" variant="ghost" size="icon-sm"
+                aria-label={`${metric.label || metric.name}: ${t("observability.history.title")}`}
+                className="group/metric-history">
+                <ChevronRight aria-hidden className="size-4 text-muted-foreground group-data-[state=open]/metric-history:rotate-90" />
+              </Button>
+            </CollapsibleTrigger>
+          )}
+        </div>
+        {host?.id && canInspect && (
+          <CollapsibleContent className="min-w-0 space-y-3 rounded-md bg-muted/50 p-3">
+            <h3 className="flex items-center gap-2 text-sm font-medium">
+              <LineChart aria-hidden className="size-4 text-muted-foreground" />
+              {t("observability.history.title")}
+            </h3>
+            {expanded && <MetricHistoryChart targetId={host.id} metric={metric} />}
+            <code className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">{metric.query}</code>
+          </CollapsibleContent>
+        )}
+      </Collapsible>
+    );
+  };
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -95,7 +138,7 @@ const HostMetricsDialog = ({ host, open, onOpenChange }: HostMetricsDialogProps)
         <DialogHeader className="border-b border-border px-5 py-4">
           <DialogTitle className="flex min-w-0 items-center gap-2 text-base">
             <Gauge className="h-4 w-4 shrink-0 text-primary" />
-            <span className="truncate">{host?.name ?? t("observability.host")}</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{host?.name ?? t("observability.host")}</span>
           </DialogTitle>
         </DialogHeader>
 
@@ -106,17 +149,18 @@ const HostMetricsDialog = ({ host, open, onOpenChange }: HostMetricsDialogProps)
           </div>
         ) : observabilityQuery.isError ? (
           <div className="p-5">
-            <EmptyState icon={AlertTriangle} title={t("dataTable.errorTitle")}
-              description={observabilityQuery.error.message} actionLabel={t("retry")}
-              onAction={() => observabilityQuery.refetch()} />
+            <EmptyState icon={AlertTriangle}
+              title={t(denied ? "hostCardLayout.metricsDenied" : missing ? "hostCardLayout.metricsTargetMissing" : "hostCardLayout.metricsLoadFailed")}
+              actionLabel={denied || missing ? undefined : t("retry")}
+              onAction={denied || missing ? undefined : () => observabilityQuery.refetch()} />
           </div>
         ) : (
           <div className="min-h-0 min-w-0 overflow-y-auto p-4 sm:p-5">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="flex items-center gap-2 text-sm font-semibold">
+              <h2 className="flex items-center gap-2 text-sm font-semibold">
                 <Activity className="h-4 w-4 text-muted-foreground" />
                 {t("observability.metrics")}
-              </h3>
+              </h2>
               {(latestMetrics.length > 0 || (selectedMetric && selectedHasSource)) && (
                 <Button variant="outline" size="sm" disabled={latestQuery.isFetching || selectedLatestQuery.isFetching}
                   onClick={() => {
@@ -130,14 +174,9 @@ const HostMetricsDialog = ({ host, open, onOpenChange }: HostMetricsDialogProps)
                 </Button>
               )}
             </div>
-            {latestQuery.isError && (
+            {(latestQuery.isError || selectedLatestQuery.isError) && (
               <p role="alert" className="mb-3 break-words text-xs text-status-negative">
-                {latestQuery.error.message}
-              </p>
-            )}
-            {selectedLatestQuery.isError && (
-              <p role="alert" className="mb-3 break-words text-xs text-status-negative">
-                {selectedLatestQuery.error.message}
+                {t("hostCardLayout.metricsLoadFailed")}
               </p>
             )}
             {latestQuery.data?.configured === false && (
@@ -149,40 +188,7 @@ const HostMetricsDialog = ({ host, open, onOpenChange }: HostMetricsDialogProps)
               <EmptyState icon={Activity} title={t("observability.noMetricDescriptors")}
                 description={t("observability.noMetricDescriptorsDescription")} />
             ) : (
-              <div className="space-y-2">
-                {metrics.map((metric) => {
-                  const key = metricKey(metric);
-                  const expanded = expandedMetric === key;
-                  const canInspect = Boolean(host?.id && metric.query);
-                  const latest = latestByMetric.get(key);
-                  return (
-                    <div key={key} className="min-w-0 rounded-md border border-border">
-                      <button type="button" disabled={!canInspect}
-                        onClick={() => setExpandedMetric(expanded ? null : key)}
-                        aria-expanded={expanded}
-                        className="flex w-full min-w-0 items-center gap-2 rounded-md p-1 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default">
-                        <span className="min-w-0 flex-1">
-                          <MetricWidgetCard metric={metric} latest={latest} variant="row"
-                            loading={!latest && ((latestMetricKeys.has(key) && latestQuery.isFetching)
-                              || (expanded && selectedLatestQuery.isFetching))}
-                            stale={latestQuery.isError && Boolean(latest)} />
-                        </span>
-                        {canInspect && <ChevronDown aria-hidden className={cn("mr-2 h-4 w-4 shrink-0 text-muted-foreground", expanded && "rotate-180")} />}
-                      </button>
-                      {expanded && canInspect && host?.id && (
-                        <div className="min-w-0 space-y-3 border-t border-border p-3">
-                          <code className="block break-all text-xs text-muted-foreground">{metric.query}</code>
-                          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                            <LineChart className="h-3.5 w-3.5" />
-                            {t("observability.history.title")}
-                          </div>
-                          <MetricHistoryChart targetId={host.id} metric={metric} />
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+              <MetricGroups metrics={metrics} renderMetric={renderMetric} />
             )}
             {((observabilityQuery.data?.target.scrapes ?? []).length > 0
               || (observabilityQuery.data?.groups.some((group) => group.targets.length > 0) ?? false)) && (

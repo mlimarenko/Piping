@@ -1,6 +1,6 @@
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
-import { GitBranch, Play } from "lucide-react";
+import { GitBranch } from "lucide-react";
 
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import SearchInput from "@/shared/ui-shared/SearchInput";
@@ -30,7 +30,7 @@ export function JobTemplatesPanel({
   projectById,
   targetSetById,
   executionEnvironmentById,
-  onRun,
+  onPrepare,
   runPending,
   search,
   onSearchChange,
@@ -44,7 +44,7 @@ export function JobTemplatesPanel({
   projectById: Map<string, Project>;
   targetSetById: Map<string, PlaybookTargetSet>;
   executionEnvironmentById: Map<string, PlaybookExecutionEnvironment>;
-  onRun: (template: JobTemplate) => void;
+  onPrepare: (template: JobTemplate) => void;
   runPending: boolean;
   search: string;
   onSearchChange: (value: string) => void;
@@ -58,6 +58,7 @@ export function JobTemplatesPanel({
     {
       key: "name",
       label: t("name"),
+      className: "whitespace-normal [overflow-wrap:anywhere] @max-[52rem]:pb-1",
       getSortValue: (template) => template.name,
       render: (template) => (
         <div className="min-w-0">
@@ -71,7 +72,8 @@ export function JobTemplatesPanel({
     },
     {
       key: "launch_plan",
-      label: t("playbooks.page.jobTemplates.launchPlan"),
+      label: t("playbooks.launchDraft.project"),
+      className: "whitespace-normal [overflow-wrap:anywhere] @max-[52rem]:py-1",
       getSortValue: (template) => {
         if (template.project_id) {
           return projectById.get(template.project_id)?.name ?? template.project_id;
@@ -84,15 +86,12 @@ export function JobTemplatesPanel({
         const targetSet = targetSetId
           ? targetSetById.get(targetSetId)
           : undefined;
+        const extraVars = jsonObjectSize(template.options.extra_vars);
         const source = template.project_id ? (
-          <span className="inline-flex min-w-0 items-center gap-1.5">
-            <EntityRef
-              name={projectById.get(template.project_id)?.name}
-              id={template.project_id}
-              icon={GitBranch}
-            />
+          <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
+            <EntityRef name={project?.name} id={template.project_id} icon={GitBranch} className="[&>span]:whitespace-normal" />
             {template.playbook_paths.length ? (
-              <span className="min-w-0 truncate font-mono text-xs text-muted-foreground">
+              <span className="min-w-0 font-mono text-xs text-muted-foreground">
                 /{template.playbook_paths.join(", ")}
               </span>
             ) : null}
@@ -101,18 +100,12 @@ export function JobTemplatesPanel({
           <span className="text-xs text-muted-foreground">—</span>
         );
         return (
-          <div className="flex min-w-0 flex-col gap-1">
-            <div className="min-w-0 text-xs text-foreground">{source}</div>
-            {project?.source.kind === "git" && <span className="break-all text-xs text-muted-foreground">{template.revision.kind === "fixed" ? t("playbooks.gitSource.pin") : `${t("playbooks.gitSource.follow")}: ${project.source.reference}`}</span>}
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              <Badge variant="secondary" className="rounded-md">
-                {targetSetId ? targetSet?.name ?? targetSetId : t("playbooks.jobDraft.nativeInventory", { defaultValue: "Project inventory" })}
-              </Badge>
-              <Badge variant="secondary" className="rounded-md">
-                {t("playbooks.page.jobTemplates.extraVarsCount", {
-                  count: jsonObjectSize(template.options.extra_vars),
-                })}
-              </Badge>
+          <div className="flex min-w-0 flex-col gap-1 text-xs text-muted-foreground">
+            <div className="min-w-0 text-foreground">{source}</div>
+            {project?.source.kind === "git" && <span>{template.revision.kind === "fixed" ? t("playbooks.gitSource.pin") : `${t("playbooks.gitSource.follow")}: ${project.source.reference}`}</span>}
+            <div>
+              {targetSetId ? targetSet?.name ?? t("playbooks.catalog.status.unavailable") : t("playbooks.jobDraft.nativeInventory")}
+              {extraVars > 0 && <> · {t("playbooks.page.jobTemplates.extraVarsCount", { count: extraVars })}</>}
             </div>
           </div>
         );
@@ -120,44 +113,44 @@ export function JobTemplatesPanel({
     },
     {
       key: "execution_environment",
-      label: t("playbooks.page.fields.executionEnvironment"),
+      label: t("playbooks.page.jobTemplates.environment"),
+      className: "whitespace-normal [overflow-wrap:anywhere] @max-[52rem]:py-0 @max-[52rem]:text-xs",
       getSortValue: (template) =>
         template.execution_environment_id
           ? executionEnvironmentById.get(template.execution_environment_id)?.name ??
             template.execution_environment_id
           : "",
-      render: (template) =>
-        template.execution_environment_id ? (
-          <EntityRef
+      render: (template) => (
+        <div className="text-muted-foreground">
+          <span className="@[52rem]:hidden">{t("playbooks.page.fields.executionEnvironment")}: </span>
+          {template.execution_environment_id ? <EntityRef
+            className="[&>span]:whitespace-normal"
             name={executionEnvironmentById.get(template.execution_environment_id)?.name}
             id={template.execution_environment_id}
-          />
-        ) : (
-          <span className="text-xs text-muted-foreground">—</span>
-        ),
+          /> : t("playbooks.catalog.status.unavailable")}
+        </div>
+      ),
     },
     {
       key: "actions",
       label: "",
       excludeFromSettings: true,
-      className: "text-right",
+      className: "whitespace-normal empty:pb-0 @[52rem]:text-right",
       render: (template) =>
         !template.enabled && onEdit && can("UPDATE", "PLAYBOOK_JOB_TEMPLATE") ? (
-          <Button variant="outline" size="sm" onClick={(event) => { event.stopPropagation(); onEdit(template); }}>
+          <Button variant="outline" size="sm" onClick={() => onEdit(template)}>
             {t("playbooks.connectionReadiness.configure", { defaultValue: "Check and configure" })}
           </Button>
         ) : canExecute ? (
           <Button
+            variant="outline"
             size="sm"
-            className="gap-2"
+            aria-haspopup="dialog"
+            aria-label={`${t("playbooks.catalog.prepare")}: ${template.name}`}
             disabled={runPending || !template.enabled || !hasProjectEntrypoint(template)}
-            onClick={(event) => {
-              event.stopPropagation();
-              onRun(template);
-            }}
+            onClick={() => onPrepare(template)}
           >
-            <Play className="h-3.5 w-3.5" />
-            {t("playbooks.page.actions.run")}
+            {t("playbooks.catalog.prepare")}
           </Button>
         ) : null,
     },
@@ -166,12 +159,12 @@ export function JobTemplatesPanel({
   return (
     <DataTable
       tableId="playbooks.jobTemplates"
-      className="min-h-0 flex-1"
+      className="min-h-0 flex-1 @max-[52rem]:[&_table]:table-fixed @max-[52rem]:[&_thead]:static
+        @max-[52rem]:[&_th]:inline-block @max-[52rem]:[&_th]:border-0 @max-[52rem]:[&_th:last-child]:hidden
+        @max-[52rem]:[&_td:not([colspan])]:block @max-[52rem]:[&_td:not(:last-child)]:border-0"
       columns={columns}
       data={jobTemplates}
       getRowKey={(template) => template.id}
-      onRowClick={canExecute && !runPending ? onRun : undefined}
-      isRowClickable={(template) => template.enabled && hasProjectEntrypoint(template)}
       loading={loading}
       error={error}
       onRetry={onRetry}

@@ -1,3 +1,5 @@
+import { useRef } from "react";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { ArrowUpRight, CircleAlert } from "lucide-react";
@@ -9,7 +11,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -143,6 +144,7 @@ export function DeleteTargetSetDialog({
   onConfirm: () => void;
 }>) {
   const { t } = useTranslation();
+  const returnFocus = useRef<HTMLElement | null>(null);
   const blockedGroups = parseBlockedDetails(error);
   const preflightGroups = usageGroups(usage, {
     jobTemplates: t("playbooks.page.targetSets.blockers.jobTemplates"),
@@ -155,7 +157,20 @@ export function DeleteTargetSetDialog({
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+      <AlertDialogContent
+        className="max-h-[90dvh] overflow-y-auto sm:max-w-lg"
+        onOpenAutoFocus={() => {
+          returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        }}
+        onCloseAutoFocus={(event) => {
+          const opener = returnFocus.current;
+          returnFocus.current = null;
+          if (opener?.isConnected && !opener.matches(":disabled, [aria-disabled='true']")) {
+            event.preventDefault();
+            opener.focus();
+          }
+        }}
+      >
         <AlertDialogHeader>
           <AlertDialogTitle>{t("playbooks.page.targetSets.deleteTitle")}</AlertDialogTitle>
           <AlertDialogDescription>
@@ -231,7 +246,7 @@ export function DeleteTargetSetDialog({
             {t("playbooks.page.targetSets.deleteImpact")}
           </p>
         )}
-        <AlertDialogFooter>
+        <DialogFooter>
           <AlertDialogCancel disabled={pending}>
             {blocked ? t("close") : t("cancel")}
           </AlertDialogCancel>
@@ -247,7 +262,7 @@ export function DeleteTargetSetDialog({
               {t("delete")}
             </AlertDialogAction>
           ) : null}
-        </AlertDialogFooter>
+        </DialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   );

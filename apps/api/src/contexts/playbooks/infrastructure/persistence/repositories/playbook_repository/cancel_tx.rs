@@ -184,7 +184,11 @@ pub(super) async fn request_run_group_cancel_tx(
         .map(run_from_row)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some((
-        RunGroupWithRuns { run_group, runs },
+        RunGroupWithRuns {
+            run_group,
+            runs,
+            pre_dispatch_refusal: None,
+        },
         newly_canceled_runs,
     )))
 }

@@ -3,11 +3,36 @@ import { expect, test as base, type Locator, type Page } from "@playwright/test"
 
 const APP_READY_TIMEOUT_MS = 15_000;
 
+export async function expectEditorActionSize(action: Locator) {
+  const { height, target } = await action.evaluate(element => {
+    const narrowOrCoarse = matchMedia("(pointer: coarse)").matches || matchMedia("(width < 48rem)").matches;
+    const rootFont = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+    return {
+      height: element.getBoundingClientRect().height,
+      // Narrow/coarse button size is a fixed 44 CSS px target; desktop controls scale with rem.
+      target: narrowOrCoarse ? 44 : 2.25 * rootFont,
+    };
+  });
+  expect(height, "Editor actions use the standard button size for this pointer").toBeCloseTo(target);
+}
+
 export async function openActionsMenu(page: Page, trigger: Locator): Promise<Locator> {
   await trigger.click();
   const menu = page.getByRole("menu");
   await expect(menu).toBeVisible();
   return menu;
+}
+
+export async function chooseSelectOption(trigger: Locator, label: string, input: "keyboard" | "click" | "tap" = "keyboard") {
+  const activate = (item: Locator) => input === "keyboard" ? item.press("Enter") : item[input]();
+  await activate(trigger);
+  await activate(trigger.page().getByRole("listbox").getByRole("option", { name: label, exact: true }));
+}
+
+export async function openDemoSession(page: Page, name: string) {
+  await page.getByRole("button", { name, exact: true }).focus();
+  await page.getByTestId(/^quick-access-/).press("Enter");
+  await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().press("Enter");
 }
 
 export async function captureLayoutThemes(page: Page, directory: string | undefined, name: string): Promise<void> {
@@ -71,13 +96,13 @@ export async function expectManagementCanvas(page: Page): Promise<void> {
     };
   });
   expect(Math.abs(geometry.width - geometry.available)).toBeLessThanOrEqual(1);
-  expect(geometry.left).toBe(geometry.viewport >= 768 ? 24 : 16);
+  expect(geometry.left).toBe(geometry.viewport >= 640 ? 16 : 12);
   expect(geometry.right).toBe(geometry.left);
   expect(geometry.headerPadding).toBe(geometry.left);
   expect(geometry.document[1]!).toBeLessThanOrEqual(geometry.document[0]! + 1);
-  const tabs = page.locator('.section-tab-list .section-tab:visible');
-  for (const tab of await tabs.all()) {
-    expect((await tab.boundingBox())?.height).toBe(40);
+  const sectionLinks = page.locator('[data-slot="section-links"] [data-slot="section-link"]:visible');
+  for (const link of await sectionLinks.all()) {
+    expect((await link.boundingBox())?.height).toBeGreaterThanOrEqual(44);
   }
   for (const search of await page.locator('[data-slot="table-toolbar"] [data-slot="search-input"]:visible').all()) {
     const size = await search.evaluate(element => ({ width: element.getBoundingClientRect().width, available: element.parentElement!.clientWidth }));

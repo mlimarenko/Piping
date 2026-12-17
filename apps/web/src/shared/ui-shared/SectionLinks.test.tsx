@@ -121,6 +121,35 @@ describe("SectionLinks", () => {
     globalThis.ResizeObserver = originalObserver;
   });
 
+  it("exposes the folder variant by default and a compact inline variant", () => {
+    const items = [
+      { value: "sites", label: "Sites", to: "?entity=Sites" },
+      { value: "devices", label: "Devices", to: "?entity=Devices" },
+    ];
+    const { rerender } = render(<MemoryRouter><SectionLinks label="Entities" activeValue="sites" items={items} /></MemoryRouter>);
+    expect(screen.getByRole("navigation", { name: "Entities" }).parentElement).toHaveAttribute("data-variant", "tabs");
+    rerender(<MemoryRouter><SectionLinks label="Entities" activeValue="sites" items={items} variant="inline" /></MemoryRouter>);
+    expect(screen.getByRole("navigation", { name: "Entities" }).parentElement).toHaveAttribute("data-variant", "inline");
+  });
+
+  it("reveals a link reached through keyboard focus without changing the current route", () => {
+    const rect = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const label = this.textContent?.trim();
+      if (this.tagName === "NAV") return { left: 0, right: 100, top: 0, bottom: 40, width: 100, height: 40, x: 0, y: 0, toJSON: () => ({}) };
+      if (label === "Devices") return { left: 150, right: 200, top: 0, bottom: 40, width: 50, height: 40, x: 150, y: 0, toJSON: () => ({}) };
+      return { left: 0, right: 50, top: 0, bottom: 40, width: 50, height: 40, x: 0, y: 0, toJSON: () => ({}) };
+    });
+    render(<MemoryRouter><SectionLinks label="Entities" activeValue="sites" items={[
+      { value: "sites", label: "Sites", to: "?entity=Sites" },
+      { value: "devices", label: "Devices", to: "?entity=Devices" },
+    ]} /></MemoryRouter>);
+    const nav = screen.getByRole("navigation", { name: "Entities" });
+    fireEvent.focus(screen.getByRole("link", { name: "Devices" }));
+    expect(nav.scrollLeft).toBe(100);
+    expect(screen.getByRole("link", { name: "Sites" })).toHaveAttribute("aria-current", "page");
+    rect.mockRestore();
+  });
+
   it("exposes native section links, including a known zero badge, without panel roles", () => {
     render(<MemoryRouter initialEntries={["/account?context=fixture#details"]}><Sections /></MemoryRouter>);
     expect(screen.getByRole("navigation", { name: "Account sections" })).toBeInTheDocument();

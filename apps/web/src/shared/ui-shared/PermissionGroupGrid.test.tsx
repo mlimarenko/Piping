@@ -3,13 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 import PermissionGroupGrid from "./PermissionGroupGrid";
 
 describe("PermissionGroupGrid", () => {
-  it("shows a disabled reason without hover and associates it with the checkbox", () => {
+  it("shows a shared reason once and associates it with each disabled checkbox", () => {
     render(<PermissionGroupGrid groups={[{ key: "one", title: "Access", items: [
       { value: "read", label: "Read", disabled: true, disabledReason: "Requires approval" },
+      { value: "update", label: "Update", disabled: true, disabledReason: "Requires approval" },
     ] }]} selectedValues={new Set()} onToggleValue={vi.fn()} emptyLabel="Empty" />);
-    const checkbox = screen.getByRole("checkbox", { name: "Read" });
-    expect(checkbox).toBeDisabled();
-    expect(checkbox).toHaveAccessibleDescription("Requires approval");
+    for (const name of ["Read", "Update"]) {
+      const checkbox = screen.getByRole("checkbox", { name });
+      expect(checkbox).toBeDisabled();
+      expect(checkbox).toHaveAccessibleDescription("Requires approval");
+    }
     expect(screen.getByText("Requires approval")).toBeVisible();
   });
 

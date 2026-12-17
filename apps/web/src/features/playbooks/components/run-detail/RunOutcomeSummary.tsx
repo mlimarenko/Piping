@@ -56,11 +56,11 @@ export function RunOutcomeSummary({ events, loading, failed }: { events: Playboo
     if (!isVerifiedReceipt(event)) continue;
     latest.set(event.run_id ?? event.id, receipt(event));
   }
+  if (failed || loading || latest.size === 0) return null;
   return (
     <section aria-label={t("playbooks.runOutcomes.title")} className="rounded-md border border-border bg-background p-3 text-sm">
       <h3 className="font-medium">{t("playbooks.runOutcomes.title")}</h3>
-      {failed ? <p className="mt-1 text-muted-foreground">{t("playbooks.runOutcomes.loadFailed")}</p> : loading ? <p className="mt-1 text-muted-foreground">{t("loading")}</p> : latest.size === 0 ? <p className="mt-1 text-muted-foreground">{t("playbooks.runOutcomes.notRecorded")}</p> :
-        Array.from(latest.entries()).map(([key, outcome]) => outcome === null ? <p key={key} className="mt-2 text-muted-foreground">{t("playbooks.runOutcomes.invalid")}</p> : (
+      {Array.from(latest.entries()).map(([key, outcome]) => outcome === null ? <p key={key} className="mt-2 text-muted-foreground">{t("playbooks.runOutcomes.invalid")}</p> : (
           <div key={key} className="mt-3">
             {outcome.host ? <p className="[overflow-wrap:anywhere] font-medium">{t("playbooks.runOutcomes.host", { host: outcome.host })}</p> : null}
             <p className="[overflow-wrap:anywhere] text-xs text-muted-foreground">{t("playbooks.runOutcomes.target", { target: outcome.target, inventory: outcome.inventory })}</p>

@@ -1,12 +1,11 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ChevronDown } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
-import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Label } from "@/shared/ui-primitives/label";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
 import { TablePagination } from "@/shared/ui-shared/Pagination";
 import { TABLE_PAGE_SIZE_OPTIONS } from "@/shared/settings/registry";
@@ -52,6 +51,7 @@ function FacetSection({ facet, model, onChange, initiallyOpen = false }: Readonl
 }>) {
   const { t } = useTranslation();
   const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(initiallyOpen);
   const [search, setSearch] = useState("");
   const debounced = useDebouncedValue(search);
@@ -82,19 +82,23 @@ function FacetSection({ facet, model, onChange, initiallyOpen = false }: Readonl
   const label = t(`playbooks.page.selectorBuilder.facets.${facet}`);
   const setSelected = (values: string[]) => onChange({ ...model, facets: { ...model.facets, [facet]: values } });
   return <section className="rounded-md border border-border bg-card">
-    <div className="flex items-center gap-2 px-2 py-1">
-      <button type="button" className="flex min-h-10 min-w-0 flex-1 items-center gap-2 rounded-md text-left text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" aria-label={selected.length ? `${label} ${selected.length}` : label} aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+    <div className="flex flex-wrap items-center gap-x-2 px-2 py-1">
+      <button ref={trigger} type="button" className="flex min-h-10 min-w-0 flex-auto items-center gap-2 rounded-md text-left text-sm font-medium hover:bg-accent active:bg-secondary max-md:min-h-11 pointer-coarse:min-h-11" aria-label={selected.length ? `${label} ${selected.length}` : label} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(value => !value)}>
         <ChevronDown aria-hidden="true" className={`size-4 shrink-0 transition-transform ${open ? "" : "-rotate-90"}`} />
-        {label}{selected.length > 0 && <span className="text-xs text-muted-foreground">{selected.length}</span>}
+        <span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
+        {selected.length > 0 && <span className="text-xs text-muted-foreground">{selected.length}</span>}
       </button>
-      {selected.length > 0 && <Button type="button" variant="ghost" size="sm" onClick={() => setSelected([])}>{t("playbooks.page.selectorBuilder.clear")}</Button>}
+      {selected.length > 0 && <Button type="button" variant="ghost" size="sm" className="ml-auto"
+        aria-label={`${t("playbooks.page.selectorBuilder.clear")}: ${label}`}
+        onClick={() => { trigger.current?.focus(); setSelected([]); }}>{t("playbooks.page.selectorBuilder.clear")}</Button>}
     </div>
     {open && <div id={id} className="flex flex-col gap-2 border-t border-border p-2">
-      <Input value={search} onChange={event => setSearch(event.target.value)} aria-label={`${t("search")}: ${label}`} placeholder={t("search")} />
+      <SearchInput value={search} onValueChange={setSearch} aria-label={`${t("search")}: ${label}`}
+        clearLabel={`${t("clear")}: ${t("search")} · ${label}`} placeholder={t("search")} containerClassName="sm:w-full" />
       {query.isPending && <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p>}
-      {query.isError && <div role="alert" className="flex items-center gap-2 text-sm"><span>{t("unknownError")}</span><Button type="button" variant="outline" size="sm" onClick={() => void query.refetch()}>{t("retry")}</Button></div>}
+      {query.isError && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm"><span>{t("unknownError")}</span><Button type="button" variant="outline" size="sm" onClick={() => void query.refetch()}>{t("retry")}</Button></div>}
       <div className="flex max-h-60 flex-col gap-1 overflow-y-auto">
-        {rows.map(option => <label key={option.id} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 hover:bg-muted">
+        {rows.map(option => <label key={option.id} className="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2 hover:bg-muted max-md:min-h-11 pointer-coarse:min-h-11">
           <Checkbox aria-label={`${facet === "status" ? inventoryResourceStatusLabel(t, option.name) : option.name}: ${option.count == null ? t("playbooks.targetSetPicker.unknownHosts") : t("playbooks.targetSetPicker.hosts", { count: option.count })}`} checked={selected.includes(option.id)} onCheckedChange={() => setSelected(selected.includes(option.id) ? selected.filter(value => value !== option.id) : [...selected, option.id])} />
           <span className="min-w-0 flex-1 break-words text-sm">{facet === "status" ? inventoryResourceStatusLabel(t, option.name) : option.name}</span>
           <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{option.count ?? t("playbooks.targetSetPicker.unknownHosts")}</span>
@@ -115,15 +119,12 @@ export default function TargetSetSelectorBuilder({ model, onChange, focusFacet }
   focusFacet?: SelectorFacet;
 }>) {
   const { t } = useTranslation();
-  const addressId = useId();
   return <div className="flex min-w-0 flex-col gap-2">
     {SELECTOR_FACETS.map(facet => <FacetSection key={`${focusFacet ?? ""}:${facet}`} facet={facet} model={model} onChange={onChange} initiallyOpen={facet === focusFacet} />)}
     <TargetOverrides model={model} onChange={onChange} field="include_target_ids" />
     <TargetOverrides model={model} onChange={onChange} field="exclude_target_ids" />
-    <div className="flex items-center justify-between gap-2 rounded-md border border-border p-3">
-      <div className="min-w-0"><Label htmlFor={addressId}>{t("playbooks.page.selectorBuilder.addressBound")}</Label><p className="text-xs text-muted-foreground">{t("playbooks.page.selectorBuilder.addressBoundHint")}</p></div>
-      <Switch id={addressId} checked={model.addressBound} onCheckedChange={addressBound => onChange({ ...model, addressBound })} />
-    </div>
+    <SwitchRow label={t("playbooks.page.selectorBuilder.addressBound")} description={t("playbooks.page.selectorBuilder.addressBoundHint")}
+      checked={model.addressBound} onCheckedChange={addressBound => onChange({ ...model, addressBound })} />
     {Object.keys(model.passthrough).length > 0 && <details className="min-w-0 rounded-md border border-border p-3 text-sm">
       <summary className="cursor-pointer">{t("playbooks.page.selectorBuilder.additionalConditions")}</summary>
       <pre className="my-2 max-h-48 overflow-auto text-xs">{JSON.stringify(model.passthrough, null, 2)}</pre>

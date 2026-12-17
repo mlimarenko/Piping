@@ -3,6 +3,7 @@ import * as AlertDialogPrimitive from "@radix-ui/react-alert-dialog";
 
 import { cn } from "@/shared/lib/utils";
 import { buttonVariants } from "@/shared/ui-primitives/button";
+import { dialogFrameClass, dialogHeaderClass, dialogOverlayClass } from "./dialog";
 
 const AlertDialog = AlertDialogPrimitive.Root;
 
@@ -13,10 +14,7 @@ const AlertDialogOverlay = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Overlay>
 >(({ className, ...props }, ref) => (
   <AlertDialogPrimitive.Overlay
-    className={cn(
-      "fixed inset-x-0 bottom-0 top-[var(--app-overlay-top)] z-50 bg-black/40 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
-      className,
-    )}
+    className={cn(dialogOverlayClass, className)}
     {...props}
     ref={ref}
   />
@@ -31,13 +29,7 @@ const AlertDialogContent = React.forwardRef<
     <AlertDialogOverlay />
     <AlertDialogPrimitive.Content
       ref={ref}
-      className={cn(
-        // `transform-none`: cancel the Tailwind-v4 + tailwindcss-animate double
-        // translate (-100%) so the native `translate` property centers the
-        // dialog. See dialog.tsx for the full rationale.
-        "surface-modal fixed left-[50%] top-[calc(var(--app-overlay-top)+var(--app-overlay-height)/2)] z-50 grid max-h-[calc(var(--app-overlay-height)-2rem)] w-[calc(100%-2rem)] max-w-lg translate-x-[-50%] translate-y-[-50%] transform-none gap-4 overflow-y-auto rounded-lg p-4 duration-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 sm:p-6",
-        className,
-      )}
+      className={cn(dialogFrameClass, className)}
       {...props}
     />
   </AlertDialogPortal>
@@ -45,14 +37,9 @@ const AlertDialogContent = React.forwardRef<
 AlertDialogContent.displayName = AlertDialogPrimitive.Content.displayName;
 
 const AlertDialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div className={cn("flex flex-col gap-2 text-left", className)} {...props} />
+  <div className={cn(dialogHeaderClass, className)} {...props} />
 );
 AlertDialogHeader.displayName = "AlertDialogHeader";
-
-const AlertDialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:justify-end", className)} {...props} />
-);
-AlertDialogFooter.displayName = "AlertDialogFooter";
 
 const AlertDialogTitle = React.forwardRef<
   React.ElementRef<typeof AlertDialogPrimitive.Title>,
@@ -96,7 +83,6 @@ export {
   AlertDialogOverlay,
   AlertDialogContent,
   AlertDialogHeader,
-  AlertDialogFooter,
   AlertDialogTitle,
   AlertDialogDescription,
   AlertDialogAction,

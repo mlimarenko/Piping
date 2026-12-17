@@ -379,6 +379,7 @@ async fn denied_schedule_save_persists_nothing() -> TestResult {
                 template_id: f.template_id,
                 service_principal_id: None,
                 targets: schedule.targets,
+                outbound_runner: None,
                 overrides: None,
                 name: "denied schedule".into(),
                 cron_expression: "0 3 * * *".into(),
@@ -488,6 +489,7 @@ async fn service_principal_launches_require_exact_delegation_and_live_identity()
             .await?
             .expect("schedule")
             .targets,
+        outbound_runner: None,
         overrides: None,
         name: format!("SP schedule {}", f.schedule_id),
         cron_expression: "0 3 * * *".into(),
@@ -1536,6 +1538,7 @@ async fn resolver_failure_or_mismatched_pair_creates_no_run() -> TestResult {
                         template_id: f.template_id,
                         service_principal_id: None,
                         targets: schedule.targets.clone(),
+                        outbound_runner: None,
                         overrides: None,
                         name: "resolver failure".into(),
                         cron_expression: "0 3 * * *".into(),

@@ -26,6 +26,7 @@ export interface CodeEditorProps {
   "aria-label"?: string;
   /** Marks the editor region as invalid for assistive technology. */
   "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
   /** Programmatic focus/jump request to a 0-based character offset in the document. */
   focusTarget?: { offset: number; token: number } | null;
 }

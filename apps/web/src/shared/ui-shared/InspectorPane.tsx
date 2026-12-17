@@ -25,13 +25,13 @@ export default function InspectorPane({ width, onResize, overlay, mobile = false
     return <Sheet open onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent side={mobile ? "bottom" : "right"} hideClose
         aria-describedby={undefined}
-        onOpenAutoFocus={onOpenAutoFocus ?? (mobile ? event => {
+        onOpenAutoFocus={onOpenAutoFocus ?? (event => {
           event.preventDefault();
           (event.target as HTMLElement).focus();
-        } : undefined)}
+        })}
         onCloseAutoFocus={onCloseAutoFocus ?? (event => event.preventDefault())}
         className={mobile ? "flex h-[85dvh] min-h-0 flex-col gap-0 overflow-hidden p-0" : "flex h-full w-[min(100vw,30rem)] min-h-0 max-w-none flex-col gap-0 overflow-hidden p-0 sm:max-w-none"}>
-        <SheetTitle className="sr-only">{title}</SheetTitle>
+        <SheetTitle asChild><span className="sr-only">{title}</span></SheetTitle>
         {content}
       </SheetContent>
     </Sheet>;

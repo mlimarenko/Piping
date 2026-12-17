@@ -14,4 +14,8 @@ const Label = React.forwardRef<
 ));
 Label.displayName = LabelPrimitive.Root.displayName;
 
+export function RequiredMark() {
+  return <span aria-hidden="true" className="ml-0.5 text-destructive">*</span>;
+}
+
 export { Label };

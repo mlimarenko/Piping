@@ -148,7 +148,6 @@ function PlaybookSecretsEditor({
                       onValueChange={(value) => update(index, { key: value })}
                       placeholder={t("playbooks.page.secrets.selectSecret")}
                       searchPlaceholder={t("search")}
-                      triggerClassName="h-9"
                       selectedLabel={unknownSecret ? row.key : undefined}
                       items={secretItems}
                       emptyText={t("playbooks.page.secrets.noSecrets")}

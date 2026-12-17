@@ -13,9 +13,10 @@ use crate::api::rest::routes::{
     connection_forward, connection_targets, connections, custom_fields, device_fleet, event_rules,
     health, instance_branding, inventory, license, local_inventory_targets, mapping_specs,
     monitoring, netbox_webhooks, object_activity, object_responsibility, openapi as openapi_route,
-    playbooks, provider_registry, providers, proxy_nodes, rum, search, secret_fields, secrets,
-    settings, setup_wizard, sources, sync_conflicts, sync_jobs, sync_pull_schedules,
-    user_api_tokens, user_credential_sets, user_password, webhook_subscriptions, websocket,
+    outbound_runners, playbooks, provider_registry, providers, proxy_nodes, rum, search,
+    secret_fields, secrets, settings, setup_wizard, sources, sync_conflicts, sync_jobs,
+    sync_pull_schedules, user_api_tokens, user_credential_sets, user_password,
+    webhook_subscriptions, websocket,
 };
 use crate::app::AppState;
 use piping_inventory_domain::config::DEFAULT_PROXY_SSH_FILE_TRANSFER_MAX_UPLOAD_BYTES;
@@ -655,6 +656,25 @@ fn admin_operation_routes() -> Router<AppState> {
                 .put(proxy_nodes::update_proxy_node_assignment)
                 .delete(proxy_nodes::delete_proxy_node_assignment),
         )
+        .route(
+            "/api/v1/admin/playbook-runners",
+            get(outbound_runners::list_outbound_runners)
+                .post(outbound_runners::grant_outbound_runner),
+        )
+        .route(
+            "/api/v1/admin/playbook-runners/{id}/rotate",
+            post(outbound_runners::rotate_outbound_runner),
+        )
+        .route(
+            "/api/v1/admin/playbook-runners/{id}/revoke",
+            post(outbound_runners::revoke_outbound_runner),
+        )
+        .route(
+            "/api/v1/admin/ssh-host-key-pins",
+            get(outbound_runners::list_ssh_host_key_pins)
+                .put(outbound_runners::record_ssh_host_key_pin)
+                .delete(outbound_runners::remove_ssh_host_key_pin),
+        )
         .route("/api/v1/audit/events", get(audit::list_audit_events))
         .route("/api/v1/audit/events/{id}", get(audit::get_audit_event))
         .route("/api/v1/audit/targets", get(audit::list_audit_targets))
@@ -764,6 +784,10 @@ fn playbook_routes() -> Router<AppState> {
                 .post(playbooks::create_execution_environment),
         )
         .route(
+            "/api/v1/playbooks/execution-environments/default",
+            get(playbooks::default_execution_environment),
+        )
+        .route(
             "/api/v1/playbooks/execution-environments/{id}",
             get(playbooks::get_execution_environment)
                 .patch(playbooks::update_execution_environment)
@@ -778,6 +802,10 @@ fn playbook_routes() -> Router<AppState> {
             get(playbooks::get_project)
                 .patch(playbooks::update_project)
                 .delete(playbooks::delete_project),
+        )
+        .route(
+            "/api/v1/playbooks/projects/{id}/source-authority",
+            get(playbooks::get_project_source_authority),
         )
         .route(
             "/api/v1/playbooks/projects/{id}/revisions/{revision_id}",
@@ -822,8 +850,24 @@ fn playbook_routes() -> Router<AppState> {
             post(playbooks::launch_approved_job_template),
         )
         .route(
+            "/api/v1/playbooks/managed-launches/preview",
+            post(playbooks::preview_managed_launch),
+        )
+        .route(
+            "/api/v1/playbooks/managed-launches",
+            post(playbooks::confirm_managed_launch),
+        )
+        .route(
+            "/api/v1/playbooks/site-runners",
+            get(outbound_runners::list_selectable_site_runners),
+        )
+        .route(
             "/api/v1/playbooks/job-templates/{id}/run-groups/{group_id}/status",
             get(playbooks::get_owned_run_status),
+        )
+        .route(
+            "/api/v1/playbooks/catalog",
+            get(playbooks::list_playbook_catalog),
         )
         .route(
             "/api/v1/playbooks/catalog/{slug}",
@@ -890,6 +934,10 @@ fn playbook_routes() -> Router<AppState> {
             get(playbooks::get_run_group),
         )
         .route(
+            "/api/v1/playbooks/run-groups/{id}/repeat-draft",
+            get(playbooks::get_repeat_managed_launch_draft),
+        )
+        .route(
             "/api/v1/playbooks/run-groups/{group_id}/events",
             get(playbooks::list_run_group_events).post(playbooks::create_run_group_event),
         )
@@ -928,6 +976,28 @@ fn playbook_routes() -> Router<AppState> {
         .route(
             "/api/v1/playbooks/run-groups/{group_id}/cancel",
             post(playbooks::cancel_run_group),
+        )
+        .route(
+            "/api/v1/playbooks/outbound-runners/{id}/enroll",
+            post(outbound_runners::enroll_outbound_runner),
+        )
+        .route(
+            "/api/v1/playbooks/outbound-runners/{id}/heartbeat",
+            post(outbound_runners::heartbeat_outbound_runner),
+        )
+        .route(
+            "/api/v1/playbooks/outbound-runners/{id}/claim",
+            post(outbound_runners::claim_outbound_work),
+        )
+        .route(
+            "/api/v1/playbooks/outbound-runners/{id}/redeem",
+            post(outbound_runners::redeem_outbound_work),
+        )
+        .route(
+            "/api/v1/playbooks/outbound-runners/{id}/progress",
+            post(outbound_runners::report_outbound_work).layer(DefaultBodyLimit::max(
+                piping_contracts::outbound_runner::ACQUISITION_BODY_LIMIT,
+            )),
         )
 }
 
@@ -1226,6 +1296,14 @@ fn configuration_routes() -> Router<AppState> {
         .route(
             "/api/v1/sync/conflicts/object-link",
             get(sync_conflicts::get_conflict_object_link).layer(map_response(no_store)),
+        )
+        .route(
+            "/api/v1/sync/binding-preparation",
+            get(sync_conflicts::get_binding_preparation).layer(map_response(no_store)),
+        )
+        .route(
+            "/api/v1/sync/bindings/commands",
+            post(sync_conflicts::post_binding_command).layer(map_response(no_store)),
         )
         .route(
             "/api/v1/sync/conflicts/{id}",
@@ -1644,6 +1722,7 @@ fn inventory_dcim_catalog_routes() -> Router<AppState> {
             "/api/v1/inventory/devices/{id}",
             get(inventory::get_device)
                 .put(inventory::update_device)
+                .patch(inventory::append_device_comments)
                 .delete(inventory::delete_device),
         )
         .route(
@@ -1662,6 +1741,7 @@ fn inventory_dcim_catalog_routes() -> Router<AppState> {
             "/api/v1/inventory/virtual_machines/{id}",
             get(inventory::get_virtual_machine)
                 .put(inventory::update_virtual_machine)
+                .patch(inventory::append_virtual_machine_comments)
                 .delete(inventory::delete_virtual_machine),
         )
         .route(
@@ -3104,6 +3184,10 @@ fn provider_sync_routes() -> Router<AppState> {
             post(mapping_specs::bound_preview::preview_bound_selection),
         )
         .route(
+            "/api/v1/sync/mapping-configurations/{id}/prospective-create-preview",
+            post(mapping_specs::bound_preview::preview_prospective_create),
+        )
+        .route(
             "/api/v1/sync/mapping-configurations",
             get(mapping_specs::list_sync_mapping_configurations)
                 .post(mapping_specs::create_sync_mapping_configuration),
@@ -3222,7 +3306,7 @@ fn access_control_routes() -> Router<AppState> {
             get(admin_access_control::get_role_grants),
         )
         .route(
-            "/api/v1/admin/access-control/role-assignments",
+            admin_access_control::bindings_policies::ROLE_ASSIGNMENTS_ROUTE,
             get(admin_access_control::list_role_assignments)
                 .post(admin_access_control::create_role_assignment),
         )

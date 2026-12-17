@@ -4,6 +4,9 @@ use uuid::Uuid;
 
 use crate::errors::AppError;
 use crate::secrets::application::SecretStore;
+use crate::secrets::domain::{
+    ResolvedCredential, ResolvedCredentialRevision, SECRET_KIND_FIELD, SECRET_KIND_NAMED,
+};
 use crate::secrets::infrastructure::crypto::{
     decrypt_secret, encrypt_secret, is_encrypted_secret_envelope,
 };
@@ -61,6 +64,74 @@ impl DbSecretStore {
             .map_err(|e| AppError::Database(format!("Failed to read secret payload: {}", e)))?;
         Self::decode_stored_secret(&encrypted)
     }
+
+    /// Locks the exact stored ciphertext for the caller's transaction. Its
+    /// digest identifies this write, not the plaintext or the binding.
+    /// A clear or a new encrypted value cannot interleave with a protected
+    /// commit, including a write of the same plaintext under a new nonce.
+    async fn lock_ciphertext(
+        connection: &mut PgConnection,
+        secret_id: Uuid,
+        kind: &str,
+        allow_protected: bool,
+    ) -> Result<String, AppError> {
+        let value: Option<String> = sqlx::query_scalar(
+            "SELECT stored.encrypted_value FROM secrets_variable variable
+             JOIN secrets_store stored ON stored.secret_id = variable.id
+              WHERE variable.id = $1 AND variable.kind = $2 AND ($3 OR NOT variable.is_protected)
+              FOR SHARE OF variable, stored NOWAIT",
+        )
+        .bind(secret_id)
+        .bind(kind)
+        .bind(allow_protected)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(crate::errors::classify_sqlx_nowait_error)?;
+        value.ok_or_else(|| AppError::Forbidden("The delegated credential is unavailable".into()))
+    }
+
+    pub async fn resolve_named_value_locked(
+        connection: &mut PgConnection,
+        secret_id: Uuid,
+    ) -> Result<ResolvedCredential, AppError> {
+        let value = Self::lock_ciphertext(connection, secret_id, SECRET_KIND_NAMED, false).await?;
+        let revision = credential_revision_of(&value);
+        Ok(ResolvedCredential::new(
+            secret_id,
+            revision,
+            Self::decode_stored_secret(&value)?,
+        ))
+    }
+
+    pub async fn resolve_named_revision_locked(
+        connection: &mut PgConnection,
+        secret_id: Uuid,
+    ) -> Result<ResolvedCredentialRevision, AppError> {
+        let value = Self::lock_ciphertext(connection, secret_id, SECRET_KIND_NAMED, false).await?;
+        Ok(ResolvedCredentialRevision::new(
+            secret_id,
+            credential_revision_of(&value),
+        ))
+    }
+
+    /// Fetch a field value after its exact delegated binding has been locked.
+    pub async fn resolve_field_value_locked(
+        connection: &mut PgConnection,
+        secret_id: Uuid,
+    ) -> Result<ResolvedCredential, AppError> {
+        let value = Self::lock_ciphertext(connection, secret_id, SECRET_KIND_FIELD, true).await?;
+        Ok(ResolvedCredential::new(
+            secret_id,
+            credential_revision_of(&value),
+            Self::decode_stored_secret(&value)?,
+        ))
+    }
+}
+
+/// One version of the encrypted value; a rewrite with a new nonce is a change.
+pub(super) fn credential_revision_of(encrypted_value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(encrypted_value.as_bytes()))
 }
 
 #[async_trait]

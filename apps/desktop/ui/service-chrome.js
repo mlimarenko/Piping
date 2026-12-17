@@ -144,7 +144,8 @@
 
     const style = document.createElement("style");
     style.id = STYLE_ID;
-    style.textContent = `${window.PipingDesktopControls.tooltipCss}
+    style.textContent = `${window.PipingDesktopControls.themeCss}
+      ${window.PipingDesktopControls.tooltipCss}
       :root[data-piping-native-titlebar="true"] {
         --piping-desktop-native-titlebar-height: ${HEIGHT}px;
       }
@@ -200,9 +201,9 @@
         grid-template-columns: auto minmax(0, 1fr) auto;
         align-items: center;
         overflow: hidden;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
-        background: linear-gradient(180deg, #1b2027 0%, #151920 100%);
-        color: #e5e7eb;
+        border-bottom: 1px solid hsl(var(--border));
+        background: hsl(var(--card));
+        color: hsl(var(--foreground));
         font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         line-height: 1;
         user-select: none;
@@ -236,7 +237,7 @@
         align-items: center;
         justify-content: center;
         border: 0;
-        border-right: 1px solid rgba(148, 163, 184, 0.12);
+        border-right: 1px solid hsl(var(--border));
         border-radius: 0;
         background: transparent;
         color: inherit;
@@ -244,7 +245,7 @@
       }
 
       #${BAR_ID} .piping-desktop-native-titlebar-menu:hover {
-        background: rgba(148, 163, 184, 0.12);
+        background: hsl(var(--accent-hover));
       }
 
       #${BAR_ID} .piping-desktop-native-titlebar-title {
@@ -253,7 +254,7 @@
         align-items: center;
         gap: 7px;
         padding: 0 10px;
-        color: #f8fafc;
+        color: hsl(var(--foreground));
         font-size: 12px;
         font-weight: 700;
         letter-spacing: 0;
@@ -264,7 +265,7 @@
         background: transparent;
         border: 0;
         cursor: pointer;
-        color: #97a3b5;
+        color: hsl(var(--muted-foreground));
         font-size: 11px;
         font-weight: 500;
       }
@@ -279,7 +280,7 @@
         height: 100%;
         display: flex;
         align-items: center;
-        border-left: 1px solid rgba(148, 163, 184, 0.12);
+        border-left: 1px solid hsl(var(--border));
       }
 
       #${BAR_ID} .piping-desktop-native-titlebar-control {
@@ -291,20 +292,20 @@
         border: 0;
         border-radius: 0;
         background: transparent;
-        color: #dbe5f3;
+        color: hsl(var(--foreground));
         font-size: 13px;
         line-height: 1;
         cursor: pointer;
       }
 
       #${BAR_ID} .piping-desktop-native-titlebar-control:hover {
-        background: rgba(148, 163, 184, 0.12);
-        color: #ffffff;
+        background: hsl(var(--accent-hover));
+        color: hsl(var(--foreground));
       }
 
       #${BAR_ID} .piping-desktop-native-titlebar-control-close:hover {
-        background: #ef4444;
-        color: #ffffff;
+        background: hsl(var(--destructive));
+        color: hsl(var(--destructive-foreground));
       }
 
       #${RESIZE_HANDLES_ID} {

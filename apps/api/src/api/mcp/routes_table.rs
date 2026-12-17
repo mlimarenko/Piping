@@ -1371,6 +1371,23 @@ pub(super) const STATIC_MCP_REST_ENDPOINTS: &[StaticMcpRestEndpoint] = &[
         rbac_precheck: McpRestRbacPrecheck::Direct,
     },
     StaticMcpRestEndpoint {
+        operation_id: "playbooks.projects.source_authority",
+        title: "Get project source authority",
+        description: "Read the non-secret credential authority projection for a Git project's HTTPS source.",
+        method: "GET",
+        path_template: "/api/v1/playbooks/projects/{id}/source-authority",
+        action: "read",
+        resource_type: "playbook_project",
+        resource_id_source: ResourceIdSource::PathParam {
+            key: "id",
+            prefix: "playbook_project:",
+        },
+        static_resource_id: None,
+        authority: McpEndpointAuthority::TokenScope,
+        additional_scope: None,
+        rbac_precheck: McpRestRbacPrecheck::Direct,
+    },
+    StaticMcpRestEndpoint {
         operation_id: "playbooks.projects.update",
         title: "Update playbook project",
         description: "Update one playbook project's identity and SCM settings; project files are managed separately.",
@@ -4443,7 +4460,7 @@ pub(super) const STATIC_MCP_REST_ENDPOINTS: &[StaticMcpRestEndpoint] = &[
     StaticMcpRestEndpoint {
         operation_id: "providers.create_mapping_configuration_version",
         title: "Create a new version of a mapping configuration",
-        description: "Adds a version; the existing versions are kept.",
+        description: "Create a new version from an explicit expected_version base; the existing versions are kept.",
         method: "POST",
         path_template: "/api/v1/providers/{id}/mapping-configurations/{logical_id}/versions",
         action: "update",
@@ -4954,6 +4971,23 @@ pub(super) const STATIC_MCP_REST_ENDPOINTS: &[StaticMcpRestEndpoint] = &[
         authority: McpEndpointAuthority::TokenScope,
         additional_scope: None,
         rbac_precheck: McpRestRbacPrecheck::Direct,
+    },
+    StaticMcpRestEndpoint {
+        operation_id: "inventory.append_device_comments",
+        title: "Append one comment segment to a device",
+        description: "Append one comment segment to a visible device with Inventory Read and Update access. No other fields are written.",
+        method: "PATCH",
+        path_template: "/api/v1/inventory/devices/{id}",
+        action: "update",
+        resource_type: "inventory",
+        resource_id_source: ResourceIdSource::PathParamUuid {
+            key: "id",
+            prefix: "inventory:",
+        },
+        static_resource_id: None,
+        authority: McpEndpointAuthority::TokenScope,
+        additional_scope: Some(("read", "inventory")),
+        rbac_precheck: McpRestRbacPrecheck::RestOwner,
     },
     StaticMcpRestEndpoint {
         operation_id: "inventory.list_inventory_fhrp_group_assignments",
@@ -6085,6 +6119,23 @@ pub(super) const STATIC_MCP_REST_ENDPOINTS: &[StaticMcpRestEndpoint] = &[
         rbac_precheck: McpRestRbacPrecheck::Direct,
     },
     StaticMcpRestEndpoint {
+        operation_id: "inventory.append_virtual_machine_comments",
+        title: "Append one comment segment to a virtual machine",
+        description: "Append one comment segment to a visible virtual machine with Inventory Read and Update access. No other fields are written.",
+        method: "PATCH",
+        path_template: "/api/v1/inventory/virtual_machines/{id}",
+        action: "update",
+        resource_type: "inventory",
+        resource_id_source: ResourceIdSource::PathParamUuid {
+            key: "id",
+            prefix: "inventory:",
+        },
+        static_resource_id: None,
+        authority: McpEndpointAuthority::TokenScope,
+        additional_scope: Some(("read", "inventory")),
+        rbac_precheck: McpRestRbacPrecheck::RestOwner,
+    },
+    StaticMcpRestEndpoint {
         operation_id: "inventory.list_vlan_translation_policies",
         title: "List vlan translation policies",
         description: "List vlan translation policies through the inventory REST API.",
@@ -6819,6 +6870,52 @@ mod tests {
         assert!(!endpoint_token_scope_allows(&write_only, &endpoint, None));
     }
 
+    #[test]
+    fn host_comment_append_requires_read_and_update_of_the_same_inventory_row() {
+        let target = format!("inventory:{}", uuid::Uuid::nil());
+        let other = format!("inventory:{}", uuid::Uuid::now_v7());
+        let scope = |action: &str, resource_pattern: &str| ApiTokenScopeContext {
+            action: action.to_owned(),
+            resource_type: "inventory".to_owned(),
+            resource_pattern: resource_pattern.to_owned(),
+        };
+        let paired = context_with_scopes(vec![scope("read", &target), scope("update", &target)]);
+        let split = context_with_scopes(vec![scope("read", &other), scope("update", &target)]);
+
+        for operation in [
+            "inventory.append_device_comments",
+            "inventory.append_virtual_machine_comments",
+        ] {
+            let endpoint = mcp_rest_endpoint_for_operation_id(operation)
+                .unwrap_or_else(|| panic!("missing endpoint {operation}"));
+            assert!(matches!(
+                endpoint.resource_id_source,
+                ResourceIdSource::PathParamUuid {
+                    key: "id",
+                    prefix: "inventory:"
+                }
+            ));
+            assert!(endpoint.static_resource_id.is_none());
+            assert_eq!(endpoint.rbac_precheck, McpRestRbacPrecheck::RestOwner);
+            assert!(scoped_rest_endpoint_visible(&paired, &endpoint));
+            assert!(endpoint_token_scope_allows(
+                &paired,
+                &endpoint,
+                Some(&target)
+            ));
+            assert!(!endpoint_token_scope_allows(
+                &paired,
+                &endpoint,
+                Some(&other)
+            ));
+            assert!(!endpoint_token_scope_allows(
+                &split,
+                &endpoint,
+                Some(&target)
+            ));
+        }
+    }
+
     /// Both credential-resolution routes resolve connect-time secrets for one
     /// target, so the catalog and the call gate must require the same compound
     /// grant the REST handlers enforce — not one method-wide read or secret.
@@ -7269,6 +7366,16 @@ mod tests {
         assert!(!full_scope_paths.contains("/api/v1/auth/login"));
         assert!(!full_scope_paths.contains("/api/v1/webhooks/netbox/{provider_id}"));
         assert!(!full_scope_paths.contains("/api/v1/monitoring/sd"));
+        for path in [
+            "/api/v1/playbooks/managed-launches",
+            "/api/v1/playbooks/managed-launches/preview",
+        ] {
+            assert!(!openapi_rest_path_is_mcp_exposed("post", path));
+            assert!(!full_scope_paths.contains(path));
+        }
+        let repeat_draft = "/api/v1/playbooks/run-groups/{id}/repeat-draft";
+        assert!(!openapi_rest_path_is_mcp_exposed("get", repeat_draft));
+        assert!(!full_scope_paths.contains(repeat_draft));
     }
 
     /// Machine identities are not a PAT surface.

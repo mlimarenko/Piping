@@ -9,7 +9,7 @@ import SurfaceCard, { SurfaceCardContent } from "@/shared/ui-shared/SurfaceCard"
 import PageState from "@/shared/ui-shared/PageState";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import { Loader2, Play, RefreshCw, Save } from "lucide-react";
@@ -82,10 +82,9 @@ const SsoConfigEditor = ({
   return (
     <>
       <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
-        <div className="sm:col-span-2 flex items-center justify-between">
-          <label htmlFor={`${fieldId}-enabled`} className="text-sm font-medium">{t("accessControl.sso.enabled")}</label>
-          <Switch
-            id={`${fieldId}-enabled`}
+        <div className="sm:col-span-2">
+          <SwitchRow
+            label={t("accessControl.sso.enabled")}
             checked={form.enabled}
             disabled={readOnly}
             onCheckedChange={(v) => setField("enabled", v)}

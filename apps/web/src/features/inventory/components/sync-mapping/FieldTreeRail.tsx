@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Plus,
-  Layers,
   ArrowLeftRight,
   ArrowRight,
   AlertTriangle,
@@ -312,37 +311,10 @@ const TreeContent = ({
     }
   }, [flatItems, focusedKey]);
 
-  if (entityMappings.length === 0) {
-    return (
-      <div className="flex-1 flex flex-col">
-        <h3 className="px-3 py-2 border-b border-border text-sm font-semibold text-foreground">
-          {t("sync.mapping.entitiesLabel", "Entities")}
-        </h3>
-        <div className="flex-1 flex w-full flex-col items-center justify-center gap-3 p-4 text-center">
-          <Layers className="size-9 text-muted-foreground" />
-          <p className="mx-auto max-w-xs text-xs text-muted-foreground text-balance">
-            {t("sync.mapping.noEntitiesYet", "No entities mapped yet.")}
-          </p>
-          {!readonly && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-9 text-sm gap-1"
-              onClick={onAddEntity}
-            >
-              <Plus className="h-3 w-3" />
-              {t("sync.mapping.addEntity", "Add entity")}
-            </Button>
-          )}
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
       {/* Rail header */}
-      <div className="px-3 py-2 border-b border-border flex items-center justify-between shrink-0">
+      <div className="flex shrink-0 flex-wrap items-center justify-between border-b border-border px-3 py-2 max-md:min-h-[60px] max-md:pr-[60px]">
         <h3 className="text-sm font-semibold text-foreground">
           {t("sync.mapping.entitiesLabel", "Entities")}
         </h3>
@@ -350,7 +322,7 @@ const TreeContent = ({
           <Button
             variant="ghost"
             size="icon"
-            className="size-8"
+            className="size-8 max-md:size-[44px] pointer-coarse:size-[44px]"
             onClick={onAddEntity}
             aria-label={t("sync.mapping.addEntity", "Add entity")}
           >
@@ -567,7 +539,7 @@ const FieldTreeRail = ({
           </SheetTrigger>
           <SheetContent side="left" className="w-[280px] p-0 flex flex-col">
             <SheetTitle className="sr-only">{t("sync.mapping.fieldTreeLabel", "Entity and field tree")}</SheetTitle>
-            <SheetDescription className="sr-only">{t("sync.mapping.selectFieldToBegin", "Select a field to configure its mapping.")}</SheetDescription>
+            <SheetDescription className="sr-only">{t(readonly ? "sync.mapping.inspectFieldHint" : "sync.mapping.selectFieldToBegin")}</SheetDescription>
             <TreeContent {...treeProps} onSelectField={handleSelectField} />
           </SheetContent>
         </Sheet>

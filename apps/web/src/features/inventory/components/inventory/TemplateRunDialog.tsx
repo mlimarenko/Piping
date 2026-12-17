@@ -5,10 +5,10 @@ import { AlertTriangle, Check, ChevronLeft, ChevronRight, Eye, Play, Loader2, Va
 
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
-import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Textarea } from "@/shared/ui-primitives/textarea";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
 import EntityPicker, { type EntityPickerOption } from "@/shared/forms/EntityPicker";
@@ -43,6 +43,7 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   template: InventoryTemplate | null;
   onRun: (variables: Record<string, unknown>) => Promise<unknown> | void;
+  onCloseAutoFocus?: () => void;
 }
 
 type Stage = "variables" | "preview";
@@ -53,7 +54,7 @@ const textValue = (value: unknown): string => typeof value === "string" ? value 
 const uniqueEntities = (entities: Array<InventoryEntityKey | null | undefined>): InventoryEntityKey[] =>
   Array.from(new Set(entities.filter((entity): entity is InventoryEntityKey => Boolean(entity))));
 
-const TemplateRunDialog = ({ open, onOpenChange, template, onRun }: Props) => {
+const TemplateRunDialog = ({ open, onOpenChange, template, onRun, onCloseAutoFocus }: Props) => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { can } = usePermissions();
@@ -537,7 +538,12 @@ const TemplateRunDialog = ({ open, onOpenChange, template, onRun }: Props) => {
       {(!createTarget || !open) && <Dialog open={open} onOpenChange={(next) => { if (!submittingRef.current) onOpenChange(next); }}>
         <DialogContent className="surface sm:max-w-2xl max-h-[85dvh] overflow-hidden flex flex-col gap-0 p-0 sm:p-0"
           onCloseAutoFocus={(event) => {
-            if (createOriginRef.current) event.preventDefault();
+            if (createOriginRef.current) {
+              event.preventDefault();
+            } else if (onCloseAutoFocus) {
+              event.preventDefault();
+              onCloseAutoFocus();
+            }
           }}
           onOpenAutoFocus={(event) => {
             const origin = createOriginRef.current;

@@ -10,6 +10,7 @@ import sys
 import threading
 
 NEEDS_INPUT = 78
+DEPENDENCY_INSTALL_FAILED = 79
 PROMPTS = {"-k", "-K", "-J", "--ask-pass", "--ask-become-pass", "--ask-vault-password", "--ask-vault-pass", "--step"}
 EOF_ERRORS = (b"EOFError: EOF when reading a line", b"EOF when reading a line", b"input stream is not interactive")
 
@@ -307,6 +308,11 @@ def main():
     entries = effective_config(env, project, bool(requirements or args.record_ssh_config))
     config = {}
     if entries is not None:
+        color = {entry.get("name"): entry for entry in entries if isinstance(entry, dict)}
+        force_color = color.get("ANSIBLE_FORCE_COLOR", {})
+        no_color = color.get("ANSIBLE_NOCOLOR", {})
+        if force_color.get("origin") == "default" and no_color.get("value") is False:
+            env["ANSIBLE_FORCE_COLOR"] = "true"
         if args.record_ssh_config:
             transports = [entry for entry in entries
                           if isinstance(entry, dict) and entry.get("name") == "DEFAULT_TRANSPORT"]
@@ -336,9 +342,12 @@ def main():
             else:
                 destination.mkdir(parents=True, exist_ok=True)
                 command = ["ansible-galaxy", kind, "install", "-r", str(requirement), "-p", str(destination)]
-            code = execute(command, env, project)
+            try:
+                code = execute(command, env, project)
+            except OSError:
+                return DEPENDENCY_INSTALL_FAILED
             if code:
-                return code
+                return DEPENDENCY_INSTALL_FAILED
     # Structured notifications ride on the effective configuration instead of
     # replacing it. A dump that is optional and unavailable leaves the job
     # unchanged and its structured data unreported.
@@ -348,7 +357,8 @@ def main():
     code = execute(["ansible-playbook", *argv], env, project)
     if notify:
         seal_spool()
-    return code
+    # Reserve the dependency status for failures before ansible-playbook runs.
+    return 1 if code == DEPENDENCY_INSTALL_FAILED else code
 
 
 if __name__ == "__main__":

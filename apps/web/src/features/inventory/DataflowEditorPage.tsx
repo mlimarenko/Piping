@@ -1,27 +1,29 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { useDataflowEditorAccess, useDataflowEditorForm } from "./useDataflowEditorForm";
+import DataflowEditorSuspended from "./DataflowEditorSuspended";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageState from "@/shared/ui-shared/PageState";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Label } from "@/shared/ui-primitives/label";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/shared/ui-primitives/select";
-import { Button } from "@/shared/ui-primitives/button";
 import FormSection from "@/shared/ui-shared/FormSection";
-import FormField from "@/shared/ui-shared/FormField";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import DataflowCatalogSelect from "./DataflowCatalogSelect";
 import DataflowEndpointListEditor, { DATAFLOW_SIDE_LIMIT } from "./DataflowEndpointListEditor";
 import DataflowCatalogMetadataFields from "./DataflowCatalogMetadataFields";
-import type { EntityCustomFieldsHandle } from "./components/custom-fields/EntityCustomFieldsSection";
 import { customFieldDataRecord } from "./components/custom-fields/entityCustomFieldDraft";
 import { createDataflow, getDataflow, updateDataflow } from "./dataflows-api";
-import type { Dataflow, DataflowCreate, DataflowEndpoint, DataflowEndpointResponse, DataflowTransport } from "./dataflows-api";
+import type { Dataflow, DataflowCreate, DataflowEndpoint, DataflowTransport } from "./dataflows-api";
 import { listApplications, listDataflowGroups } from "./dataflowCatalog-api";
-import { dataflowEndpointError } from "./dataflowEndpoints";
+import { dataflowEndpointError, dataflowEndpointInput } from "./dataflowEndpoints";
 import { parseDataflowIcmpTypes, parseDataflowPorts } from "./dataflowPorts";
 
 const TRANSPORTS: DataflowTransport[] = ["any", "tcp", "udp", "tcp_udp", "sctp", "icmp", "icmpv6"];
@@ -40,16 +42,6 @@ function blankDraft(): DataflowCreate {
   };
 }
 
-function inputEndpoint(endpoint: DataflowEndpointResponse): DataflowEndpoint {
-  return {
-    object_type: endpoint.object_type,
-    object_id: endpoint.object_id,
-    address_mode: endpoint.address_mode ?? "default",
-    ipaddresses: [...endpoint.ipaddresses],
-    ...(endpoint.object_type === "extras.tag" ? { tag_object_type: endpoint.tag_object_type } : {}),
-  };
-}
-
 function transportLabel(t: ReturnType<typeof useTranslation>["t"], transport: DataflowTransport): string {
   if (transport === "any") return t("dataflows.anyTransport");
   if (transport === "tcp_udp") return t("dataflows.transportTcpUdp");
@@ -58,55 +50,29 @@ function transportLabel(t: ReturnType<typeof useTranslation>["t"], transport: Da
   return transport.toUpperCase();
 }
 
-function ValueInput({ label, mode, onMode, value, onValue, hint, error, disabled }: Readonly<{
+function ValueInput({ label, mode, onMode, value, onValue, icmp = false, invalid, disabled }: Readonly<{
   label: string; mode: ValueMode; onMode: (mode: ValueMode) => void; value: string; onValue: (value: string) => void;
-  hint: string; error?: string; disabled: boolean;
+  icmp?: boolean; invalid: boolean; disabled: boolean;
 }>) {
   const { t } = useTranslation();
-  const inputId = useId();
-  const hintId = `${inputId}-hint`;
-  const errorId = `${inputId}-error`;
-  return <FormField label={label}>
+  return <FormField label={label} help={mode === "selected" && t(icmp ? "dataflows.icmpHint" : "dataflows.portsHint")}
+    error={invalid && t(icmp ? "dataflows.icmpError" : "dataflows.portsError")}>
     <Select value={mode} onValueChange={next => { onMode(next as ValueMode); onValue(""); }} disabled={disabled}>
-      <SelectTrigger aria-label={t("dataflows.valueMode", { label, defaultValue: "{{label}} mode" })}><SelectValue /></SelectTrigger>
-      <SelectContent><SelectItem value="any">{t("dataflows.anyPorts")}</SelectItem><SelectItem value="selected">{t("dataflows.specificPorts")}</SelectItem></SelectContent>
-    </Select>
-    {mode === "selected" && <>
-      <Input aria-label={label} inputMode="numeric" value={value} placeholder="443, 8443" disabled={disabled}
-        aria-invalid={!!error} aria-describedby={`${hintId} ${errorId}`} onChange={event => onValue(event.target.value)} />
-      <p id={hintId} className="text-xs text-muted-foreground">{hint}</p>
-      <p id={errorId} role={error ? "alert" : undefined} className="text-xs text-destructive">{error}</p>
-    </>}
-  </FormField>;
-}
-
-function IcmpInput({ mode, onMode, value, onValue, error, disabled }: Readonly<{
-  mode: ValueMode; onMode: (mode: ValueMode) => void; value: string; onValue: (value: string) => void; error?: string; disabled: boolean;
-}>) {
-  const { t } = useTranslation();
-  const inputId = useId();
-  const hintId = `${inputId}-hint`;
-  const errorId = `${inputId}-error`;
-  return <FormField label={t("dataflows.icmpTypes")}>
-    <Select value={mode} onValueChange={next => { onMode(next as ValueMode); onValue(""); }} disabled={disabled}>
-      <SelectTrigger aria-label={t("dataflows.icmpTypesMode", { defaultValue: "ICMP types mode" })}><SelectValue /></SelectTrigger>
+      <SelectTrigger wrap aria-label={icmp ? t("dataflows.icmpTypesMode") : t("dataflows.valueMode", { label })}><SelectValue /></SelectTrigger>
       <SelectContent>
-        <SelectItem value="any">{t("dataflows.anyIcmpTypes", { defaultValue: "Any ICMP types" })}</SelectItem>
-        <SelectItem value="selected">{t("dataflows.specificIcmpTypes", { defaultValue: "Selected ICMP types" })}</SelectItem>
+        <SelectItem value="any">{t(icmp ? "dataflows.anyIcmpTypes" : "dataflows.anyPorts")}</SelectItem>
+        <SelectItem value="selected">{t(icmp ? "dataflows.specificIcmpTypes" : "dataflows.specificPorts")}</SelectItem>
       </SelectContent>
     </Select>
-    {mode === "selected" && <>
-      <Input aria-label={t("dataflows.icmpTypes")} inputMode="numeric" value={value} placeholder="0, 3, 8" disabled={disabled}
-        aria-invalid={!!error} aria-describedby={`${hintId} ${errorId}`} onChange={event => onValue(event.target.value)} />
-      <p id={hintId} className="text-xs text-muted-foreground">{t("dataflows.icmpHint")}</p>
-      <p id={errorId} role={error ? "alert" : undefined} className="text-xs text-destructive">{error}</p>
-    </>}
+    {mode === "selected" && <FormFieldControl>
+      <Input aria-label={label} value={value} placeholder={icmp ? "0, 3, 8" : "443, 8000-8005"} disabled={disabled}
+        onChange={event => onValue(event.target.value)} />
+    </FormFieldControl>}
   </FormField>;
 }
 
-function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom?: Dataflow }>) {
+function DataflowForm({ flow, cloneFrom, retry }: Readonly<{ flow?: Dataflow; cloneFrom?: Dataflow; retry?: () => void }>) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
   const qc = useQueryClient();
   const { can } = usePermissions();
   const allowed = can(cloneFrom ? "CREATE" : flow ? "UPDATE" : "CREATE", "INVENTORY");
@@ -127,15 +93,15 @@ function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom
     tenant_id: cloneFrom.tenant_id ?? null,
     tags: [...(cloneFrom.tags ?? [])],
     custom_field_data: customFieldDataRecord(cloneFrom.custom_field_data),
-    sources: cloneFrom.sources.map(inputEndpoint),
-    destinations: cloneFrom.destinations.map(inputEndpoint),
+    sources: cloneFrom.sources.map(dataflowEndpointInput),
+    destinations: cloneFrom.destinations.map(dataflowEndpointInput),
   } : flow ? {
     name: flow.name, description: flow.description ?? "", comments: flow.comments ?? "", status: flow.status, transport: flow.transport,
     destination_ports: flow.destination_ports ?? null, source_ports: flow.source_ports ?? null, icmp_types: flow.icmp_types ?? null,
     allow_cross_vrf: flow.allow_cross_vrf, application_id: flow.application_id ?? null, group_id: flow.group_id ?? null,
     owner_id: flow.owner_id ?? null, tenant_id: flow.tenant_id ?? null, tags: [...(flow.tags ?? [])],
     custom_field_data: customFieldDataRecord(flow.custom_field_data),
-    sources: flow.sources.map(inputEndpoint), destinations: flow.destinations.map(inputEndpoint),
+    sources: flow.sources.map(dataflowEndpointInput), destinations: flow.destinations.map(dataflowEndpointInput),
   } : blankDraft();
   const initialDestinationMode: ValueMode = initial.destination_ports?.length ? "selected" : "any";
   const initialSourceMode: ValueMode = initial.source_ports?.length ? "selected" : "any";
@@ -147,163 +113,132 @@ function DataflowForm({ flow, cloneFrom }: Readonly<{ flow?: Dataflow; cloneFrom
   const [sourcePorts, setSourcePorts] = useState(initial.source_ports?.join(", ") ?? "");
   const [icmpMode, setIcmpMode] = useState<ValueMode>(initialIcmpMode);
   const [icmpTypes, setIcmpTypes] = useState(initial.icmp_types?.join(", ") ?? "");
-  const [errors, setErrors] = useState<Record<string, string>>({});
-  const formRef = useRef<HTMLFormElement>(null);
-  const customFields = useRef<EntityCustomFieldsHandle | null>(null);
-  useEffect(() => {
-    if (Object.keys(errors).length) {
-      const invalidDescription = formRef.current?.querySelector<HTMLTextAreaElement>('#flow-description[aria-invalid="true"]');
-      if (invalidDescription) invalidDescription.closest("details")!.open = true;
-      formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"], [data-endpoint-invalid="true"][tabindex], [data-endpoint-invalid="true"] [role="combobox"]')?.focus();
-    }
-  }, [errors]);
+  const portsAllowed = draft.transport !== "icmp" && draft.transport !== "icmpv6";
+  const icmpAllowed = !portsAllowed;
+  const destination_ports = portsAllowed && destinationMode === "selected" ? parseDataflowPorts(destinationPorts) : null;
+  const source_ports = portsAllowed && sourceMode === "selected" ? parseDataflowPorts(sourcePorts) : null;
+  const icmp_types = icmpAllowed && icmpMode === "selected" ? parseDataflowIcmpTypes(icmpTypes) : null;
+  const invalid = {
+    name: new TextEncoder().encode(draft.name?.trim() ?? "").length > 200,
+    description: new TextEncoder().encode(draft.description ?? "").length > 4000,
+    ports: portsAllowed && destinationMode === "selected" && !destination_ports,
+    sourcePorts: portsAllowed && sourceMode === "selected" && !source_ports,
+    icmp: icmpAllowed && icmpMode === "selected" && !icmp_types,
+  };
+  const access = useDataflowEditorAccess("flows");
+  const { readable, accessError, navigation, onSaved } = access;
   const mutation = useApiMutation({
     mutationFn: (body: DataflowCreate) => flow && !cloneFrom ? updateDataflow(flow.id, body) : createDataflow(body),
     onSuccess: async () => {
       await qc.invalidateQueries({ queryKey: ["inventory", "dataflows"] });
       qc.removeQueries({ queryKey: ["inventory", "dataflow-policy"] });
-      await navigate("/inventory/dataflows");
+      await onSaved();
     },
   });
-  const applications = useQuery({ queryKey: ["inventory", "applications", "options"], queryFn: () => listApplications(), staleTime: 60_000 });
-  const groups = useQuery({ queryKey: ["inventory", "dataflow-groups", "options"], queryFn: () => listDataflowGroups(), staleTime: 60_000 });
-  const portsAllowed = draft.transport !== "icmp" && draft.transport !== "icmpv6";
-  const icmpAllowed = !portsAllowed;
-  const save = () => {
+  const { form, trigger, showErrors, customDirty, customFieldProps } = useDataflowEditorForm(access, buildFields => {
     if (!allowed || mutation.isPending) return;
-    const next: Record<string, string> = {};
-    if (new TextEncoder().encode(draft.name?.trim() ?? "").length > 200) next.name = t("dataflows.nameError");
-    if (new TextEncoder().encode(draft.description ?? "").length > 4000) next.description = t("dataflows.descriptionError");
-    for (const side of ["sources", "destinations"] as const) {
-      if (!draft[side].length) next[side] = t("dataflows.endpointRequired");
-      else if (draft[side].length > DATAFLOW_SIDE_LIMIT) next[side] = t("dataflows.sideLimit");
-      else {
-        const endpointError = draft[side].map(dataflowEndpointError).find(Boolean);
-        if (endpointError) next[side] = t(endpointError);
-      }
-    }
-    const destination_ports = !portsAllowed ? null : destinationMode === "any" ? null : parseDataflowPorts(destinationPorts);
-    const source_ports = !portsAllowed ? null : sourceMode === "any" ? null : parseDataflowPorts(sourcePorts);
-    const icmp_types = !icmpAllowed || icmpMode === "any" ? null : parseDataflowIcmpTypes(icmpTypes);
-    if (portsAllowed && destinationMode === "selected" && !destination_ports) next.ports = t("dataflows.portsError");
-    if (portsAllowed && sourceMode === "selected" && !source_ports) next.sourcePorts = t("dataflows.portsError");
-    if (icmpAllowed && icmpMode === "selected" && !icmp_types) next.icmp = t("dataflows.icmpError");
-    let custom_field_data = customFieldDataRecord(draft.custom_field_data);
-    try {
-      custom_field_data = customFields.current?.buildPayload() ?? custom_field_data;
-    } catch {
-      next.custom = t("customFields.entity.definitionsUnavailable");
-    }
-    setErrors(next);
-    if (Object.keys(next).length) return;
+    if (Object.values(invalid).some(Boolean) || [draft.sources, draft.destinations].some(side =>
+      !side.length || side.length > DATAFLOW_SIDE_LIMIT || side.some(dataflowEndpointError))) return false;
+    const { custom_field_data, ...body } = draft;
     mutation.mutate({
-      ...draft,
+      ...body,
       name: draft.name?.trim() || undefined,
       destination_ports,
       source_ports,
       icmp_types,
-      sources: draft.sources,
-      destinations: draft.destinations,
-      custom_field_data,
+      ...buildFields(custom_field_data),
     });
-  };
-  const dirty = JSON.stringify(draft) !== JSON.stringify(initial)
+  });
+  const applications = useQuery({ queryKey: ["inventory", "applications", "options"], queryFn: () => listApplications(), enabled: readable, staleTime: 60_000 });
+  const groups = useQuery({ queryKey: ["inventory", "dataflow-groups", "options"], queryFn: () => listDataflowGroups(), enabled: readable, staleTime: 60_000 });
+  const dirty = customDirty || JSON.stringify(draft) !== JSON.stringify(initial)
     || destinationMode !== initialDestinationMode || destinationPorts !== (initial.destination_ports?.join(", ") ?? "")
     || sourceMode !== initialSourceMode || sourcePorts !== (initial.source_ports?.join(", ") ?? "")
     || icmpMode !== initialIcmpMode || icmpTypes !== (initial.icmp_types?.join(", ") ?? "");
+  if (retry || accessError || ((flow || cloneFrom) && !readable)) return <DataflowEditorSuspended access={access} dirty={dirty} retry={retry} title={t("dataflows.catalogFlows")} />;
   return <EntityEditorPage scope="routed" title={flow ? t("dataflows.editTitle", { name: flow.name }) : t("dataflows.newTitle")}
-    description={t("dataflows.editorHint")} onBack={() => void navigate("/inventory/dataflows")} backLabel={t("dataflows.back")}
-    dirty={dirty && !mutation.isSuccess} dirtyMessage={t("editor.unsavedChanges")} onSave={allowed ? save : undefined}
+    description={t("dataflows.editorHint")} {...navigation}
+    dirty={dirty && !mutation.isSuccess} dirtyMessage={t("editor.unsavedChanges")} saveFormId={allowed ? form.id : undefined}
     saveLabel={t(flow ? "saveChanges" : "create")} cancelLabel={t("cancel")} saving={mutation.isPending}
-    error={mutation.isError ? <p role="alert" className="text-destructive">{t("dataflows.saveFailed")}</p> : undefined}>
-    <form ref={formRef} className="flex min-w-0 flex-col gap-4" onSubmit={event => { event.preventDefault(); save(); }} noValidate>
+    error={mutation.isError && <SubmissionAlert trigger={trigger}>{t("dataflows.saveFailed")}</SubmissionAlert>}>
+    <form {...form} className="flex min-w-0 flex-col gap-4">
       <FormSection title={t("dataflows.endpointsSection")} contentClassName="grid min-w-0 gap-6 @2xl:grid-cols-2">
-        <div className="min-w-0" data-endpoint-invalid={!!errors.sources}>
-          <DataflowEndpointListEditor label={t("dataflows.sources")} rowLabel={t("dataflows.source")} addLabel={t("dataflows.addSource")}
-            value={draft.sources} onChange={sources => { setDraft({ ...draft, sources }); setErrors(current => { if (!current.sources) return current; const next = { ...current }; delete next.sources; return next; }); }} disabled={!allowed || mutation.isPending} showErrors={!!errors.sources} />
-        </div>
-        <div className="min-w-0" data-endpoint-invalid={!!errors.destinations}>
-          <DataflowEndpointListEditor label={t("dataflows.destinations")} rowLabel={t("dataflows.destination")} addLabel={t("dataflows.addDestination")}
-            value={draft.destinations} onChange={destinations => { setDraft({ ...draft, destinations }); setErrors(current => { if (!current.destinations) return current; const next = { ...current }; delete next.destinations; return next; }); }} disabled={!allowed || mutation.isPending} showErrors={!!errors.destinations} />
-        </div>
+        <DataflowEndpointListEditor label={t("dataflows.sources")} rowLabel={t("dataflows.source")} addLabel={t("dataflows.addSource")}
+          value={draft.sources} onChange={sources => setDraft({ ...draft, sources })} disabled={!allowed || mutation.isPending} showErrors={showErrors} />
+        <DataflowEndpointListEditor label={t("dataflows.destinations")} rowLabel={t("dataflows.destination")} addLabel={t("dataflows.addDestination")}
+          value={draft.destinations} onChange={destinations => setDraft({ ...draft, destinations })} disabled={!allowed || mutation.isPending} showErrors={showErrors} />
         <details className="@2xl:col-span-2 text-xs text-muted-foreground"><summary>{t("dataflows.addressHelp")}</summary><p className="pt-2">{t("dataflows.addressHint")}</p></details>
       </FormSection>
       <FormSection title={t("dataflows.trafficSection")} fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
         <FormField label={t("dataflows.transport")}>
           <Select value={draft.transport ?? "any"} onValueChange={transport => setDraft({ ...draft, transport: transport as DataflowTransport })} disabled={!allowed || mutation.isPending}>
-            <SelectTrigger aria-label={t("dataflows.transport")}><SelectValue /></SelectTrigger>
+            <SelectTrigger wrap aria-label={t("dataflows.transport")}><SelectValue /></SelectTrigger>
             <SelectContent>{TRANSPORTS.map(value => <SelectItem key={value} value={value}>{transportLabel(t, value)}</SelectItem>)}</SelectContent>
           </Select>
         </FormField>
         {portsAllowed && <>
           <ValueInput label={t("dataflows.ports")} mode={destinationMode} onMode={setDestinationMode} value={destinationPorts} onValue={setDestinationPorts}
-            hint={t("dataflows.portsHint")} error={errors.ports} disabled={!allowed || mutation.isPending} />
+            invalid={showErrors && invalid.ports} disabled={!allowed || mutation.isPending} />
           <ValueInput label={t("dataflows.sourcePorts")} mode={sourceMode} onMode={setSourceMode} value={sourcePorts} onValue={setSourcePorts}
-            hint={t("dataflows.sourcePortsHint")} error={errors.sourcePorts} disabled={!allowed || mutation.isPending} />
+            invalid={showErrors && invalid.sourcePorts} disabled={!allowed || mutation.isPending} />
         </>}
         {icmpAllowed && <>
-          <IcmpInput mode={icmpMode} onMode={setIcmpMode} value={icmpTypes} onValue={setIcmpTypes} error={errors.icmp} disabled={!allowed || mutation.isPending} />
+          <ValueInput icmp label={t("dataflows.icmpTypes")} mode={icmpMode} onMode={setIcmpMode} value={icmpTypes} onValue={setIcmpTypes}
+            invalid={showErrors && invalid.icmp} disabled={!allowed || mutation.isPending} />
           <p className="text-xs text-muted-foreground">{t("dataflows.portsIcmpHint")}</p>
         </>}
       </FormSection>
       <FormSection title={t("dataflows.metadataSection")} fieldGrid contentClassName="min-w-0 gap-4 @lg:grid-cols-2">
-        <FormField label={t("dataflows.optionalName")} htmlFor="flow-name">
-          <Input id="flow-name" value={draft.name ?? ""} placeholder={t("dataflows.namePlaceholder")} disabled={!allowed || mutation.isPending} aria-invalid={!!errors.name} aria-describedby={errors.name ? "flow-name-error" : undefined}
-            onChange={event => setDraft({ ...draft, name: event.target.value })} />
-          {errors.name && <p id="flow-name-error" role="alert" className="text-sm text-destructive">{errors.name}</p>}
+        <FormField label={t("dataflows.optionalName")} htmlFor="flow-name" error={showErrors && invalid.name && t("dataflows.nameError")}>
+          <FormFieldControl>
+            <Input id="flow-name" value={draft.name ?? ""} placeholder={t("dataflows.namePlaceholder")} disabled={!allowed || mutation.isPending}
+              onChange={event => setDraft({ ...draft, name: event.target.value })} />
+          </FormFieldControl>
         </FormField>
         <FormField label={t("status")}>
           <Select value={draft.status ?? "draft"} onValueChange={status => setDraft({ ...draft, status: status as DataflowCreate["status"] })} disabled={!allowed || mutation.isPending}>
-            <SelectTrigger aria-label={t("status")}><SelectValue /></SelectTrigger>
+            <SelectTrigger wrap aria-label={t("status")}><SelectValue /></SelectTrigger>
             <SelectContent>{["draft", "active", "disabled"].map(value => <SelectItem key={value} value={value}>{t(`dataflows.statuses.${value}`)}</SelectItem>)}</SelectContent>
           </Select>
         </FormField>
-        <FormField label={t("dataflows.applicationFilter")}>
-          <Select value={draft.application_id ?? "none"} onValueChange={application_id => setDraft({ ...draft, application_id: application_id === "none" ? null : application_id })} disabled={!allowed || mutation.isPending || applications.isError}>
-            <SelectTrigger aria-label={t("dataflows.applicationFilter")}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">{t("dataflows.noApplication")}</SelectItem>
-              {(applications.data ?? []).map(application => <SelectItem key={application.id} value={application.id}>{application.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </FormField>
-        <FormField label={t("dataflows.groupFilter")}>
-          <Select value={draft.group_id ?? "none"} onValueChange={group_id => setDraft({ ...draft, group_id: group_id === "none" ? null : group_id })} disabled={!allowed || mutation.isPending || groups.isError}>
-            <SelectTrigger aria-label={t("dataflows.groupFilter")}><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="none">{t("dataflows.noGroup")}</SelectItem>
-              {(groups.data ?? []).map(group => <SelectItem key={group.id} value={group.id}>{group.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        </FormField>
+        {readable && <DataflowCatalogSelect label={t("dataflows.applicationFilter")} value={draft.application_id ?? ""}
+          catalogue={applications} emptyLabel={t("dataflows.noApplication")} disabled={!allowed || mutation.isPending}
+          onValueChange={value => setDraft({ ...draft, application_id: value || null })}
+          options={(applications.data ?? []).map(item => ({ value: item.id, label: item.name }))} />}
+        {readable && <DataflowCatalogSelect label={t("dataflows.groupFilter")} value={draft.group_id ?? ""}
+          catalogue={groups} emptyLabel={t("dataflows.noGroup")} disabled={!allowed || mutation.isPending}
+          onValueChange={value => setDraft({ ...draft, group_id: value || null })}
+          options={(groups.data ?? []).map(item => ({ value: item.id, label: item.name }))} />}
         <FormField label={t("inventory.resources.fields.comments")} htmlFor="flow-comments" className="@lg:col-span-2">
           <Textarea id="flow-comments" value={draft.comments ?? ""} disabled={!allowed || mutation.isPending}
             onChange={event => setDraft({ ...draft, comments: event.target.value })} />
         </FormField>
-        <div className="min-w-0 @lg:col-span-2">
+        {readable && <div className="min-w-0 @lg:col-span-2">
           <DataflowCatalogMetadataFields
             draft={{ owner_id: draft.owner_id, tenant_id: draft.tenant_id, tags: draft.tags }}
             onChange={change => setDraft({ ...draft, ...change })}
             disabled={!allowed || mutation.isPending}
             entityKind="inventory.dataflow" entityId={flow?.id}
             subject={{ content_type: "inventory.dataflow" }} creating={!flow}
-            customFields={customFieldDataRecord(draft.custom_field_data)}
-            onRegisterCustomFields={handle => { customFields.current = handle; }} />
-          {errors.custom && <p role="alert" className="text-sm text-destructive">{errors.custom}</p>}
-        </div>
+            customFields={customFieldDataRecord(draft.custom_field_data)} {...customFieldProps} />
+        </div>}
       </FormSection>
       <details className="border-t border-border pt-4"><summary className="text-sm font-semibold">{t("dataflows.advanced")}</summary>
         <div className="flex flex-col gap-4 py-4">
-          <div className="flex items-start gap-2"><Checkbox id="flow-cross-vrf" checked={draft.allow_cross_vrf ?? false} disabled={!allowed || mutation.isPending}
-            onCheckedChange={checked => setDraft({ ...draft, allow_cross_vrf: checked === true })} /><Label htmlFor="flow-cross-vrf">{t("dataflows.crossVrf")}</Label></div>
+          <label className="flex cursor-pointer items-center gap-2 text-sm font-medium pointer-coarse:min-h-[44px]">
+            <Checkbox checked={draft.allow_cross_vrf ?? false} disabled={!allowed || mutation.isPending}
+              onCheckedChange={checked => setDraft({ ...draft, allow_cross_vrf: checked === true })} />
+            {t("dataflows.crossVrf")}
+          </label>
           <p className="text-xs text-muted-foreground">{t("dataflows.crossVrfHint")}</p>
-          <Label htmlFor="flow-description">{t("description")}</Label>
-          <Textarea id="flow-description" value={draft.description ?? ""} disabled={!allowed || mutation.isPending} aria-invalid={!!errors.description}
-            aria-describedby={errors.description ? "flow-description-error" : undefined} onChange={event => setDraft({ ...draft, description: event.target.value })} />
-          {errors.description && <p id="flow-description-error" role="alert" className="text-sm text-destructive">{errors.description}</p>}
+          <FormField htmlFor="flow-description" label={t("description")} error={showErrors && invalid.description && t("dataflows.descriptionError")}>
+            <FormFieldControl>
+              <Textarea id="flow-description" value={draft.description ?? ""} disabled={!allowed || mutation.isPending}
+                onChange={event => setDraft({ ...draft, description: event.target.value })} />
+            </FormFieldControl>
+          </FormField>
         </div>
       </details>
-      <button type="submit" className="sr-only" tabIndex={-1} disabled={!allowed || mutation.isPending}>{t("save")}</button>
     </form>
   </EntityEditorPage>;
 }
@@ -317,7 +252,7 @@ export default function DataflowEditorPage() {
   const loadId = cloneId ?? id;
   const flow = useQuery({ queryKey: ["inventory", "dataflows", loadId], queryFn: () => getDataflow(loadId!), enabled: !!loadId });
   if (!loadId) return <DataflowForm />;
-  if (flow.isPending || flow.isError || !flow.data) return (
+  if (!flow.data) return (
     <EntityEditorPage scope="routed" title={t("dataflows.editTitle", { name: "" })}
       description={t("dataflows.editorHint")} onBack={() => void navigate("/inventory/dataflows")}
       backLabel={t("dataflows.back")} cancelLabel={t("cancel")}>
@@ -327,7 +262,7 @@ export default function DataflowEditorPage() {
       )}
     </EntityEditorPage>
   );
-  return cloneId
-    ? <DataflowForm key={flow.data.id} cloneFrom={flow.data} />
-    : <DataflowForm key={flow.data.id} flow={flow.data} />;
+  return <DataflowForm key={`${cloneId ? "clone" : "edit"}:${flow.data.id}`}
+    cloneFrom={cloneId ? flow.data : undefined} flow={cloneId ? undefined : flow.data}
+    retry={flow.isError ? () => void flow.refetch() : undefined} />;
 }

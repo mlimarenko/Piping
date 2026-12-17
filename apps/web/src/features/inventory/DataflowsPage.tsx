@@ -1,25 +1,29 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { useId, useMemo, useRef, useState } from "react";
+import { useWorkspaceWidth } from "@/shared/ui-shared/useWorkspaceWidth";
+import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, List, Network, Plus, SlidersHorizontal } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { Button } from "@/shared/ui-primitives/button";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
-import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui-primitives/popover";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/shared/ui-primitives/dialog";
-import PageChrome from "@/shared/ui-shared/PageChrome";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle, SheetTrigger } from "@/shared/ui-primitives/sheet";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
+import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui-primitives/popover";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
+import PageChrome from "@/shared/ui-shared/PageChrome";
+import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/shared/ui-primitives/sheet";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import SearchInput from "@/shared/ui-shared/SearchInput";
+import FilterSelect from "@/shared/ui-shared/FilterSelect";
+import DataflowCatalogSelect from "./DataflowCatalogSelect";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import PageState from "@/shared/ui-shared/PageState";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import { EndpointSummary, FlowStatus, FlowTraffic } from "./DataflowConnection";
 import { DATAFLOW_ENDPOINTS, endpointDisplayName } from "./dataflowEndpoints";
 import { bulkDataflows, dataflowEndpoints, deleteDataflow, listDataflows, updateDataflow } from "./dataflows-api";
@@ -29,58 +33,38 @@ import { inventoryResourceOptionsQuery } from "./resourceOptions";
 import DataflowPolicyPanel from "./DataflowPolicyPanel";
 import DataflowDetail from "./DataflowDetail";
 import { dataflowCatalogEditPath } from "./dataflowCatalogRoutes";
+import { useDataflowCatalogParams } from "./useDataflowCatalogParams";
+import { useCatalogRows } from "./useCatalogRows";
 import DataflowExplorer, { type DataflowExplorerContextChange } from "./DataflowExplorer";
 import DataflowCatalogNav from "./DataflowCatalogNav";
 import type { DataflowView } from "./dataflowVisualization";
-import { parseDataflowNeighborPage, transportLabel } from "./dataflowVisualization";
+import { FLOW_STATUSES, parseDataflowNeighborPage, transportLabel } from "./dataflowVisualization";
 import SavedFiltersBar from "./components/inventory/SavedFiltersBar";
 import { dataflowContextToQueryAst, queryAstToDataflowParams } from "./savedFilters";
 
 const VIEWS = ["topology", "list"] as const;
-const STATUSES = ["active", "draft", "disabled"] as const;
 const TRANSPORTS: DataflowTransport[] = ["any", "tcp", "udp", "tcp_udp", "sctp", "icmp", "icmpv6"];
 const CLEAR_VALUE = "__none__";
-
-function FilterSelect({ label, value, onChange, children }: Readonly<{
-  label: string; value: string; onChange: (value: string) => void; children: ReactNode;
-}>) {
-  return <label className="flex min-w-0 flex-col gap-1.5 text-xs text-muted-foreground">
-    <span>{label}</span>
-    <select aria-label={label} value={value} onChange={event => onChange(event.target.value)} className="control-surface h-9 rounded-md px-2 text-sm">{children}</select>
-  </label>;
-}
 
 export default function DataflowsPage() {
   const { t } = useTranslation();
   const searchInput = useRef<HTMLInputElement>(null);
-  const workspace = useRef<HTMLDivElement>(null);
-  const [workspaceWidth, setWorkspaceWidth] = useState(1200);
-  useEffect(() => {
-    const element = workspace.current;
-    if (!element) return;
-    const observer = new ResizeObserver(entries => {
-      const entry = entries[0];
-      if (entry) setWorkspaceWidth(entry.contentRect.width);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
+  const { workspace, workspaceWidth } = useWorkspaceWidth();
+  const stacked = workspaceWidth !== null && workspaceWidth < 1100;
   const { can } = usePermissions();
   const qc = useQueryClient();
   const { triggerProps, restoreFocus } = useInventoryRowActionFocus();
   const previewFocus = useCollectionPreviewFocus(searchInput);
-  const [params] = useSearchParams();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const search = params.get("q") ?? "";
+  const bulkFocus = useCollectionPreviewFocus(searchInput);
+  const moveDescriptionId = useId();
+  const { params, search, searchField, focusUnavailable, target: catalogTarget, changeParams } = useDataflowCatalogParams();
   const focusedNode = params.get("focus");
   const neighborPage = parseDataflowNeighborPage(params.get("page"));
-  const focusUnavailable = (location.state as { topologyFocusUnavailable?: boolean } | null)?.topologyFocusUnavailable === true;
   const requestedView = params.get("view");
   const invalidView = requestedView !== null && !VIEWS.includes(requestedView as (typeof VIEWS)[number]);
   const view: DataflowView = !invalidView && requestedView ? requestedView as DataflowView : "topology";
   const status = params.get("status") ?? "all";
-  const invalidStatus = !["all", ...STATUSES].includes(status);
+  const invalidStatus = !["all", ...FLOW_STATUSES].includes(status);
   const application = params.get("application") ?? "";
   const group = params.get("group") ?? "";
   const transport = params.get("transport") ?? "";
@@ -94,21 +78,6 @@ export default function DataflowsPage() {
   const validEndpointTagScope = !endpointTagObjectType || ["dcim.device", "virtualization.virtualmachine"].includes(endpointTagObjectType);
   const hasEndpointFilter = endpointType !== null || endpointId !== null;
   const validEndpointFilter = !!endpointType && Object.hasOwn(DATAFLOW_ENDPOINTS, endpointType) && !!endpointId && validEndpointSide && validEndpointTagScope && (!endpointTagObjectType || endpointType === "extras.tag");
-  const updatedParams = (changes: Record<string, string | null>) => {
-    const next = new URLSearchParams(params);
-    for (const [key, value] of Object.entries(changes)) { if (value) next.set(key, value); else next.delete(key); }
-    return next;
-  };
-  const changeParams = (
-    changes: Record<string, string | null>,
-    replace = false,
-    state?: { topologyFocusUnavailable: true },
-  ) => {
-    const search = updatedParams(changes).toString();
-    const sameSearch = search === params.toString();
-    if (sameSearch && focusUnavailable === Boolean(state)) return;
-    void navigate({ pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash }, { replace: replace || sameSearch, state });
-  };
   const changeTopologyContext: DataflowExplorerContextChange = (changes, options) => {
     const next: Record<string, string | null> = {};
     if (changes.focus !== undefined) next.focus = changes.focus;
@@ -117,10 +86,8 @@ export default function DataflowsPage() {
       changeParams(next, options?.replace ?? false, options?.focusUnavailable ? { topologyFocusUnavailable: true } : undefined);
     }
   };
-  const [target, setTarget] = useState<Dataflow | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
-  const [moveOpen, setMoveOpen] = useState(false);
-  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [bulkDialog, setBulkDialog] = useState<{ action: "move" | "delete"; selection: ReadonlySet<string> } | null>(null);
   const [moveGroup, setMoveGroup] = useState("");
   const [moveApplication, setMoveApplication] = useState("");
   const [bulkResult, setBulkResult] = useState<number | null>(null);
@@ -131,71 +98,97 @@ export default function DataflowsPage() {
     setLastPolicyParam(policyParam);
     if (policyParam) setPolicyOpen(true);
   }
-  const flows = useQuery({ queryKey: ["inventory", "dataflows", "list"], queryFn: listDataflows });
+  const { query: flows, items, target, setTargetId } = useCatalogRows(["inventory", "dataflows", "list"], listDataflows);
+  const resetMove = () => {
+    setMoveGroup("");
+    setMoveApplication("");
+  };
+  const changeSelection = (keys: Set<string>) => {
+    setSelectedKeys(keys);
+    setBulkDialog(null);
+    resetMove();
+  };
+  const selectedIds = useMemo(() => selectedKeys.size
+    ? items.filter(flow => selectedKeys.has(flow.id)).map(flow => flow.id) : [], [items, selectedKeys]);
+  // A refusal suspends the selection; only a successful read can remove missing rows.
+  if (!flows.isSuccess && bulkDialog) setBulkDialog(null);
+  if (flows.isSuccess && selectedIds.length !== selectedKeys.size) changeSelection(new Set(selectedIds));
+  const [retryingFlows, setRetryingFlows] = useState(false);
+  const retryFlows = async (trigger: HTMLButtonElement) => {
+    if (retryingFlows) return;
+    setRetryingFlows(true);
+    try {
+      const result = await flows.refetch();
+      if (result.isSuccess && document.activeElement === trigger) searchInput.current?.focus({ preventScroll: true });
+    } finally {
+      setRetryingFlows(false);
+    }
+  };
   const applications = useQuery({ queryKey: ["inventory", "applications", "list"], queryFn: () => listApplications() });
   const groups = useQuery({ queryKey: ["inventory", "dataflow-groups", "list"], queryFn: () => listDataflowGroups() });
-  const topologyResultSettled = flows.isSuccess && flows.fetchStatus === "idle"
+  const topologyResultSettled = search === searchField.value && flows.isSuccess && flows.fetchStatus === "idle"
     && (!group || (groups.isSuccess && groups.fetchStatus === "idle"));
   const tags = useQuery(inventoryResourceOptionsQuery("Tags"));
-  const applicationNames = useMemo(() => new Map((applications.data ?? []).map(item => [item.id, item.name])), [applications.data]);
-  const groupNames = useMemo(() => new Map((groups.data ?? []).map(item => [item.id, item.name])), [groups.data]);
-  const groupFilterIds = useMemo(() => group ? dataflowGroupDescendants(groups.data ?? [], group) : null, [group, groups.data]);
-  const tagNames = useMemo(() => new Map((tags.data?.items ?? []).map(item => [item.id, item.name])), [tags.data]);
+  const currentApplications = applications.isSuccess ? applications.data : undefined;
+  const currentGroups = groups.isSuccess ? groups.data : undefined;
+  const currentTags = tags.isSuccess ? tags.data.items : undefined;
+  const applicationNames = useMemo(() => new Map(currentApplications?.map(item => [item.id, item.name])), [currentApplications]);
+  const groupNames = useMemo(() => new Map(currentGroups?.map(item => [item.id, item.name])), [currentGroups]);
+  const groupFilterIds = useMemo(() => group ? dataflowGroupDescendants(currentGroups ?? [], group) : null, [group, currentGroups]);
+  const tagNames = useMemo(() => new Map(currentTags?.map(item => [item.id, item.name])), [currentTags]);
   const invalidApplication = !!application && applications.isSuccess && !applicationNames.has(application);
   const invalidGroup = !!group && groups.isSuccess && !groupNames.has(group);
   const invalidTag = !!tag && tags.isSuccess && !tagNames.has(tag);
   const invalidFilter = invalidTransport || invalidApplication || invalidGroup || invalidTag || (hasEndpointFilter && !validEndpointFilter);
   const activeFilterCount = [application, group, transport, tag, status !== "all" ? status : ""].filter(Boolean).length;
-  const filterControls = <div className="grid gap-3">
-    <FilterSelect label={t("dataflows.applicationFilter")} value={application} onChange={value => changeParams({ application: value || null })}>
-      <option value="">{t("dataflows.allApplications")}</option>
-      {(applications.data ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-    </FilterSelect>
-    <FilterSelect label={t("dataflows.groupFilter")} value={group} onChange={value => changeParams({ group: value || null })}>
-      <option value="">{t("dataflows.allGroups")}</option>
-      {(groups.data ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-    </FilterSelect>
-    <FilterSelect label={t("dataflows.transportFilter")} value={transport} onChange={value => changeParams({ transport: value || null })}>
-      <option value="">{t("dataflows.allTransports")}</option>
-      {TRANSPORTS.map(value => <option key={value} value={value}>{transportLabel(value, t)}</option>)}
-    </FilterSelect>
-    <FilterSelect label={t("dataflows.effectiveStatusFilter")} value={status} onChange={value => changeParams({ status: value === "all" ? null : value })}>
-      <option value="all">{t("dataflows.allStatuses")}</option>
-      {STATUSES.map(value => <option key={value} value={value}>{t(`dataflows.statuses.${value}`)}</option>)}
-    </FilterSelect>
-    <FilterSelect label={t("dataflows.tagFilter")} value={tag} onChange={value => changeParams({ tag: value || null })}>
-      <option value="">{t("dataflows.allTags")}</option>
-      {(tags.data?.items ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-    </FilterSelect>
-    {activeFilterCount > 0 && <Button size="sm" variant="ghost" className="self-start md:self-auto" onClick={() => changeParams({ application: null, group: null, transport: null, status: null, tag: null })}>{t("dataflows.resetFilters")}</Button>}
+  const applicationOptions = Array.from(applicationNames, ([value, label]) => ({ value, label }));
+  const groupOptions = Array.from(groupNames, ([value, label]) => ({ value, label }));
+  const filterControls = <div className="grid grid-cols-1 gap-3">
+    <FilterSelect label={t("dataflows.applicationFilter")} value={application} onChange={value => changeParams({ application: value || null })}
+      emptyLabel={t("dataflows.allApplications")} options={applicationOptions} />
+    <FilterSelect label={t("dataflows.groupFilter")} value={group} onChange={value => changeParams({ group: value || null })}
+      emptyLabel={t("dataflows.allGroups")} options={groupOptions} />
+    <FilterSelect label={t("dataflows.transportFilter")} value={transport} onChange={value => changeParams({ transport: value || null })}
+      emptyLabel={t("dataflows.allTransports")} options={TRANSPORTS.map(value => ({ value, label: transportLabel(value, t) }))} />
+    <FilterSelect label={t("dataflows.effectiveStatusFilter")} value={status} onChange={value => changeParams({ status: value === "all" ? null : value })}
+      options={[{ value: "all", label: t("dataflows.allStatuses") }, ...FLOW_STATUSES.map(value => ({ value, label: t(`dataflows.statuses.${value}`) }))]} />
+    <FilterSelect label={t("dataflows.tagFilter")} value={tag} onChange={value => changeParams({ tag: value || null })}
+      emptyLabel={t("dataflows.allTags")} options={Array.from(tagNames, ([value, label]) => ({ value, label }))} />
+    {activeFilterCount > 0 && <Button size="sm" variant="ghost" className="self-start md:self-auto" onClick={() => changeParams({ application: null, group: null, transport: null, status: null, tag: null })}>{t("resetFilters")}</Button>}
   </div>;
   const refresh = async () => {
     await qc.invalidateQueries({ queryKey: ["inventory", "dataflows"] });
     await qc.invalidateQueries({ queryKey: ["inventory", "dataflow-policy"] });
   };
   const disable = useApiMutation({ mutationFn: (flow: Dataflow) => updateDataflow(flow.id, { status: "disabled" }), onSuccess: refresh });
-  const remove = useApiMutation({ mutationFn: deleteDataflow, onSuccess: async () => { setTarget(null); await refresh(); } });
+  const remove = useApiMutation({ mutationFn: deleteDataflow, onSuccess: async () => { setTargetId(null); await refresh(); } });
   const bulk = useApiMutation({
     mutationFn: (body: DataflowBulkAction) => bulkDataflows(body),
     onSuccess: async result => {
       setBulkResult(result.affected.length);
-      setSelectedKeys(new Set());
-      setMoveOpen(false);
-      setDeleteOpen(false);
-      setMoveGroup("");
-      setMoveApplication("");
+      changeSelection(new Set());
       changeParams({ flow: null }, true);
       await refresh();
     },
   });
   const runBulk = (body: DataflowBulkAction) => { bulk.reset(); setBulkResult(null); bulk.mutate(body); };
-  const selectedIds = useMemo(() => Array.from(selectedKeys), [selectedKeys]);
+  const openBulkDialog = (action: "move" | "delete", trigger: HTMLButtonElement) => {
+    bulkFocus.capture(trigger);
+    bulk.reset();
+    setBulkDialog({ action, selection: selectedKeys });
+  };
+  const closeBulkDialog = () => {
+    if (bulk.isPending) return;
+    if (bulkDialog?.action === "move") resetMove();
+    setBulkDialog(null);
+    bulk.reset();
+  };
   const bulkTooLarge = selectedIds.length > 1000;
   const canUpdate = can("UPDATE", "INVENTORY");
   const canDelete = can("DELETE", "INVENTORY");
   const canCreate = can("CREATE", "INVENTORY");
   const selectable = canUpdate || canDelete;
-  const rows = (flows.data ?? []).filter(flow =>
+  const rows = items.filter(flow =>
     (status === "all" || flow.effective_status === status) &&
     (!application || flow.application_id === application) &&
     (!group || !!groupFilterIds?.has(flow.group_id ?? "")) &&
@@ -206,8 +199,8 @@ export default function DataflowsPage() {
     [flow.name, transportLabel(flow.transport, t), ...(flow.destination_ports ?? []).map(String), ...(flow.source_ports ?? []).map(String), ...dataflowEndpoints(flow).map(endpoint => endpointDisplayName(endpoint, t))]
       .some(value => value.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
   const selectedId = params.get("flow");
-  const selected = flows.data?.find(flow => flow.id === selectedId);
-  const filteredEndpoint = (flows.data ?? []).flatMap(dataflowEndpoints).find(endpoint => endpoint.object_type === endpointType && endpoint.object_id === endpointId);
+  const selected = items.find(flow => flow.id === selectedId);
+  const filteredEndpoint = items.flatMap(dataflowEndpoints).find(endpoint => endpoint.object_type === endpointType && endpoint.object_id === endpointId);
   const blockedTitle = (flow: Dataflow) => flow.blocked_by_group_id
     ? t("dataflows.blockedByGroup", { name: groupNames.get(flow.blocked_by_group_id) ?? t("dataflows.unresolved") })
     : undefined;
@@ -218,7 +211,6 @@ export default function DataflowsPage() {
   };
   const closeDetail = () => {
     disable.reset();
-    previewFocus.restoreFocus();
     changeParams({ flow: null });
   };
   const renderActions = (flow: Dataflow) => canUpdate || canDelete || canCreate ? <RowActions label={t("dataflows.flowActions", { name: flow.name })} {...triggerProps(flow.id)}>
@@ -229,13 +221,13 @@ export default function DataflowsPage() {
       </>}
       {canDelete && <>
         {canUpdate && <DropdownMenuSeparator />}
-        <DropdownMenuItem variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTarget(flow); }}>{t("delete")}</DropdownMenuItem>
+        <DropdownMenuItem data-variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTargetId(flow.id); }}>{t("delete")}</DropdownMenuItem>
       </>}
   </RowActions> : null;
   const columns: Column<Dataflow>[] = [
     { key: "flow", label: t("name"), render: flow => <span className="flex min-w-0 flex-col gap-0.5">
-      <button type="button" aria-label={t("dataflows.inspectFlow", { name: flow.name })} onClick={event => inspect(flow, event.currentTarget)} className="w-fit cursor-pointer rounded-sm text-left text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{flow.name}</button>
-      {[flow.application_id ? applicationNames.get(flow.application_id) : undefined, flow.group_id ? groupNames.get(flow.group_id) : undefined].filter(Boolean).length > 0 && <span className="break-words text-xs text-muted-foreground">
+      <CatalogNameButton aria-label={t("dataflows.inspectFlow", { name: flow.name })} onClick={event => inspect(flow, event.currentTarget)}>{flow.name}</CatalogNameButton>
+      {[flow.application_id ? applicationNames.get(flow.application_id) : undefined, flow.group_id ? groupNames.get(flow.group_id) : undefined].filter(Boolean).length > 0 && <span className="max-w-(--table-name-width) whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]">
         {[flow.application_id ? applicationNames.get(flow.application_id) : undefined, flow.group_id ? groupNames.get(flow.group_id) : undefined].filter(Boolean).join(" · ")}
       </span>}
     </span> },
@@ -245,18 +237,25 @@ export default function DataflowsPage() {
     { key: "status", label: t("dataflows.effectiveStatus"), render: flow => <FlowStatus flow={flow} title={blockedTitle(flow)} /> },
     { key: "actions", label: t("actions"), excludeFromSettings: true, render: renderActions },
   ];
-  const moveBody = (): DataflowBulkAction | null => {
-    if (moveGroup === "" && moveApplication === "") return null;
+  const confirmationBody = (): DataflowBulkAction | null => {
+    if (!bulkDialog || bulk.isPending || !flows.isSuccess || bulkTooLarge || !selectedIds.length) return null;
+    const { selection, action } = bulkDialog;
+    if (selection.size !== selectedIds.length || !selectedIds.every(id => selection.has(id))) return null;
+    if (action === "delete") return canDelete ? { ids: selectedIds, action } : null;
+    if (!canUpdate || (!moveGroup && !moveApplication)) return null;
+    if (moveGroup && moveGroup !== CLEAR_VALUE && !groupNames.has(moveGroup)) return null;
+    if (moveApplication && moveApplication !== CLEAR_VALUE && !applicationNames.has(moveApplication)) return null;
     const body: DataflowBulkAction = { ids: selectedIds, action: "move" };
     if (moveGroup !== "") body.group_id = moveGroup === CLEAR_VALUE ? null : moveGroup;
     if (moveApplication !== "") body.application_id = moveApplication === CLEAR_VALUE ? null : moveApplication;
     return body;
   };
+  const confirmation = confirmationBody();
   return <div ref={workspace} className="flex min-w-0 flex-col gap-3">
     <DataflowCatalogNav />
     <PageChrome title={t("dataflows.title")} description={t("dataflows.description")} icon={Network} actions={<>
       <Sheet open={policyOpen} onOpenChange={open => { setPolicyOpen(open); if (!open && policyParam) changeParams({ policy: null }); }}><SheetTrigger asChild><Button variant="outline"><Download aria-hidden="true" className="size-4" />{t("dataflows.exportPolicy")}</Button></SheetTrigger>
-        <SheetContent className="flex w-full flex-col gap-6 overflow-y-auto sm:max-w-2xl"><SheetHeader><SheetTitle>{t("dataflows.policyTitle")}</SheetTitle><SheetDescription>{t("dataflows.policyHint")}</SheetDescription></SheetHeader><DataflowPolicyPanel /></SheetContent>
+        <SheetContent className="flex w-full flex-col gap-6 overflow-y-auto sm:max-w-2xl"><DialogHeader><SheetTitle>{t("dataflows.policyTitle")}</SheetTitle><SheetDescription>{t("dataflows.policyHint")}</SheetDescription></DialogHeader><DataflowPolicyPanel /></SheetContent>
       </Sheet>
       {canCreate && <Button asChild><Link to="/inventory/dataflows/new"><Plus aria-hidden="true" className="size-4" />{t("dataflows.newTitle")}</Link></Button>}
     </>} />
@@ -265,10 +264,10 @@ export default function DataflowsPage() {
     {invalidFilter && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">{t("dataflows.invalidFilter", { defaultValue: t("dataflows.invalidViewFilter") })}<Button variant="outline" size="sm" onClick={() => changeParams({ application: null, group: null, transport: null, status: null, tag: null, endpointType: null, endpointId: null, endpointSide: null, endpointTagObjectType: null })}>{t("dataflows.resetViewFilters")}</Button></div>}
     <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center gap-3">
-        <SectionLinks label={t("dataflows.viewLabel")} activeValue={view} revealActive={false} className="w-auto max-w-full shrink-0 border-0" items={[
+        <SectionLinks label={t("dataflows.viewLabel")} activeValue={view} variant="inline" items={[
           { value: "topology", label: t("dataflows.topologyView"), icon: Network }, { value: "list", label: t("dataflows.listView"), icon: List },
-        ].map(item => ({ ...item, to: { pathname: location.pathname, search: `?${updatedParams({ view: item.value })}`, hash: location.hash } }))} />
-        <SearchInput ref={searchInput} value={search} onValueChange={value => changeParams({ q: value }, true)} placeholder={t("dataflows.search")} aria-label={t("dataflows.search")} containerClassName="min-w-48 flex-1" />
+        ].map(item => ({ ...item, to: catalogTarget({ view: item.value }) }))} />
+        <SearchInput ref={searchInput} {...searchField} placeholder={t("dataflows.search")} containerClassName="min-w-[min(100%,12rem)] flex-1" />
         <SavedFiltersBar
           objectType="inventory.dataflow"
           buildQueryAst={() =>
@@ -309,7 +308,7 @@ export default function DataflowsPage() {
               {activeFilterCount > 0 && <span className="rounded-full bg-primary px-1.5 text-[11px] font-semibold leading-5 text-primary-foreground">{activeFilterCount}</span>}
             </Button>
           </PopoverTrigger>
-          <PopoverContent align="end" aria-label={t("dataflows.filters")} className="max-h-[70dvh] w-[min(20rem,calc(100vw-2rem))] overflow-y-auto p-4">{filterControls}</PopoverContent>
+          <PopoverContent align="end" aria-label={t("dataflows.filters")} className="max-h-[min(70dvh,var(--radix-popover-content-available-height))] w-[min(20rem,calc(100vw-32px))] overflow-y-auto p-[16px]">{filterControls}</PopoverContent>
         </Popover>
         {!flows.isPending && !flows.isError && <output className="shrink-0 text-sm tabular-nums text-muted-foreground">{t("dataflows.flowCount", { count: rows.length })}</output>}
       </div>
@@ -321,86 +320,85 @@ export default function DataflowsPage() {
           status !== "all" && t(`dataflows.statuses.${status}`),
           tag && (tagNames.get(tag) ?? t("dataflows.unresolved")),
         ].filter(Boolean).join(" · ")}</span>
-        <Button size="sm" variant="ghost" onClick={() => changeParams({ application: null, group: null, transport: null, status: null, tag: null })}>{t("dataflows.resetFilters")}</Button>
+        <Button size="sm" variant="ghost" onClick={() => changeParams({ application: null, group: null, transport: null, status: null, tag: null })}>{t("resetFilters")}</Button>
       </div>}
       {hasEndpointFilter && <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex min-w-0 flex-col gap-1"><p className="break-words text-sm font-medium">{validEndpointFilter ? t("dataflows.endpointFilter", { name: filteredEndpoint?.label ?? endpointId }) : t("dataflows.invalidEndpointFilter")}</p><p className="text-xs text-muted-foreground">{t("dataflows.exactEndpointHint")}</p></div>
       <div className="flex flex-wrap items-center gap-2">
-        {endpointType === "extras.tag" && <FilterSelect label={t("dataflows.tagScope")} value={endpointTagObjectType} onChange={value => changeParams({ endpointTagObjectType: value || null })}>
-          <option value="">{t("dataflows.allScopes")}</option>
-          <option value="dcim.device">{t("dataflows.tagScopeDevice")}</option>
-          <option value="virtualization.virtualmachine">{t("dataflows.tagScopeVm")}</option>
-        </FilterSelect>}
-        <FilterSelect label={t("dataflows.endpointSide")} value={endpointSide} onChange={value => changeParams({ endpointSide: value === "any" ? null : value })}>
-          <option value="any">{t("dataflows.allSides")}</option>
-          <option value="source">{t("dataflows.source")}</option>
-          <option value="destination">{t("dataflows.destination")}</option>
-        </FilterSelect>
+        {endpointType === "extras.tag" && <FilterSelect label={t("dataflows.tagScope")} value={endpointTagObjectType} onChange={value => changeParams({ endpointTagObjectType: value || null })}
+          emptyLabel={t("dataflows.allScopes")} options={[
+            { value: "dcim.device", label: t("dataflows.tagScopeDevice") },
+            { value: "virtualization.virtualmachine", label: t("dataflows.tagScopeVm") },
+          ]} />}
+        <FilterSelect label={t("dataflows.endpointSide")} value={endpointSide} onChange={value => changeParams({ endpointSide: value === "any" ? null : value })}
+          options={[
+            { value: "any", label: t("dataflows.allSides") },
+            { value: "source", label: t("dataflows.source") },
+            { value: "destination", label: t("dataflows.destination") },
+          ]} />
         <Button variant="outline" size="sm" onClick={() => changeParams({ endpointType: null, endpointId: null, endpointSide: null, endpointTagObjectType: null })}>{t("dataflows.clearEndpointFilter")}</Button>
       </div>
       </div>}
     </div>
       {selectedId && !flows.isPending && !flows.isError && !selected && <div className="flex items-center gap-2 text-sm text-muted-foreground"><output>{t("dataflows.selectionUnavailable")}</output><Button variant="ghost" size="sm" onClick={() => changeParams({ flow: null })}>{t("close")}</Button></div>}
       {bulkResult !== null && <output role="status" className="text-sm text-muted-foreground">{t("dataflows.bulkSucceeded", { count: bulkResult })}</output>}
-      {selectable && selectedKeys.size > 0 && <SurfaceCard role="region" aria-label={t("dataflows.bulkSelected", { count: selectedIds.length })} className="flex flex-wrap items-center gap-2 p-3">
+      {selectable && selectedIds.length > 0 && <SurfaceCard role="region" aria-label={t("dataflows.bulkSelected", { count: selectedIds.length })} className="flex flex-wrap items-center gap-2 p-3">
         <span className="text-sm font-medium">{t("dataflows.bulkSelected", { count: selectedIds.length })}</span>
         {canUpdate && <Button size="sm" disabled={bulk.isPending || bulkTooLarge} onClick={() => runBulk({ ids: selectedIds, action: "set_status", status: "active" })}>{t("dataflows.bulkActivate")}</Button>}
         {canUpdate && <Button size="sm" variant="outline" disabled={bulk.isPending || bulkTooLarge} onClick={() => runBulk({ ids: selectedIds, action: "set_status", status: "disabled" })}>{t("dataflows.bulkDisable")}</Button>}
-        {canUpdate && <Button size="sm" variant="outline" disabled={bulk.isPending || bulkTooLarge} onClick={() => { bulk.reset(); setMoveOpen(true); }}>{t("dataflows.bulkMove")}</Button>}
-        {canDelete && <Button size="sm" variant="destructive" disabled={bulk.isPending || bulkTooLarge} onClick={() => { bulk.reset(); setDeleteOpen(true); }}>{t("dataflows.bulkDelete")}</Button>}
-        <Button size="sm" variant="ghost" onClick={() => setSelectedKeys(new Set())}>{t("clear")}</Button>
+        {canUpdate && <Button size="sm" variant="outline" disabled={bulk.isPending || bulkTooLarge} onClick={event => openBulkDialog("move", event.currentTarget)}>{t("dataflows.bulkMove")}</Button>}
+        {canDelete && <Button size="sm" variant="destructive" disabled={bulk.isPending || bulkTooLarge} onClick={event => openBulkDialog("delete", event.currentTarget)}>{t("dataflows.bulkDelete")}</Button>}
+        <Button size="sm" variant="ghost" onClick={() => changeSelection(new Set())}>{t("clear")}</Button>
       </SurfaceCard>}
       {bulkTooLarge && <p role="alert" className="text-sm text-destructive">{t("dataflows.bulkLimit", { count: 1000, defaultValue: "Select no more than 1000 flows for one bulk action." })}</p>}
-      {bulk.isError && !moveOpen && !deleteOpen && <p role="alert" className="text-sm text-destructive">{t("dataflows.bulkFailed")}</p>}
-      <div className={`flex min-w-0 items-stretch gap-3 ${workspaceWidth < 1100 ? "flex-col" : "flex-row"}`}>
+      {bulk.isError && !bulkDialog && <p role="alert" className="text-sm text-destructive">{t("dataflows.bulkFailed")}</p>}
+      <div className={`flex min-w-0 items-stretch gap-3 ${stacked ? "flex-col" : "flex-row"}`}>
       <div className="min-w-0 flex-1">
-      {view === "list" ? <>
-        {flows.isPending ? <SurfaceCard><PageState kind="loading" title={t("dataflows.overviewLoading")} /></SurfaceCard>
-          : flows.isError ? <SurfaceCard><PageState kind="error" title={t("dataflows.loadFailed")} action={<Button variant="outline" onClick={() => void flows.refetch()}>{t("retry")}</Button>} /></SurfaceCard>
-          : <DataTable<Dataflow> data={rows} columns={columns} getRowKey={flow => flow.id} tableId="dataflow-catalog" selectable={selectable} selectedKeys={selectedKeys} onSelectionChange={setSelectedKeys} selectedRow={selected ?? null} onRowClick={(flow, row) => inspect(flow, row)} emptyState={<PageState kind="empty" title={t("dataflows.empty")} />} />}
-      </> : <DataflowExplorer flows={rows} loading={flows.isPending} failed={flows.isError} onRetry={() => void flows.refetch()} topologyContext={{ focus: focusedNode, page: neighborPage, settled: topologyResultSettled, focusUnavailable }} onTopologyContextChange={changeTopologyContext} selected={selected} onSelect={inspect} />}
+      {flows.isError || retryingFlows ? <PageState kind="error" title={t("dataflows.loadFailed")} action={
+        <Button type="button" variant="outline" aria-disabled={retryingFlows} aria-busy={retryingFlows}
+          onClick={event => void retryFlows(event.currentTarget)}>{t(retryingFlows ? "loading" : "retry")}</Button>
+      } /> : flows.isPending ? <PageState kind="loading" title={t("dataflows.overviewLoading")} />
+        : view === "list"
+          ? <DataTable<Dataflow> data={rows} columns={columns} getRowKey={flow => flow.id} tableId="dataflow-catalog" getSelectionLabel={selectable ? flow => flow.name : undefined} selectedKeys={selectedKeys} onSelectionChange={changeSelection} selectedRow={selected ?? null} emptyState={<PageState kind="empty" title={t("dataflows.empty")} />} />
+          : <DataflowExplorer flows={rows} topologyContext={{ focus: focusedNode, page: neighborPage, settled: topologyResultSettled, focusUnavailable }} onTopologyContextChange={changeTopologyContext} selected={selected} onSelect={inspect} />}
       </div>
-      <DataflowDetail flow={selected} stacked={workspaceWidth < 1100} outsideFilter={!!selected && !rows.some(row => row.id === selected.id)} renderActions={canUpdate || canDelete || canCreate ? renderActions : undefined} writeFailed={disable.isError || remove.isError} onClose={closeDetail} onCloseAutoFocus={previewFocus.onCloseAutoFocus} />
+      <DataflowDetail flow={selected} stacked={stacked} outsideFilter={!!selected && !rows.some(row => row.id === selected.id)} renderActions={canUpdate || canDelete || canCreate ? renderActions : undefined} writeFailed={disable.isError || remove.isError} onClose={closeDetail} previewFocus={previewFocus} />
       </div>
-    <Dialog open={moveOpen} onOpenChange={open => { if (!open && !bulk.isPending) { setMoveOpen(false); bulk.reset(); } }}>
-      <DialogContent description={t("dataflows.bulkMoveDescription", { count: selectedIds.length })}>
-        <DialogHeader><DialogTitle>{t("dataflows.bulkMoveTitle")}</DialogTitle><DialogDescription>{t("dataflows.bulkMoveDescription", { count: selectedIds.length })}</DialogDescription></DialogHeader>
+    <Dialog open={bulkDialog?.action === "move"} onOpenChange={open => { if (!open) closeBulkDialog(); }}>
+      <DialogContent aria-describedby={moveDescriptionId} closeDisabled={bulk.isPending} onCloseAutoFocus={bulkFocus.onCloseAutoFocus}>
+        <DialogHeader><DialogTitle>{t("dataflows.bulkMoveTitle")}</DialogTitle><DialogDescription id={moveDescriptionId}>{t("dataflows.bulkSelected", { count: selectedIds.length })}</DialogDescription></DialogHeader>
         <div className="grid gap-3">
-          <label className="flex min-w-0 flex-col gap-1 text-sm"><span className="font-medium">{t("dataflows.bulkGroup")}</span><select aria-label={t("dataflows.bulkGroup")} value={moveGroup} onChange={event => setMoveGroup(event.target.value)} className="control-surface h-9 rounded-md px-2 text-sm">
-            <option value="">{t("dataflows.bulkKeep", { defaultValue: "Keep current" })}</option>
-            <option value={CLEAR_VALUE}>{t("dataflows.noGroup")}</option>
-            {(groups.data ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label className="flex min-w-0 flex-col gap-1 text-sm"><span className="font-medium">{t("dataflows.bulkApplication")}</span><select aria-label={t("dataflows.bulkApplication")} value={moveApplication} onChange={event => setMoveApplication(event.target.value)} className="control-surface h-9 rounded-md px-2 text-sm">
-            <option value="">{t("dataflows.bulkKeep", { defaultValue: "Keep current" })}</option>
-            <option value={CLEAR_VALUE}>{t("dataflows.noApplication")}</option>
-            {(applications.data ?? []).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
+          <DataflowCatalogSelect label={t("dataflows.bulkGroup")} value={moveGroup} onValueChange={setMoveGroup}
+            catalogue={groups} disabled={bulk.isPending} emptyLabel={t("dataflows.bulkKeep")} options={groupOptions}
+            clearOption={{ value: CLEAR_VALUE, label: t("dataflows.bulkClearGroup") }} />
+          <DataflowCatalogSelect label={t("dataflows.bulkApplication")} value={moveApplication} onValueChange={setMoveApplication}
+            catalogue={applications} disabled={bulk.isPending} emptyLabel={t("dataflows.bulkKeep")} options={applicationOptions}
+            clearOption={{ value: CLEAR_VALUE, label: t("dataflows.bulkClearApplication") }} />
         </div>
         {bulk.isError && <p role="alert" className="text-sm text-destructive">{t("dataflows.bulkFailed")}</p>}
         <DialogFooter>
-          <Button variant="outline" onClick={() => { setMoveOpen(false); bulk.reset(); }} disabled={bulk.isPending}>{t("cancel")}</Button>
-          <Button disabled={bulk.isPending || moveBody() === null} onClick={() => { const body = moveBody(); if (body) runBulk(body); }}>{t("dataflows.bulkMove")}</Button>
+          <Button variant="outline" onClick={closeBulkDialog} disabled={bulk.isPending}>{t("cancel")}</Button>
+          <Button disabled={confirmation?.action !== "move"} onClick={() => { if (confirmation?.action === "move") runBulk(confirmation); }}>{t("dataflows.bulkMove")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
-    <AlertDialog open={deleteOpen} onOpenChange={open => { if (!open && !bulk.isPending) { setDeleteOpen(false); bulk.reset(); } }}>
-      <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("dataflows.bulkDelete")}</AlertDialogTitle>
-        <AlertDialogDescription>{t("dataflows.bulkSelected", { count: selectedIds.length })}</AlertDialogDescription></AlertDialogHeader>
-        {bulk.isError && <p role="alert" className="text-sm text-destructive">{t("dataflows.bulkFailed")}</p>}
-        <AlertDialogFooter><AlertDialogCancel disabled={bulk.isPending}>{t("cancel")}</AlertDialogCancel>
-          <AlertDialogAction disabled={bulk.isPending || bulkTooLarge} onClick={event => { event.preventDefault(); runBulk({ ids: selectedIds, action: "delete" }); }}>{t("delete")}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
-    <AlertDialog open={!!target} onOpenChange={open => { if (!open && !remove.isPending) setTarget(null); }}>
-      <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); restoreFocus(); }}><AlertDialogHeader><AlertDialogTitle>{t("dataflows.deleteTitle")}</AlertDialogTitle>
-        <AlertDialogDescription>{t("dataflows.deleteDescription", { name: target?.name })}</AlertDialogDescription></AlertDialogHeader>
-        {remove.isError && <p role="alert" className="text-destructive">{t("dataflows.writeFailed")}</p>}
-        <AlertDialogFooter><AlertDialogCancel disabled={remove.isPending}>{t("cancel")}</AlertDialogCancel>
-          <AlertDialogAction disabled={remove.isPending} onClick={event => { event.preventDefault(); if (target && canDelete) remove.mutate(target.id); }}>{t("delete")}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
-    </AlertDialog>
+    <ConfirmDeleteDialog open={bulkDialog?.action === "delete"} onOpenChange={open => { if (!open) closeBulkDialog(); }}
+      title={t("dataflows.bulkDeleteTitle")} cancelLabel={t("cancel")} confirmLabel={t("delete")} cancelDisabled={bulk.isPending}
+      description={<>{t("dataflows.bulkDeleteDescription", { count: selectedIds.length })}
+        {bulk.isError && <span role="alert" className="mt-2 block text-destructive">{t("dataflows.bulkFailed")}</span>}</>}
+      onCloseAutoFocus={bulkFocus.onCloseAutoFocus}
+      confirmProps={{ disabled: confirmation?.action !== "delete", onClick: event => {
+        event.preventDefault();
+        if (confirmation?.action === "delete") runBulk(confirmation);
+      } }} />
+    <ConfirmDeleteDialog open={!!target} onOpenChange={open => { if (!open && !remove.isPending) setTargetId(null); }}
+      title={t("dataflows.deleteTitle")} cancelLabel={t("cancel")} confirmLabel={t("delete")} cancelDisabled={remove.isPending}
+      description={<>{t("dataflows.deleteDescription", { name: target?.name })}
+        {remove.isError && <span role="alert" className="mt-2 block text-destructive">{t("dataflows.writeFailed")}</span>}</>}
+      onCloseAutoFocus={event => { event.preventDefault(); restoreFocus(); }}
+      confirmProps={{ disabled: remove.isPending || !target || !canDelete, onClick: event => {
+        event.preventDefault();
+        if (target && canDelete && !remove.isPending) remove.mutate(target.id);
+      } }} />
   </div>;
 }

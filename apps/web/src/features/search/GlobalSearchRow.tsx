@@ -2,7 +2,6 @@ import type { ElementType, ReactNode } from "react";
 import { Link } from "react-router";
 import { FileText } from "lucide-react";
 import { CommandItem } from "@/shared/ui-primitives/command";
-import { Hint } from "@/shared/ui-shared/Hint";
 import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
 
 /**
@@ -20,7 +19,6 @@ import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
 
 /** 44 px rows on small screens and coarse pointers, dense elsewhere. */
 const ROW_CLASS = "flex w-full min-w-0 items-start gap-2.5 rounded-sm px-2 py-2 text-sm max-md:min-h-11 pointer-coarse:min-h-11";
-const FOCUS_RING = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 /** Fallback icon for a page whose registry path is unknown. */
 export const DEFAULT_PAGE_ICON = FileText;
@@ -67,15 +65,13 @@ export function GlobalSearchRow({
   const content = <>
     <Icon aria-hidden className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
     <div className="flex min-w-0 flex-1 flex-col gap-0.5">
-      {/* The visible title truncates; the full value stays in the DOM text and
-          in the shared Piping hint, so it is read and hovered in full. */}
       {href
-        ? <Hint content={title}><Link to={href} onClick={(event) => { event.stopPropagation(); onNavigate?.(); }} className={`block min-w-0 truncate font-medium ${FOCUS_RING}`}><MatchHighlight text={title} query={query} /></Link></Hint>
-        : <Hint content={title}><span className="block min-w-0 truncate font-medium"><MatchHighlight text={title} query={query} /></span></Hint>}
+        ? <Link to={href} onClick={(event) => { event.stopPropagation(); onNavigate?.(); }} className="font-medium"><MatchHighlight text={title} query={query} /></Link>
+        : <span className="font-medium"><MatchHighlight text={title} query={query} /></span>}
       {(kind || context || action) && <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-        {kind && <span className="min-w-0 truncate text-xs text-muted-foreground">{kind}</span>}
-        {context && <Hint content={context}><span className="min-w-0 truncate text-xs text-muted-foreground"><MatchHighlight text={context} query={query} /></span></Hint>}
-        {action && <Link to={action.href} onClick={(event) => { event.stopPropagation(); onNavigate?.(); }} className={`shrink-0 text-xs underline ${FOCUS_RING}`}>{action.label}</Link>}
+        {kind && <span className="min-w-0 text-xs text-muted-foreground">{kind}</span>}
+        {context && <span className="min-w-0 text-xs text-muted-foreground"><MatchHighlight text={context} query={query} /></span>}
+        {action && <Link to={action.href} onClick={(event) => { event.stopPropagation(); onNavigate?.(); }} className="inline-flex min-w-0 items-center text-xs underline max-md:min-h-[44px] pointer-coarse:min-h-[44px]">{action.label}</Link>}
       </div>}
       {unavailable && <div className="text-xs text-muted-foreground">{unavailable}</div>}
       {details}

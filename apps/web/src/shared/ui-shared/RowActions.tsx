@@ -3,13 +3,10 @@ import type { ComponentPropsWithoutRef } from "react";
 import { Ellipsis } from "lucide-react";
 
 import { cn } from "@/shared/lib/utils";
-import { Button } from "@/shared/ui-primitives/button";
 import { Hint } from "./Hint";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { COMPACT_ICON_BOX } from "@/shared/ui-primitives/controlSize";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 
 export interface RowActionsProps extends ComponentPropsWithoutRef<typeof DropdownMenu> {
   label: string;
@@ -22,7 +19,7 @@ const RowActions = forwardRef<HTMLButtonElement, RowActionsProps>(
   ({ label, disabled, className, contentProps, children, ...props }, ref) => (
     <DropdownMenu {...props}>
       <Hint content={label}>
-        <span className="inline-flex shrink-0 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        <span className="inline-flex shrink-0 rounded-sm"
           tabIndex={disabled ? 0 : undefined} aria-disabled={disabled || undefined} aria-label={disabled ? label : undefined}>
             <DropdownMenuTrigger asChild disabled={disabled}>
               <Button
@@ -31,12 +28,12 @@ const RowActions = forwardRef<HTMLButtonElement, RowActionsProps>(
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                className={cn("size-11 shrink-0 sm:size-8", className)}
+                className={cn(COMPACT_ICON_BOX, className)}
                 aria-label={label}
                 disabled={disabled}
                 onClick={(event) => event.stopPropagation()}
               >
-                <Ellipsis aria-hidden="true" />
+                <Ellipsis className="size-[min(1rem,24px)]" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
         </span>
@@ -44,7 +41,7 @@ const RowActions = forwardRef<HTMLButtonElement, RowActionsProps>(
       <DropdownMenuContent
         align="end"
         {...contentProps}
-        className={cn("min-w-48 max-w-[calc(100vw-2rem)]", contentProps?.className)}
+        className={cn("min-w-[min(12rem,var(--radix-dropdown-menu-content-available-width))]", contentProps?.className)}
         onClick={(event) => {
           event.stopPropagation();
           contentProps?.onClick?.(event);

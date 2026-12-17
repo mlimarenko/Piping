@@ -345,11 +345,19 @@ export interface FieldConfig {
   relationshipsKey?: InventoryEntityKey;
 }
 
+const tagMembershipField: FieldConfig = {
+  key: "tags", label: "inventory.resources.fields.tags", type: "related-multiple", relatedTab: "Tags", tableColumn: false,
+};
+const hostNotesFields: FieldConfig[] = [
+  tagMembershipField,
+  { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
+  { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 1024 },
+];
 const nativeMetadataFields: FieldConfig[] = [
   { key: "description", label: "inventory.resources.fields.description", type: "textarea", maxLength: 200, emptyValue: "", tableColumn: true },
   { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", maxLength: 65535, emptyValue: "" },
   { key: "ownerId", idKey: "ownerId", label: "inventory.resources.fields.owner", type: "related", relatedTab: "Owners", emptyValue: null },
-  { key: "tags", label: "inventory.resources.fields.tags", type: "related-multiple", relatedTab: "Tags", tableColumn: false },
+  tagMembershipField,
 ];
 const wirelessAuthFields: FieldConfig[] = [
   { key: "authType", label: "inventory.resources.fields.authType", type: "select", options: ["open", "wep", "wpa-personal", "wpa-enterprise"], emptyValue: "" },
@@ -464,7 +472,7 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
       { token: "circuits.virtualcircuit", relatedTab: "Virtual Circuits", label: "inventory.resources.objectTypes.circuits.virtualcircuit" },
     ] },
     { key: "priority", label: "inventory.resources.fields.priority", type: "select", options: ["primary", "secondary", "tertiary", "inactive"], emptyValue: null },
-    { key: "tags", label: "inventory.resources.fields.tags", type: "related-multiple", relatedTab: "Tags", tableColumn: false },
+    tagMembershipField,
   ],
   "Cooling Sources": [
     { key: "siteId", idKey: "siteId", label: "inventory.resources.fields.site", type: "related", relatedTab: "Sites", required: true },
@@ -562,13 +570,13 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 1024 },
   ],
   Devices: [
-    coolingMethodField,
     { key: "site", idKey: "siteId", label: "inventory.resources.fields.site", type: "related", relatedTab: "Sites", placeholder: "inventory.resources.fields.sitePlaceholder", required: true },
     { key: "role", idKey: "roleId", label: "inventory.resources.fields.role", type: "related", relatedTab: "Device Roles", placeholder: "inventory.resources.fields.rolePlaceholder" },
     { key: "deviceType", idKey: "deviceTypeId", label: "inventory.resources.fields.deviceType", type: "related", relatedTab: "Device Types", placeholder: "inventory.resources.fields.deviceTypePlaceholder" },
     { key: "platform", idKey: "platformId", label: "inventory.resources.fields.platform", type: "related", relatedTab: "Platforms", placeholder: "inventory.resources.fields.platformPlaceholder" },
     { key: "tenant", idKey: "tenantId", label: "inventory.resources.fields.tenant", type: "related", relatedTab: "Tenants", placeholder: "inventory.resources.fields.tenantPlaceholder" },
     { key: "rackName", idKey: "rackId", label: "inventory.resources.fields.rack", type: "related", relatedTab: "Racks", placeholder: "inventory.resources.fields.rackPlaceholder" },
+    ...hostNotesFields,
     { key: "primaryIp", label: "inventory.resources.fields.primaryIp", type: "text", placeholder: "inventory.resources.fields.primaryIpPlaceholder" },
     // Inline nested editors (Interfaces → IP addresses, Modules) render right
     // under the network fields — the relevant place, not the form's tail. The
@@ -576,13 +584,12 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     // the "primary" toggle that sets this device's primary IP. The secondary
     // detail fields below follow the nested block.
     { key: "id", label: "nestedEditor.title", type: "nested-children", relationshipsKey: "Devices" },
+    coolingMethodField,
     { key: "serial", label: "inventory.resources.fields.serial", type: "text", placeholder: "inventory.resources.fields.serialPlaceholder" },
     { key: "assetTag", label: "inventory.resources.fields.assetTag", type: "text", placeholder: "inventory.resources.fields.assetTagPlaceholder" },
     { key: "position", label: "inventory.resources.fields.position", type: "number", numberMode: "decimal", placeholder: "inventory.resources.fields.positionPlaceholder" },
     { key: "face", label: "inventory.resources.fields.face", type: "text", placeholder: "inventory.resources.fields.facePlaceholder" },
     { key: "airflow", label: "inventory.resources.fields.airflow", type: "text", placeholder: "inventory.resources.fields.airflowPlaceholder" },
-    { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
-    { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 1024 },
   ],
   "Virtual Machines": [
     { key: "virtualMachineType", idKey: "virtualMachineTypeId", label: "inventory.resources.fields.virtualMachineType", type: "related", relatedTab: "Virtual Machine Types", emptyValue: "" },
@@ -591,6 +598,7 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "role", idKey: "roleId", label: "inventory.resources.fields.role", type: "related", relatedTab: "Device Roles", placeholder: "inventory.resources.fields.rolePlaceholder" },
     { key: "platform", idKey: "platformId", label: "inventory.resources.fields.platform", type: "related", relatedTab: "Platforms", placeholder: "inventory.resources.fields.platformPlaceholder", emptyValue: "" },
     { key: "tenant", idKey: "tenantId", label: "inventory.resources.fields.tenant", type: "related", relatedTab: "Tenants", placeholder: "inventory.resources.fields.tenantPlaceholder" },
+    ...hostNotesFields,
     { key: "primaryIp", label: "inventory.resources.fields.primaryIp", type: "text", placeholder: "inventory.resources.fields.primaryIpPlaceholder" },
     // Inline nested editor (VM Interfaces → IP addresses) under the network
     // fields; IP rows carry the "primary" toggle for this VM's primary IP.
@@ -598,8 +606,6 @@ export const fieldsByTab: Record<string, FieldConfig[]> = {
     { key: "vcpus", label: "inventory.resources.fields.vcpus", type: "number", numberMode: "decimal", placeholder: "inventory.resources.fields.vcpusPlaceholder", emptyValue: "" },
     { key: "memory", label: "inventory.resources.fields.memory", type: "number", numberMode: "numeric", placeholder: "inventory.resources.fields.memoryPlaceholder", emptyValue: "" },
     { key: "disk", label: "inventory.resources.fields.disk", type: "number", numberMode: "numeric", placeholder: "inventory.resources.fields.diskPlaceholder" },
-    { key: "description", label: "inventory.resources.fields.description", type: "textarea", placeholder: "inventory.resources.fields.descriptionPlaceholder", maxLength: 255 },
-    { key: "comments", label: "inventory.resources.fields.comments", type: "textarea", placeholder: "inventory.resources.fields.commentsPlaceholder", maxLength: 1024 },
   ],
   // Tenants: group FK + description + comments. TenantPayload accepts both
   // description and comments (verified against schema.gen.ts).

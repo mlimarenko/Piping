@@ -203,9 +203,11 @@ export function parseJsonValidationSchema(
 
 export async function listCustomFields(
   params?: CustomFieldDefinitionListParams,
+  signal?: AbortSignal,
 ): Promise<Paginated<CustomFieldDefinition>> {
   const raw = unwrap(
     await apiClient.GET("/api/v1/custom-fields", {
+      signal,
       params: { query: params },
     }),
   );
@@ -245,7 +247,7 @@ export async function listContentTypes(): Promise<ContentType[]> {
 let contentTypeCatalog: Promise<ContentType[]> | undefined;
 const contentTypeTokenById = new Map<string, string>();
 
-/** Load the single content-type catalog once and index both directions. */
+/** Load the catalog used by synchronous row projections. */
 export async function ensureContentTypeCatalog(): Promise<void> {
   contentTypeCatalog ??= listContentTypes()
     .then((types) => {
@@ -260,14 +262,17 @@ export async function ensureContentTypeCatalog(): Promise<void> {
   await contentTypeCatalog;
 }
 
-/** Content-type UUID for a canonical `app_label.model` token, resolved through
- *  the single `/inventory/content-types` owner and cached for the session.
- *  Fails closed: an unregistered token is rejected instead of writing a guess. */
-export async function contentTypeIdForToken(token: string): Promise<string> {
-  await ensureContentTypeCatalog();
-  const match = (await contentTypeCatalog!).find((type) => type.token === token);
-  if (!match) throw new Error(`Unsupported content type ${token}`);
-  return match.id;
+/** Content-type UUIDs are install-specific; resolve only the requested model. */
+export async function contentTypeIdForToken(token: string, options?: Pick<RequestInit, "signal" | "priority">): Promise<string> {
+  const [app_label, model, ...rest] = token.split(".");
+  if (!app_label || !model || rest.length) throw new Error(`Unsupported content type ${token}`);
+  const types = unwrap(await apiClient.GET("/api/v1/inventory/content-types", {
+    ...options,
+    params: { query: { app_label, model } },
+  }));
+  const [type] = types;
+  if (types.length !== 1 || type?.token !== token || !type.id) throw new Error(`Unsupported content type ${token}`);
+  return type.id;
 }
 
 /** Sync reverse lookup used by read projections; callers preload the catalog
@@ -278,9 +283,10 @@ export function contentTypeTokenForId(id: string): string | undefined {
 
 // ── Choice sets ────────────────────────────────────────────────────────────
 
-export async function listChoiceSets(params?: ChoiceSetListParams): Promise<Paginated<ChoiceSet>> {
+export async function listChoiceSets(params?: ChoiceSetListParams, signal?: AbortSignal): Promise<Paginated<ChoiceSet>> {
   const raw = unwrap(
     await apiClient.GET("/api/v1/custom-field-choice-sets", {
+      signal,
       params: { query: params },
     }),
   );

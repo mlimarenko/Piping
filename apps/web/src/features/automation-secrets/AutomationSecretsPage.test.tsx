@@ -131,7 +131,7 @@ describe("AutomationSecretsPage", () => {
     fireEvent.click(within(guard).getByRole("button", { name: /continue editing/i }));
     expect(key).toHaveValue("draft-key");
     fireEvent.click(within(editor).getByRole("button", { name: /^cancel$/i }));
-    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /^discard/i }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await waitFor(() => expect(screen.queryByTestId("entity-editor-page")).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: /new secret/i }));
     expect(await screen.findByRole("textbox", { name: /^key/i })).toHaveValue("");

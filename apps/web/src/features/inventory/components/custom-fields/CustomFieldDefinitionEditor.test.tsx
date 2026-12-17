@@ -83,6 +83,26 @@ describe("new custom-field scope selection", () => {
     }));
   });
 
+  it("allows clearing a boolean default and disables secret defaults and filtering", () => {
+    render(
+      <CustomFieldDefinitionEditor open onOpenChange={vi.fn()} choiceSets={[]}
+        contentTypes={[]} contentTypesLoading={false} contentTypesError={false}
+        saving={false} onCreate={vi.fn()} onUpdate={vi.fn()} />,
+    );
+    fireEvent.keyDown(screen.getByLabelText(i18n.t("customFields.def.fieldType")), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: i18n.t("customFields.fieldTypes.boolean") }));
+    const defaultValue = screen.getByLabelText(i18n.t("customFields.def.defaultValue"));
+    fireEvent.keyDown(defaultValue, { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "true" }));
+    expect(defaultValue).toHaveTextContent("true");
+    fireEvent.keyDown(defaultValue, { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: i18n.t("inventory.resources.form.noneOption") }));
+    expect(defaultValue).toHaveTextContent(i18n.t("inventory.resources.form.noneOption"));
+    fireEvent.click(screen.getByRole("switch", { name: i18n.t("customFields.def.isSecret") }));
+    expect(defaultValue).toBeDisabled();
+    expect(screen.getByLabelText(i18n.t("customFields.def.filterLogic"))).toBeDisabled();
+  });
+
   it("preserves default_value, filter_logic, is_cloneable, search_weight, and validation_schema when editing only label (PIP-387)", () => {
     const onUpdate = vi.fn();
     render(

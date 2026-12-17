@@ -41,7 +41,7 @@ describe("shared inspector container", () => {
       <h2>Router</h2><button onClick={onClose}>Close card</button>
     </InspectorPane>);
     const dialog = screen.getByRole("dialog", { name: "Router details" });
-    expect(within(dialog).getByRole("heading", { name: "Router" })).toBeVisible();
+    expect(within(dialog).getByRole("heading")).toHaveAccessibleName("Router");
     expect(within(dialog).getAllByRole("button")).toHaveLength(1);
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();

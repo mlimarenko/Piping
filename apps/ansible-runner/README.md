@@ -15,6 +15,24 @@ Only that job's input directory is exposed. Its controller child is mounted
 read-only; it contains delegated job credentials, never callback credentials.
 The supervisor state root and sibling workspaces are not job mounts.
 
+For Kubernetes image resolution, the supervisor requires
+`PIPING_SANDBOX_APPROVED_IMAGE_REPOSITORY`, one canonical registry and repository
+without a tag or digest; `PIPING_SANDBOX_REGISTRY_TOKEN_URL` and
+`PIPING_SANDBOX_REGISTRY_TOKEN_SERVICE`, the pinned HTTPS issuer and service;
+and `PIPING_SANDBOX_REGISTRY_USERNAME` and `PIPING_SANDBOX_REGISTRY_PASSWORD`,
+a read_registry credential scoped to that repository. The supervisor sends the
+credential only to the configured issuer and requests a repository pull token
+for each resolution. It sends that token only to the approved registry over
+HTTPS using system trust, without proxy, redirects or authentication challenge
+following. Only digest references to that repository are accepted; the returned
+manifest bytes must match the digest. Neither a request nor an image reference
+selects the issuer or registry: both are supervisor installation inputs, one
+approved repository and one pinned issuer. A digest for any other repository is
+rejected before network I/O, so the published resolver is not a generic registry
+client. Missing configuration and inaccessible issuers or registries fail
+closed. Credentials and registry network access are operator responsibilities;
+credentials must not be mounted into jobs.
+
 Project files retain their bytes and executable modes. Relative contained
 symlinks are supported; traversal, special files and conflicting paths are
 rejected. Native project configuration is not replaced. Generated inventory,
@@ -39,9 +57,13 @@ interprets legacy role lists and combined role/collection mappings. The separate
 roles/requirements.* and collections/requirements.* conventions remain supported.
 Installation uses the private job HOME; the bootstrap asks Ansible for effective
 search paths before prepending private role/collection locations. A failed
-preparation stops the launch before the playbook runs. Python and system packages
-belong to the selected image. There is no shared writable cache or forced JSON
-stdout callback.
+preparation stops the launch before the playbook runs. Pin a Galaxy dependency
+to an exact release or a Git dependency to a commit in the requirements file.
+Downloads run in the selected runner's sandbox network, without the repository's
+Git credentials. Where downloads are unavailable, preinstall pinned dependencies
+in the execution image and keep runtime requirements files out of the job's
+working directory. Python and system packages belong to the selected image.
+There is no shared writable cache or forced JSON stdout callback.
 
 ## Ansible CLI support
 
@@ -171,6 +193,11 @@ socket is mounted only in the supervisor. Set these installation variables:
 - PIPING_ANSIBLE_STATE_ROOT: absolute persistent supervisor-private directory
 - PIPING_ANSIBLE_JOB_ROOT: separate absolute directory for per-job workspaces
 - PIPING_ANSIBLE_JOB_NETWORK: explicitly authorized job network; empty means none
+- PIPING_SANDBOX_CA_BUNDLE: supervisor-readable PEM bundle projected into jobs;
+  stock Compose uses the image's public roots plus the private callback CA
+  (at most 1 MiB)
+- PIPING_ANSIBLE_RUNNER_REPLICAS: stock Compose supervisor scale; 0 disables
+  local dispatch, and values above one are rejected
 
 The state and workspace directories must be owned by UID/GID 10001. Do not put
 one inside the other. The host workspace path and supervisor workspace path must
@@ -178,12 +205,52 @@ refer to the same directory; the engine resolves bind mounts on the host, not
 inside the supervisor container. Each container mounts only its own child.
 Do not use the control-plane Compose network as the job network.
 
+Stock Compose creates a separate internal job network and an HTTPS
+`ansible-callback` listener on it. The listener exposes only the scoped job
+writeback paths and has no host port. The supervisor and jobs trust a combined
+bundle of the runner image's public roots and the installation CA through
+`PIPING_SANDBOX_CA_BUNDLE`; the CA private key is not retained and the server key
+is mounted only in the listener. A target is reachable only when it joins that
+job network; runner readiness does not imply target routability.
+
 The adapter attaches to Docker's multiplexed byte stream before starting the
 container. Docker logging is disabled for these containers; the supervisor
 redacts known secrets before its durable console storage. Cancellation removes
 the entire container and verifies its absence. Docker deadlines depend on the
 supervisor; startup reconciliation must stop abandoned jobs before accepting
 new work. A supervisor outage is not a daemon-enforced Docker deadline.
+
+## Outbound enrollment and control health
+
+Outbound control is disabled unless `PIPING_ANSIBLE_RUNNER__OUTBOUND_ORIGIN`
+names an installation's HTTPS origin. The stock TLS edge serves the control
+routes directly; the frontend HTTP listener rejects them. With a custom ingress,
+keep the backend port private, deny control on every plaintext ingress, and set
+`X-Forwarded-Proto` and `X-Forwarded-Host` from the TLS listener and request
+authority (including the port). The runner verifies the server certificate and
+does not follow redirects. The bundled Compose runner does not use this setting.
+
+An administrator registers a named runner for one Inventory site. The portal
+uses `POST /api/v1/admin/playbook-runners` (`runner_id`, `site_id`, `name`,
+`grant_sha256`).
+For each issuance or rotation, generate a fresh random 64-character lowercase
+hex grant in private. Send the SHA-256 of that text in `grant_sha256`, not the
+grant itself. Run the returned `--enroll-outbound` command with the grant on
+protected standard input. The node keeps its own credential in its private
+state directory; do not share that directory between nodes.
+
+`piping-ansible-runner --outbound-heartbeat` checks whether the API still
+accepts the node's credential. It opens no listener. A successful heartbeat
+does not test sandbox availability or reachability of any Inventory target.
+Enrollment and heartbeat do not lease work.
+
+An enrolled service also consumes addressed work. A claimed Git acquisition
+resolves its offered immutable image locally before redemption; when that image
+is unavailable the redemption carries no image and the API hands over no
+credentials. A redeemed acquisition runs in the ordinary acquisition sandbox
+within the offered short timeout and the current heartbeat authority, and the
+runner sends at most one result. An interrupted or mismatched redemption is
+never executed, and timeout or shutdown stops the sandbox and its workspace.
 
 ## Kubernetes prerequisites
 
@@ -195,8 +262,10 @@ PIPING_SANDBOX_RUNTIME_DIR, plus:
 - PIPING_SANDBOX_KUBERNETES_NETWORK_POOL: pool selected by its enforced network policy
 - PIPING_SANDBOX_KUBERNETES_POOL_CONTRACT: absolute path of the supervisor-only pool contract file
 - PIPING_SANDBOX_KUBERNETES_SERVICE_ACCOUNT: job identity without API permissions
-- PIPING_SANDBOX_KUBECONFIG: optional supervisor-only configuration file;
-  otherwise kubectl uses the supervisor's in-cluster identity
+- PIPING_SANDBOX_KUBECONFIG: optional supervisor-private kubeconfig file; when
+  unset, kubectl uses the supervisor's in-cluster service-account identity. The
+  supervisor clears ambient kubectl configuration, so it never reads a user's
+  `~/.kube/config` or another process's kubeconfig.
 
 The trusted execution pool is the only supported PID enforcement mode. Its
 contract file is a JSON object with schema_version 1 and exactly these fields:

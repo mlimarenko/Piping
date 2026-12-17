@@ -31,20 +31,25 @@ function RowRemoveButton({ label, onClick, disabled }: Readonly<{ label: string;
   );
 }
 
-type EntrypointsFieldProps = Readonly<{
+type ProjectFilePathsFieldProps = Readonly<{
+  label: string;
+  emptyText: string;
+  addLabel: string;
+  removeLabel: (path: string) => string;
   value: string;
   onChange: (value: string) => void;
   files: string[];
   filesLoading?: boolean;
   filesError?: string;
+  hint?: string;
   projectSelected: boolean;
   projectRevisionMissing: boolean;
   error?: JobDraftError;
   disabled?: boolean;
 }>;
 
-/** Pick playbook entrypoints from the project's saved files; several paths are an ordered list. */
-export function EntrypointsField({ value, onChange, files, filesLoading = false, filesError, projectSelected, projectRevisionMissing, error, disabled = false }: EntrypointsFieldProps) {
+/** Pick ordered project-relative file paths from one verified revision. */
+function ProjectFilePathsField({ label, emptyText, addLabel, removeLabel, value, onChange, files, filesLoading = false, filesError, hint, projectSelected, projectRevisionMissing, error, disabled = false }: ProjectFilePathsFieldProps) {
   const { t } = useTranslation();
   const paths = stringArrayOrNull(value);
   const selected = paths ?? [];
@@ -58,20 +63,21 @@ export function EntrypointsField({ value, onChange, files, filesLoading = false,
       ? t("playbooks.jobDraft.filesUnavailable", { defaultValue: "Project files could not be loaded" })
       : projectRevisionMissing
         ? t("playbooks.jobDraft.noProjectRevision", { defaultValue: "The project has no saved revision" })
-        : t("playbooks.jobDraft.addEntrypoint", { defaultValue: "Add an entrypoint" });
+        : addLabel;
 
   return (
-    <FormField group label={t("playbooks.jobDraft.entrypoints")} className="md:col-span-2">
-      {paths === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
+    <FormField group label={label} className="md:col-span-2">
+      {hint && <p className="text-sm text-muted-foreground">{hint}</p>}
+      {paths === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.invalidValue", { defaultValue: "The saved value is invalid. Re-enter it." })}</p> : null}
       {selected.length === 0 ? (
-        <p className="text-sm text-muted-foreground">{t("playbooks.jobDraft.noEntrypoints", { defaultValue: "No entrypoints selected yet." })}</p>
+        <p className="text-sm text-muted-foreground">{emptyText}</p>
       ) : (
         <ul className="divide-y rounded-md border">
           {selected.map((path, index) => (
             <li key={`${path}-${index}`} className="flex items-center justify-between gap-2 px-3 py-2">
               <code className="min-w-0 break-all text-sm">{path}</code>
               <RowRemoveButton
-                label={t("playbooks.jobDraft.removeEntrypoint", { defaultValue: "Remove {{path}}", path })}
+                label={removeLabel(path)}
                 disabled={disabled}
                 onClick={() => onChange(formatStringArray(selected.filter((_, row) => row !== index)))}
               />
@@ -81,7 +87,7 @@ export function EntrypointsField({ value, onChange, files, filesLoading = false,
       )}
       <SearchableSelect
         value=""
-        aria-label={t("playbooks.jobDraft.entrypoints")}
+        aria-label={label}
         items={available}
         disabled={disabled || !projectSelected || projectRevisionMissing || Boolean(filesError) || filesLoading}
         isLoading={filesLoading}
@@ -94,6 +100,56 @@ export function EntrypointsField({ value, onChange, files, filesLoading = false,
       <JobFieldError code={error} />
     </FormField>
   );
+}
+
+type EntrypointsFieldProps = Readonly<{
+  value: string;
+  onChange: (value: string) => void;
+  files: string[];
+  filesLoading?: boolean;
+  filesError?: string;
+  hint?: string;
+  projectSelected: boolean;
+  projectRevisionMissing: boolean;
+  error?: JobDraftError;
+  disabled?: boolean;
+}>;
+
+/** Pick playbook entrypoints from the project's saved files; several paths are an ordered list. */
+export function EntrypointsField(props: EntrypointsFieldProps) {
+  const { t } = useTranslation();
+  return <ProjectFilePathsField
+    {...props}
+     label={t("playbooks.jobDraft.entrypoints", { defaultValue: "Playbook files" })}
+    emptyText={t("playbooks.jobDraft.noEntrypoints", { defaultValue: "No entrypoints selected yet." })}
+    addLabel={t("playbooks.jobDraft.addEntrypoint", { defaultValue: "Add an entrypoint" })}
+    removeLabel={(path) => t("playbooks.jobDraft.removeEntrypoint", { defaultValue: "Remove {{path}}", path })}
+  />;
+}
+
+type InventoryFilesFieldProps = Readonly<{
+  value: string;
+  onChange: (value: string) => void;
+  files: string[];
+  filesLoading?: boolean;
+  filesError?: string;
+  hint?: string;
+  projectSelected: boolean;
+  projectRevisionMissing: boolean;
+  error?: JobDraftError;
+  disabled?: boolean;
+}>;
+
+/** Pick native inventory files from the same verified revision as the entrypoints. */
+export function InventoryFilesField(props: InventoryFilesFieldProps) {
+  const { t } = useTranslation();
+  return <ProjectFilePathsField
+    {...props}
+    label={t("playbooks.jobDraft.inventoryFiles", { defaultValue: "Inventory files" })}
+    emptyText={t("playbooks.jobDraft.noInventoryFiles", { defaultValue: "No inventory files selected yet." })}
+    addLabel={t("playbooks.jobDraft.addInventoryFile", { defaultValue: "Add inventory file" })}
+    removeLabel={(path) => t("playbooks.jobDraft.removeInventoryFile", { defaultValue: "Remove {{path}}", path })}
+  />;
 }
 
 type EnvironmentFieldProps = Readonly<{
@@ -112,7 +168,7 @@ export function EnvironmentField({ value, onChange, error, disabled = false }: E
 
   return (
     <FormField group label={t("playbooks.jobDraft.environment", { defaultValue: "Environment variables" })} className="md:col-span-2">
-      {environment === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
+      {environment === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.invalidValue", { defaultValue: "The saved value is invalid. Re-enter it." })}</p> : null}
       {rows.length > 0 ? (
         <div className="space-y-2">
           {rows.map(([name, item], index) => (
@@ -177,7 +233,7 @@ export function SecretReferencesField({ value, onChange, secrets, secretsLoading
   return (
     <FormField group label={t("playbooks.jobDraft.secretReferences", { defaultValue: "Secret references" })} className="md:col-span-2">
       <p className="text-xs text-muted-foreground">{t("playbooks.jobDraft.secretReferencesHint", { defaultValue: "Each row exports a named secret into the run environment. Values are never shown." })}</p>
-      {references === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.fixInvalidJson", { defaultValue: "Fix the entrypoint JSON in advanced options." })}</p> : null}
+      {references === null ? <p className="text-xs text-status-warning">{t("playbooks.jobDraft.invalidValue", { defaultValue: "The saved value is invalid. Re-enter it." })}</p> : null}
       {rows.length > 0 ? (
         <div className="space-y-2">
           {rows.map(([name, secretId], index) => {
@@ -196,11 +252,11 @@ export function SecretReferencesField({ value, onChange, secrets, secretsLoading
                   items={secretItems}
                   disabled={disabled || references === null}
                   isLoading={secretsLoading}
-                  selectedLabel={selected ? undefined : secretId}
+                  selectedLabel={selected ? undefined : t("playbooks.jobDraft.secretUnavailable", { defaultValue: "Secret unavailable" })}
                   onValueChange={(id) => commit(rows.map((row, i) => (i === index ? [row[0], id] : row)))}
                   placeholder={t("playbooks.page.secrets.selectSecret")}
                   searchPlaceholder={t("search")}
-                  triggerClassName="h-9 min-w-0 flex-1"
+                  triggerClassName="flex-1"
                   emptyText={t("playbooks.page.secrets.noSecrets")}
                 />
                 <RowRemoveButton

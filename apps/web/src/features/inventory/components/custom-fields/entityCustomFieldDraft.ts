@@ -51,11 +51,31 @@ export function customFieldDraftValues(definitions: CustomFieldDefinition[], fie
 
 const missing = (value: DraftValue | undefined) => value === undefined || (typeof value === "string" ? value.trim() === "" : Array.isArray(value) && value.length === 0);
 
-export function customFieldDraftErrors(definitions: CustomFieldDefinition[], values: Record<string, DraftValue>, state: EntityCustomFieldDraft, create: boolean, choices: Map<string, ChoiceSet>): Map<string, CustomFieldValidationError> {
+/** One RFC3339 conversion shared by validation and payload serialization. */
+function serializedDatetime(def: CustomFieldDefinition, value: string, create: boolean, dirty: boolean): string | undefined {
+  const originalDefault = def.default_value;
+  // A zone-less wall time cannot distinguish the two DST overlap instants.
+  const preserveDefault = create && (!dirty || def.ui_editable !== "yes") &&
+    typeof originalDefault === "string" && DATETIME_ZONE_SUFFIX.test(originalDefault) &&
+    value === toCustomFieldDraft(def, originalDefault, true);
+  const local = preserveDefault && typeof originalDefault === "string"
+    ? originalDefault
+    : value.length === 16 ? `${value}:00` : value;
+  const date = new Date(local);
+  if (Number.isNaN(date.getTime())) return undefined;
+  return preserveDefault ? local : date.toISOString();
+}
+
+export function customFieldDraftErrors(definitions: CustomFieldDefinition[], values: Record<string, DraftValue>, state: EntityCustomFieldDraft, create: boolean, choices: Map<string, ChoiceSet>, stored: Record<string, unknown> | undefined): Map<string, CustomFieldValidationError> {
   const errors = new Map<string, CustomFieldValidationError>();
   for (const def of definitions) {
     const supplied = state.dirty.includes(def.name);
     const value = values[def.name];
+    if (!create && def.required && !supplied && !Object.hasOwn(stored ?? {}, def.name)) {
+      errors.set(def.name, new CustomFieldValidationError(def.label, def.ui_editable === "yes" ? "required" : "uneditable"));
+      continue;
+    }
+    if (!create && !state.dirty.length) continue;
     if (create && def.required && def.ui_editable !== "yes" && (def.default_value == null || missing(value))) {
       errors.set(def.name, new CustomFieldValidationError("", "uneditable"));
       continue;
@@ -86,6 +106,10 @@ export function customFieldDraftErrors(definitions: CustomFieldDefinition[], val
         errors.set(def.name, new CustomFieldValidationError(def.label, "invalid"));
       }
     }
+    const serializes = create ? (def.required || (supplied && def.ui_editable === "yes")) : supplied;
+    if (!def.is_secret && def.field_type === "datetime" && serializes && typeof value === "string" && serializedDatetime(def, value, create, supplied) === undefined) {
+      errors.set(def.name, new CustomFieldValidationError(def.label, "invalid"));
+    }
     if ((def.field_type === "object" && !isUuid(value)) || (def.field_type === "multiobject" && (!Array.isArray(value) || value.some(id => !isUuid(id))))) {
       errors.set(def.name, new CustomFieldValidationError(def.label, "invalid"));
     }
@@ -99,11 +123,10 @@ export function customFieldDraftErrors(definitions: CustomFieldDefinition[], val
 
 /** Edit keeps the established full non-secret projection and only edited secrets;
  * create includes required values and operator edits, never optional untouched secrets. */
-export function buildCustomFieldDraftPayload(definitions: CustomFieldDefinition[], values: Record<string, DraftValue>, state: EntityCustomFieldDraft, create: boolean, choices: Map<string, ChoiceSet>): Record<string, unknown> | undefined {
-  if (!create && state.dirty.length === 0) return undefined;
-  const errors = customFieldDraftErrors(definitions, values, state, create, choices);
+export function buildCustomFieldDraftPayload(definitions: CustomFieldDefinition[], values: Record<string, DraftValue>, state: EntityCustomFieldDraft, create: boolean, errors: ReadonlyMap<string, CustomFieldValidationError>): Record<string, unknown> | undefined {
   const first = errors.values().next().value;
   if (first) throw first;
+  if (!create && state.dirty.length === 0) return undefined;
   const out: Record<string, unknown> = {};
   for (const def of definitions) {
     const dirty = state.dirty.includes(def.name);
@@ -117,15 +140,9 @@ export function buildCustomFieldDraftPayload(definitions: CustomFieldDefinition[
     } else if (def.field_type === "json") out[def.name] = JSON.parse(value);
     else if (def.field_type === "integer" || def.field_type === "decimal") out[def.name] = Number(value);
     else if (def.field_type === "datetime" && (create || dirty)) {
-      const originalDefault = def.default_value;
-      // A zone-less wall time cannot distinguish the two DST overlap instants.
-      const preserveDefault = create && (!dirty || def.ui_editable !== "yes") &&
-        typeof originalDefault === "string" && DATETIME_ZONE_SUFFIX.test(originalDefault) &&
-        value === toCustomFieldDraft(def, originalDefault, true);
-      const local = preserveDefault ? originalDefault : value.length === 16 ? `${value}:00` : value;
-      const date = new Date(local);
-      if (Number.isNaN(date.getTime())) throw new CustomFieldValidationError(def.label, "invalid");
-      out[def.name] = preserveDefault ? originalDefault : date.toISOString();
+      const serialized = serializedDatetime(def, value, create, dirty);
+      if (serialized === undefined) throw new CustomFieldValidationError(def.label, "invalid");
+      out[def.name] = serialized;
     } else out[def.name] = value;
   }
   return Object.keys(out).length > 0 ? out : undefined;

@@ -1,4 +1,4 @@
-import { Suspense, useRef, useCallback, useEffect, useEffectEvent, useState, type CSSProperties } from "react";
+import { Suspense, useId, useRef, useCallback, useEffect, useEffectEvent, useLayoutEffect, useState, type CSSProperties } from "react";
 import { useTranslation } from "react-i18next";
 import { X, XCircle, ChevronUp, ChevronDown, ChevronLeft, ChevronRight, WifiOff, Loader2, RotateCcw, ExternalLink, PanelBottom, PanelRight, SquareStack, ListChecks } from "lucide-react";
 import { beginPanelPointerResize } from "@/shared/ui-shared/panelPointerResize";
@@ -6,13 +6,14 @@ import SessionPaneChrome, { PaneActionItems } from "./SessionPaneChrome";
 import { paneRectStyle, defaultSessionPaneLayout, normalizeSessionPaneLayout, reconcilePaneLayout, selectPaneSession, sessionPanes, paneGeometry, paneSplitBounds, resizePaneSplit, MIN_SESSION_PANE_SIZE, type SessionPaneLayout } from "./sessionPaneLayout";
 import SessionProtocolIcon from "./SessionProtocolIcon";
 import { Button } from "@/shared/ui-primitives/button";
-import { Hint } from "@/shared/ui-shared/Hint";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shared/ui-primitives/tabs";
+import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import { ErrorBoundary } from "@/shared/ui-shared/ErrorBoundary";
 import PageState from "@/shared/ui-shared/PageState";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import PaneResizer from "@/shared/ui-shared/PaneResizer";
+import TabStrip from "@/shared/ui-shared/TabStrip";
 import { clampConnectionsPanelSize, CONNECTIONS_PANEL_MIN_SIZES } from "./panelState";
 import LiveSessionViewer from "@/features/connections/components/connections/LiveSessionViewer";
 import SessionHealthBar from "@/features/connections/components/connections/SessionHealthBar";
@@ -41,6 +42,7 @@ import type { LiveSession } from "@/features/connections/ConnectionsWorkspace";
 import { isSessionWsConnectable } from "@/features/connections/adapters/ws/urls";
 import { lazyRoute } from "@/shared/lib/routeLazy";
 import { playbookStatusDotClassName, type PlaybookTab } from "@/features/playbooks/playbookTabs";
+import type { ManagedLaunchCreatedHandler } from "@/features/playbooks/ManagedLaunchPreparation";
 import { runStatusLabelKey } from "@/features/playbooks/runPhase";
 import { playbookRunGroupHref } from "@/features/playbooks/playbookNavigation";
 
@@ -71,48 +73,6 @@ function fileBrowserAvailableSize(
   return axisSize - FILE_BROWSER_TERMINAL_RESERVED_SIZE[placement];
 }
 
-/**
- * Single-line label that ellipsis-truncates at rest and, only when the text
- * actually overflows, scrolls the full value as a marquee while the parent
- * `.connection-tab` is hovered. Overflow is measured in JS because CSS alone
- * can't gate the animation on "is this truncated"; the `.connection-tab:hover`
- * rule + keyframes live in index.css. Honors prefers-reduced-motion there.
- */
-function MarqueeText({ text, className }: { text: string; className?: string }) {
-  const innerRef = useRef<HTMLSpanElement>(null);
-  const [overflowPx, setOverflowPx] = useState(0);
-
-  useEffect(() => {
-    const el = innerRef.current;
-    if (!el) return;
-    const measure = () => setOverflowPx(Math.max(0, el.scrollWidth - el.clientWidth));
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [text]);
-
-  const overflowing = overflowPx > 0;
-  // Constant scroll speed (~45px/s), clamped so short and very long names both
-  // stay readable rather than scaling duration linearly without bound.
-  const durationS = Math.min(12, Math.max(2.5, overflowPx / 45));
-
-  return (
-    <span className={cn("relative block min-w-0 flex-1 overflow-hidden", className)}>
-      <span
-        ref={innerRef}
-        className="connection-tab-name font-medium"
-        data-overflowing={overflowing ? "true" : "false"}
-        style={overflowing
-          ? ({ "--marquee-shift": `-${overflowPx}px`, "--marquee-duration": `${durationS}s` } as CSSProperties)
-          : undefined}
-      >
-        {text}
-      </span>
-    </span>
-  );
-}
-
 interface Props {
   onInspectSession?: (session: LiveSession) => void;
   canInspectSession?: (session: LiveSession) => boolean;
@@ -132,6 +92,7 @@ interface Props {
   activePlaybookTabId: string | null;
   onSelectPlaybookTab: (id: string) => void;
   onClosePlaybookTab: (id: string) => void;
+  onPlaybookLaunchCreated?: ManagedLaunchCreatedHandler;
   /**
    * Open every session in a single new window, preserving the current tab
    * order. Optional: the in-panel close-all button is always available, but
@@ -165,7 +126,7 @@ function desktopPanelStyleFor(
   expanded: boolean,
   size: number,
 ): CSSProperties {
-  if (isBottom) return { height: size };
+  if (isBottom) return expanded ? { height: size } : { height: "2.75rem" };
   if (expanded) return { width: size, flexShrink: 0, order: 1 };
   return { width: 36, order: 1 };
 }
@@ -177,7 +138,7 @@ const ConnectionsPanel = ({
   sessions, activeSessionId, onSelectSession: notifySessionSelection, onCloseSession, onDetachSession,
   onDetachAllSessions, onReorderSessions,
   onCloseAllSessions, onReconnectSession, onSessionStatusChange,
-  playbookTabs, activePlaybookTabId, onSelectPlaybookTab, onClosePlaybookTab,
+  playbookTabs, activePlaybookTabId, onSelectPlaybookTab, onClosePlaybookTab, onPlaybookLaunchCreated,
   expanded, onToggleExpand, dockPosition, onChangeDock, panelSize, panelMaxSize, onPanelResize
 }: Props) => {
   const { t } = useTranslation();
@@ -251,7 +212,13 @@ const ConnectionsPanel = ({
     const selected = sessionPanes(next.root).find(pane => pane.id === next.focusedPaneId)?.sessionId;
     if (selected !== activeSessionId) notifySessionSelection(selected ?? null);
   };
-  const onSelectSession = (sessionId: string) => notifySessionSelection(sessionId);
+  const activeTab = activePlaybookTab ? `playbook:${activePlaybookTab.id}` : showingGroup ? "group" : `session:${activeSessionId}`;
+  const panelId = useId();
+  const selectTab = (value: string) => {
+    if (value === "group") notifySessionSelection(focusedSessionId ?? null);
+    else if (value.startsWith("session:")) notifySessionSelection(value.slice(8));
+    else if (value.startsWith("playbook:")) onSelectPlaybookTab(value.slice(9));
+  };
   const focusPane = (paneId: string) => changePaneLayout({ ...layout, focusedPaneId: paneId });
   const geometry = paneGeometry(layout.root, undefined, mobile);
   const singleOccupiedPane = !showingGroup && Boolean(activeSession);
@@ -291,51 +258,7 @@ const ConnectionsPanel = ({
     useState<FileBrowserSplitBounds | null>(null);
   const fileBrowserStateRef = useRef(fileBrowserState);
   const fileBrowserSplitObserverRef = useRef<ResizeObserver | null>(null);
-  // Connection tab strip: vertical mouse wheel scrolls the tabs horizontally
-  // (native non-passive listener — React's synthetic onWheel is passive and
-  // can't preventDefault), and we track overflow so the paging arrows show only
-  // when there is somewhere to scroll.
   const tabBarNode = useRef<HTMLDivElement | null>(null);
-  const tabBarCleanup = useRef<(() => void) | null>(null);
-  const [tabScroll, setTabScroll] = useState({ left: false, right: false });
-  const updateTabScroll = useCallback(() => {
-    const node = tabBarNode.current;
-    if (!node) return;
-    const max = node.scrollWidth - node.clientWidth;
-    setTabScroll((current) => {
-      const next = { left: node.scrollLeft > 1, right: node.scrollLeft < max - 1 };
-      return current.left === next.left && current.right === next.right ? current : next;
-    });
-  }, []);
-  const tabBarRef = useCallback((node: HTMLDivElement | null) => {
-    tabBarCleanup.current?.();
-    tabBarCleanup.current = null;
-    tabBarNode.current = node;
-    if (!node) return;
-    const onWheel = (event: WheelEvent) => {
-      if (node.scrollWidth <= node.clientWidth) return;
-      // Leave horizontal-intent (trackpad) scrolling to the browser.
-      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
-      event.preventDefault();
-      node.scrollLeft += event.deltaY;
-    };
-    node.addEventListener("wheel", onWheel, { passive: false });
-    node.addEventListener("scroll", updateTabScroll, { passive: true });
-    const observer =
-      typeof ResizeObserver !== "undefined" ? new ResizeObserver(updateTabScroll) : null;
-    observer?.observe(node);
-    updateTabScroll();
-    tabBarCleanup.current = () => {
-      node.removeEventListener("wheel", onWheel);
-      node.removeEventListener("scroll", updateTabScroll);
-      observer?.disconnect();
-    };
-  }, [updateTabScroll]);
-  const scrollTabs = useCallback((direction: -1 | 1) => {
-    const node = tabBarNode.current;
-    if (!node) return;
-    node.scrollBy({ left: direction * Math.max(120, node.clientWidth * 0.7), behavior: "smooth" });
-  }, []);
   const handleRdpFilesystem = useCallback((sessionId: string, fs: RdpFilesystem | null) => {
     setRdpFilesystems((current) => {
       if (fs) return { ...current, [sessionId]: fs };
@@ -469,11 +392,17 @@ const ConnectionsPanel = ({
     fileBrowserStateRef.current = fileBrowserState;
   }, [fileBrowserState]);
 
-  // Adding/removing a tab changes scrollWidth without resizing the container,
-  // so recompute the arrow/overflow state when the session set or dock changes.
-  useEffect(() => {
-    updateTabScroll();
-  }, [sessions.length, playbookTabs.length, expanded, dockPosition, updateTabScroll]);
+  const returnToTab = useRef(false);
+  const wasVisible = useRef(visible);
+  useLayoutEffect(() => {
+    const revealed = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if ((!revealed && !returnToTab.current) || !expanded || !visible) return;
+    returnToTab.current = false;
+    if (document.activeElement === document.body) {
+      tabBarNode.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    }
+  }, [activeTab, sessions.length, playbookTabs.length, expanded, visible]);
 
   const setFileBrowserSplitElement = useCallback((node: HTMLDivElement | null) => {
     fileBrowserSplitObserverRef.current?.disconnect();
@@ -503,27 +432,12 @@ const ConnectionsPanel = ({
     fileBrowserSplitObserverRef.current = observer;
   }, [setFileBrowserSplitBounds]);
 
-  // Only render an icon for in-progress states (connecting / reconnecting). For
-  // steady states the colored left accent on the tab already conveys status,
-  // so an extra wifi/wifi-off icon would just be visual noise next to the
-  // protocol icon.
   const statusIcon = (status: LiveSession["status"]) => {
     switch (status) {
-      case "connecting": return <Loader2 className="h-3 w-3 animate-spin text-status-warning" />;
-      case "reconnecting": return <RotateCcw className="h-3 w-3 animate-spin text-status-warning" />;
-      default: return null;
-    }
-  };
-
-  // Status-colored left accent so connection state reads at a glance, even
-  // before the icon is parsed.
-  const statusBorderClass = (status: LiveSession["status"]) => {
-    switch (status) {
-      case "connected": return "border-l-status-positive";
-      case "connecting":
-      case "reconnecting": return "border-l-status-warning";
-      case "failed": return "border-l-status-negative";
-      default: return "border-l-border/40";
+      case "connected": return <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-status-positive" />;
+      case "connecting": return <Loader2 className="size-3 shrink-0 motion-safe:animate-spin text-status-warning" />;
+      case "reconnecting": return <RotateCcw className="size-3 shrink-0 motion-safe:animate-spin text-status-warning" />;
+      default: return <WifiOff className={cn("size-3 shrink-0", status === "failed" && "text-status-negative")} />;
     }
   };
 
@@ -608,8 +522,7 @@ const ConnectionsPanel = ({
   // A horizontal tab bar clips its labels/controls there, so render a vertical
   // rail instead: stacked session icons + the expand / dock / close controls.
   const collapsedRail = !expanded && !isBottom;
-  const desktopPanelSize = expanded ? panelSize : 36;
-  const desktopPanelStyle = desktopPanelStyleFor(isBottom, expanded, desktopPanelSize);
+  const desktopPanelStyle = desktopPanelStyleFor(isBottom, expanded, panelSize);
   const panelStyle = mobile
     ? { height: "var(--session-viewport-height, 100dvh)", top: "var(--session-viewport-top, 0px)" }
     : desktopPanelStyle;
@@ -634,30 +547,39 @@ const ConnectionsPanel = ({
           onResize={onPanelResize} label={t("connections.workspace.resizeSessions")} />
       )}
 
-      <SurfaceCard className={cn("flex flex-col flex-1 overflow-hidden min-h-0 min-w-0 rounded-none", !isBottom && "rounded-l-lg")}>
+      <Tabs value={activeTab} onValueChange={selectTab} asChild>
+      <SurfaceCard className={cn("@container/session relative flex flex-col flex-1 overflow-hidden min-h-0 min-w-0 rounded-none", !isBottom && "rounded-l-lg")}>
+        {!mobile && <Hint content={expanded ? t("connections.collapse") : t("connections.expand")}><Button
+          className="absolute right-0 top-1.5 z-20" variant="ghost" size="icon-sm"
+          onClick={onToggleExpand} aria-label={expanded ? t("connections.collapse") : t("connections.expand")}>
+          {isBottom ? (expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />)
+            : (expanded ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />)}
+        </Button></Hint>}
         {/* Collapsed right-dock rail: vertical strip so labels/controls stay visible */}
         {collapsedRail ? (
-          <div className="flex flex-1 flex-col items-center w-full py-1.5 gap-1 min-h-0">
-            <Hint content={t("connections.expand")}><Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={onToggleExpand}
-              aria-label={t("connections.expand")}
-            >
-              <ChevronLeft className="h-4 w-4" />
-            </Button></Hint>
+          <div className="flex flex-1 flex-col items-center w-full pt-10 pb-1.5 gap-1 min-h-0">
             <div className="w-6 border-t border-border/30 my-0.5" />
-            <div role="tablist" className="flex flex-col items-center gap-1 w-full overflow-y-auto min-h-0">
-              {sessions.map(session => (
+            <div role="toolbar" aria-label={t("connections.switchSession")} aria-orientation="vertical" className="flex flex-col items-center gap-1 w-full overflow-y-auto min-h-0"
+              onKeyDown={event => {
+                if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+                const tabs = Array.from(event.currentTarget.querySelectorAll("button"));
+                const index = tabs.indexOf(event.target as HTMLButtonElement);
+                if (index < 0 || !tabs.length) return;
+                event.preventDefault();
+                const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+                  : (index + (event.key === "ArrowDown" ? 1 : -1) + tabs.length) % tabs.length;
+                tabs[next]?.focus();
+              }}>
+              {sessions.map((session, index) => (
                 <Hint key={session.id} content={`${session.protocol.toUpperCase()} · ${session.hostName} · ${statusLabel(session.status)}`}><button
                   type="button"
-                  role="tab"
-                  aria-selected={session.id === activeSessionId}
-                  onClick={() => { onSelectSession(session.id); onToggleExpand(); }}
+                  aria-current={!activePlaybookTab && session.id === activeSessionId}
+                  tabIndex={!activePlaybookTab && (session.id === activeSessionId || (!activeSessionId && index === 0)) ? 0 : -1}
+                  onClick={() => { returnToTab.current = true; notifySessionSelection(session.id); onToggleExpand(); }}
                   aria-label={`${session.protocol.toUpperCase()} · ${session.hostName} · ${statusLabel(session.status)}`}
                   className={cn(
                     "flex w-7 flex-col items-center gap-1 rounded-md py-1.5 transition-colors shrink-0",
-                    session.id === activeSessionId
+                    !activePlaybookTab && session.id === activeSessionId
                       ? "bg-accent text-foreground"
                       : "text-muted-foreground hover:text-foreground hover:bg-accent"
                   )}
@@ -666,12 +588,12 @@ const ConnectionsPanel = ({
                   <SessionProtocolIcon protocol={session.protocol} compact />
                 </button></Hint>
               ))}
-              {playbookTabs.map(tab => (
+              {playbookTabs.map((tab, index) => (
                 <Hint key={tab.id} content={`${tab.playbookName} · ${tab.hostSummary} · ${t(runStatusLabelKey(tab.phase))}`}><button
                   type="button"
-                  role="tab"
-                  aria-selected={tab.id === activePlaybookTabId}
-                  onClick={() => { onSelectPlaybookTab(tab.id); onToggleExpand(); }}
+                  aria-current={tab.id === activePlaybookTabId}
+                  tabIndex={tab.id === activePlaybookTabId || (!activeSessionId && !activePlaybookTabId && sessions.length === 0 && index === 0) ? 0 : -1}
+                  onClick={() => { returnToTab.current = true; onSelectPlaybookTab(tab.id); onToggleExpand(); }}
                   aria-label={`${tab.playbookName} · ${tab.hostSummary} · ${t(runStatusLabelKey(tab.phase))}`}
                   className={cn(
                     "relative flex w-7 flex-col items-center gap-1 rounded-md py-1.5 transition-colors shrink-0",
@@ -712,80 +634,36 @@ const ConnectionsPanel = ({
           </div>
         ) : (
         /* Tab bar */
-        <div className={cn("flex min-w-0 items-center border-b border-border/30 shrink-0", mobile ? "h-11" : "h-9")}>
+        <div data-session-controls className={cn("flex min-w-0 items-center shrink-0 min-h-11 border-b border-border", mobile && "flex-wrap", !mobile && "pr-9",
+          expanded && "@max-[19rem]/session:flex-wrap")}>
           {mobile && (
             <Button variant="ghost" size="icon" className="size-11 shrink-0"
               onClick={onToggleExpand} aria-label={t("connections.detachedGroupBack")}>
               <ChevronLeft className="size-5" aria-hidden="true" />
             </Button>
           )}
-          {mobile ? (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant="ghost" className="h-11 min-w-0 flex-1 justify-start gap-2 px-2"
-                  aria-label={t("connections.switchSession")}>
-                  {activePlaybookTab ? <ListChecks className="size-4 shrink-0" aria-hidden="true" />
-                    : activeSession ? <SessionProtocolIcon protocol={activeSession.protocol} />
-                      : <SquareStack className="size-4 shrink-0" aria-hidden="true" />}
-                  <span className="min-w-0 flex-1 truncate text-left">
-                    {activePlaybookTab?.playbookName ?? activeSession?.hostName ?? t("connections.panes.group")}
-                  </span>
-                  <span className="text-xs tabular-nums text-muted-foreground">{sessions.length + playbookTabs.length}</span>
-                  <ChevronDown className="size-4 shrink-0" aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="start" className="w-80 max-w-[calc(100vw-1rem)]">
-                <DropdownMenuRadioGroup
-                  value={activePlaybookTab ? `playbook:${activePlaybookTab.id}` : activeSession ? `session:${activeSession.id}` : "group"}
-                  onValueChange={(value) => {
-                    if (value === "group") notifySessionSelection(focusedSessionId ?? null);
-                    else if (value.startsWith("session:")) onSelectSession(value.slice(8));
-                    else if (value.startsWith("playbook:")) onSelectPlaybookTab(value.slice(9));
-                  }}>
-                  {panes.length > 1 && <DropdownMenuRadioItem value="group" className="min-h-11 gap-2 whitespace-normal">
-                    <SquareStack className="size-4 shrink-0" aria-hidden="true" />
-                    {t("connections.panes.group")} · {groupedSessions.length}
-                  </DropdownMenuRadioItem>}
-                  {sessions.map(session => <DropdownMenuRadioItem key={session.id} value={`session:${session.id}`}
-                    className="min-h-11 gap-2 whitespace-normal">
-                    <SessionProtocolIcon protocol={session.protocol} />
-                    <span className="min-w-0 flex-1 break-words">{session.hostName}
-                      <span className="block text-xs text-muted-foreground">{session.protocol.toUpperCase()} · {statusLabel(session.status)}</span>
-                    </span>
-                  </DropdownMenuRadioItem>)}
-                  {sessions.length > 0 && playbookTabs.length > 0 && <DropdownMenuSeparator />}
-                  {playbookTabs.map(tab => <DropdownMenuRadioItem key={tab.id} value={`playbook:${tab.id}`}
-                    className="min-h-11 gap-2 whitespace-normal">
-                    <ListChecks className="size-4 shrink-0" aria-hidden="true" />
-                    <span className="min-w-0 flex-1 break-words">{tab.playbookName}
-                      <span className="block text-xs text-muted-foreground">{tab.hostSummary} · {t(runStatusLabelKey(tab.phase))}</span>
-                    </span>
-                  </DropdownMenuRadioItem>)}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          ) : <div className="relative flex items-center flex-1 min-w-0">
-            {tabScroll.left && (
-              <button
-                type="button"
-                onClick={() => scrollTabs(-1)}
-                aria-label={t("connections.scrollTabsLeft")}
-                className="absolute left-0 top-0 z-10 inline-flex h-full min-w-6 items-center justify-center border-r border-border bg-card text-muted-foreground hover:text-foreground"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-            )}
-            <div ref={tabBarRef} className="flex items-center w-full overflow-x-auto tab-strip-scroll gap-px px-1 min-w-0" role="tablist">
-            {panes.length > 1 && <Hint content={groupedSessions.map(session => `${session.protocol.toUpperCase()} · ${session.hostName}`).join("\n")}><button type="button" role="tab" aria-selected={!activePlaybookTabId && showingGroup}
-              className="connection-tab flex min-w-0 shrink-0 items-center gap-1.5 rounded-t-md bg-accent px-3 py-1.5 text-sm font-medium"
-              onClick={() => notifySessionSelection(focusedSessionId ?? null)}>
+          <TabStrip className={cn("session-tab-strip min-w-0 flex-1", mobile && "order-last basis-full",
+            expanded && "@max-[19rem]/session:order-last @max-[19rem]/session:basis-full")}>
+            <TabsList ref={tabBarNode} aria-label={t("connections.switchSession")}
+              onMouseDownCapture={event => {
+                // Pressing the current tab dismisses the inspector without changing tabs.
+                if (event.button === 0 && !event.ctrlKey && (event.target as Element).closest('[role="tab"][aria-selected="true"]')) selectTab(activeTab);
+              }}
+              onKeyDown={event => {
+                if (["Enter", " "].includes(event.key) && (event.target as Element).matches('[role="tab"][aria-selected="true"]')) selectTab(activeTab);
+              }}>
+            {panes.length > 1 && <Hint content={groupedSessions.map(session => `${session.protocol.toUpperCase()} · ${session.hostName}`).join("\n")}><TabsTrigger value="group" aria-controls={panelId}
+              className="flex min-w-0 items-center gap-1.5 text-sm">
               <SquareStack className="size-4 shrink-0" aria-hidden="true" />
               {t("connections.panes.group")} · {groupedSessions.length}
-            </button></Hint>}
+            </TabsTrigger></Hint>}
             <TooltipProvider delayDuration={300}>
-            {sessions.map((session, index) => groupedSessions.some(member => member.id === session.id) ? null : (
+            {sessions.map((session, index) => {
+              if (groupedSessions.some(member => member.id === session.id)) return null;
+              const details = !mobile && (session.hostRole || session.hostSite || session.hostRegion || session.hostTenant || session.hostCluster);
+              const labelClass = "line-clamp-2 min-w-0 text-left leading-tight whitespace-normal hyphens-none";
+              return (
               <Tooltip key={session.id}>
-                <TooltipTrigger asChild>
                   <div
                     draggable={onReorderSessions !== undefined}
                     onDragStart={(e) => {
@@ -817,38 +695,31 @@ const ConnectionsPanel = ({
                       setDragOverIndex(null);
                     }}
                     className={cn(
-                      "connection-tab grid w-auto min-w-[8.5rem] max-w-[15rem] shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center rounded-t-md border-l-2 text-sm transition-colors whitespace-nowrap group/tab",
-                      statusBorderClass(session.status),
-                      session.id === activeSessionId
-                        ? "bg-accent text-foreground font-medium"
-                        : "text-muted-foreground hover:text-foreground hover:bg-accent",
+                      "relative flex shrink-0 items-center text-sm whitespace-nowrap",
                       dragIndex === index && "opacity-50",
                       dragOverIndex === index && dragIndex !== null && dragIndex !== index && "ring-1 ring-primary",
                       onReorderSessions !== undefined && "cursor-grab active:cursor-grabbing",
                     )}
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={session.id === activeSessionId}
-                      onClick={() => onSelectSession(session.id)}
-                      className={cn("flex min-w-0 items-center gap-1.5 px-2 py-1.5", mobile && "min-h-11")}
+                    <TooltipTrigger asChild><TabsTrigger
+                      value={`session:${session.id}`} aria-controls={panelId} aria-description={statusLabel(session.status)}
+                      className={cn("flex items-center gap-1.5 py-0.5", mobile ? "pr-[44px]" : "pr-9")}
                     >
-                      <span className="shrink-0">{statusIcon(session.status)}</span>
-                      <SessionProtocolIcon protocol={session.protocol} />
-                      <MarqueeText text={session.hostName} />
-                    </button>
-                    <button
+                      {statusIcon(session.status)}
+                      <span className="@max-[14rem]:sr-only"><SessionProtocolIcon protocol={session.protocol} /></span>
+                      {details ? <span className={labelClass}>{session.hostName}</span>
+                        : <TooltipText className={labelClass}>{session.hostName}</TooltipText>}
+                    </TabsTrigger></TooltipTrigger>
+                    <Hint content={t("connections.closeSession")}><Button variant="ghost" size={mobile ? "icon-lg" : "icon-sm"}
                       type="button"
-                      onClick={() => handleCloseSession(session.id)}
-                      className={cn("inline-flex size-9 shrink-0 items-center justify-center rounded-sm hover:bg-accent hover:text-destructive transition-colors", mobile && "size-11")}
-                      aria-label={t("connections.closeSession")}
+                      onClick={() => { returnToTab.current = true; handleCloseSession(session.id); }}
+                      className="absolute right-0 z-10 rounded-sm text-foreground hover:text-destructive"
+                      aria-label={`${t("connections.closeSession")}: ${session.hostName}`}
                     >
                       <X className="h-3 w-3" />
-                    </button>
+                    </Button></Hint>
                   </div>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" className="text-xs max-w-xs">
+                {details && <TooltipContent side="bottom" className="text-xs">
                   <div className="space-y-0.5">
                     <div className="font-medium">{session.hostName}</div>
                     <div className="font-mono text-xs uppercase text-muted-foreground">
@@ -870,9 +741,10 @@ const ConnectionsPanel = ({
                       <div><span className="text-muted-foreground">{t("connections.filtersPanel.cluster")}:</span> {session.hostCluster}</div>
                     )}
                   </div>
-                </TooltipContent>
+                </TooltipContent>}
               </Tooltip>
-            ))}
+              );
+            })}
             </TooltipProvider>
             {sessions.length > 0 && playbookTabs.length > 0 && (
               <div
@@ -884,49 +756,36 @@ const ConnectionsPanel = ({
             <TooltipProvider delayDuration={300}>
             {playbookTabs.map((tab) => (
               <Tooltip key={tab.id}>
-                <TooltipTrigger asChild>
-                  <div
-                    className={cn(
-                      "connection-tab grid w-auto min-w-[8.5rem] max-w-[15rem] shrink-0 grid-cols-[minmax(0,1fr)_auto_auto] items-center rounded-t-md border-l-2 text-sm transition-colors whitespace-nowrap group/tab",
-                      "border-l-transparent",
-                      tab.id === activePlaybookTabId
-                        ? "bg-accent text-foreground font-medium"
-                        : "text-muted-foreground hover:text-foreground hover:bg-accent",
-                    )}
-                  >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={tab.id === activePlaybookTabId}
-                      onClick={() => onSelectPlaybookTab(tab.id)}
-                      className="flex min-w-0 items-center gap-1.5 px-2 py-1.5"
+                  <div className="relative flex shrink-0 items-center text-sm whitespace-nowrap">
+                    <TooltipTrigger asChild><TabsTrigger
+                      value={`playbook:${tab.id}`} aria-controls={panelId} aria-description={t(runStatusLabelKey(tab.phase))}
+                      className={cn("flex items-center gap-1.5 py-0.5", mobile ? "pr-[88px]" : "pr-16")}
                     >
                       <span
                         aria-hidden
                         className={cn("h-1.5 w-1.5 shrink-0 rounded-full", playbookStatusDotClassName(tab.phase))}
                       />
-                      <ListChecks className="h-3 w-3 shrink-0" />
-                      <MarqueeText text={`${tab.playbookName} · ${tab.hostSummary}`} />
-                    </button>
-                    <button
+                      <ListChecks className="h-3 w-3 shrink-0 @max-[14rem]:hidden" />
+                      <span className="line-clamp-2 min-w-0 text-left leading-tight whitespace-normal">{tab.playbookName} · {tab.hostSummary}</span>
+                    </TabsTrigger></TooltipTrigger>
+                    <Hint content={t("playbookTab.detachTab")}><Button variant="ghost" size={mobile ? "icon-lg" : "icon-sm"}
                       type="button"
-                      onClick={() => window.open(playbookRunGroupHref(tab.groupId, tab.playbookName), "_blank")}
-                      className="inline-flex size-9 shrink-0 items-center justify-center rounded-sm hover:bg-accent hover:text-primary transition-colors"
-                      aria-label={t("playbookTab.detachTab")}
+                      onClick={() => window.open(playbookRunGroupHref(tab.groupId), "_blank")}
+                      className={cn("absolute z-10 rounded-sm text-foreground hover:text-primary", mobile ? "right-[44px]" : "right-8")}
+                      aria-label={`${t("playbookTab.detachTab")}: ${tab.playbookName}`}
                     >
                       <ExternalLink className="h-3 w-3" />
-                    </button>
-                    <button
+                    </Button></Hint>
+                    <Hint content={t("playbookTab.closeTab")}><Button variant="ghost" size={mobile ? "icon-lg" : "icon-sm"}
                       type="button"
-                      onClick={() => onClosePlaybookTab(tab.id)}
-                      className="inline-flex size-9 shrink-0 items-center justify-center rounded-sm hover:bg-accent hover:text-destructive transition-colors"
-                      aria-label={t("playbookTab.closeTab")}
+                      onClick={() => { returnToTab.current = true; onClosePlaybookTab(tab.id); }}
+                      className="absolute right-0 z-10 rounded-sm text-foreground hover:text-destructive"
+                      aria-label={`${t("playbookTab.closeTab")}: ${tab.playbookName}`}
                     >
                       <X className="h-3 w-3" />
-                    </button>
+                    </Button></Hint>
                   </div>
-                </TooltipTrigger>
-                <TooltipContent side="bottom" className="text-xs max-w-xs">
+                <TooltipContent side="bottom" className="text-xs">
                   <div className="space-y-0.5">
                     <div className="font-medium">{tab.playbookName}</div>
                     <div className="text-xs text-muted-foreground">
@@ -937,19 +796,10 @@ const ConnectionsPanel = ({
               </Tooltip>
             ))}
             </TooltipProvider>
-            </div>
-            {tabScroll.right && (
-              <button
-                type="button"
-                onClick={() => scrollTabs(1)}
-                aria-label={t("connections.scrollTabsRight")}
-                className="absolute right-0 top-0 z-10 inline-flex h-full min-w-6 items-center justify-center border-l border-border bg-card text-muted-foreground hover:text-foreground"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            )}
-          </div>}
-          <div className="flex items-center gap-0.5 px-1.5 shrink-0 border-l border-border/20">
+            </TabsList>
+          </TabStrip>
+          {mobile && activeSession && <span className="min-w-0 flex-1 truncate px-2 text-sm text-muted-foreground">{statusLabel(activeSession.status)}</span>}
+          <div className="ml-auto flex items-center gap-0.5 px-1.5 shrink-0">
             {singleOccupiedPane && activeSession && renderSessionHealth(activeSession)}
             {activeSession && (activeSession.protocol === "rdp" || activeSession.protocol === "vnc") && (
               <SessionViewMenu session={activeSession} onReconnectSession={handleReconnectSession} />
@@ -980,7 +830,7 @@ const ConnectionsPanel = ({
                   onToggleFileBrowser={() => {
                     if (activeSession.protocol === "vnc" && activeVncSshFileSession) {
                       setFileBrowserSessionId(activeVncSshFileSession.id);
-                      onSelectSession(activeVncSshFileSession.id);
+                      notifySessionSelection(activeVncSshFileSession.id);
                       return;
                     }
                     setFileBrowserSessionId((current) =>
@@ -989,16 +839,6 @@ const ConnectionsPanel = ({
                   }}
                 />
             )}
-            {mobile && activePlaybookTab && <>
-              <Button variant="ghost" size="icon" className="size-11" aria-label={t("playbookTab.detachTab")}
-                onClick={() => window.open(playbookRunGroupHref(activePlaybookTab.groupId, activePlaybookTab.playbookName), "_blank")}>
-                <ExternalLink className="size-4" aria-hidden="true" />
-              </Button>
-              <Button variant="ghost" size="icon" className="size-11" aria-label={t("playbookTab.closeTab")}
-                onClick={() => onClosePlaybookTab(activePlaybookTab.id)}>
-                <X className="size-4" aria-hidden="true" />
-              </Button>
-            </>}
             {!activeSession && <Hint content={isBottom ? t("connections.dockRight") : t("connections.dockBottom")}><Button
               variant="ghost" size="icon-sm"
               className={mobile ? "hidden" : undefined}
@@ -1007,16 +847,15 @@ const ConnectionsPanel = ({
             >
               {isBottom ? <PanelRight className="h-4 w-4" /> : <PanelBottom className="h-4 w-4" />}
             </Button></Hint>}
-            <Hint content={expanded ? t("connections.collapse") : t("connections.expand")}><Button className={mobile ? "hidden" : undefined} variant="ghost" size="icon-sm" onClick={onToggleExpand} aria-label={expanded ? t("connections.collapse") : t("connections.expand")}>
-              {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronUp className="h-4 w-4" />}
-            </Button></Hint>
           </div>
         </div>
         )}
 
-        {/* Session content */}
+        {/* One persistent panel keeps live viewers mounted across tab and dock changes. */}
+        <TabsContent value={activeTab} id={panelId} forceMount
+          className={cn("min-h-0 flex-1 flex-col rounded-none border-0 bg-transparent p-0", expanded ? "flex" : "hidden")}>
         {sessions.length > 0 && (
-          <div className={cn("flex-1 min-h-0 min-w-0 flex-col", expanded && !activePlaybookTab ? "flex" : "hidden")}>
+          <div className={cn("flex-1 min-h-0 min-w-0 flex-col", activePlaybookTab ? "hidden" : "flex")}>
             <div className={cn("min-h-0 min-w-0 flex-1", mobile ? "overflow-y-auto" : "overflow-hidden")}>
             <div ref={gridRef} data-session-pane-grid className="relative h-full min-h-0 min-w-0 overflow-hidden"
               style={{ "--session-pane-header-height": mobile ? "max(44px, 2.75rem)" : "2.25rem",
@@ -1285,7 +1124,7 @@ const ConnectionsPanel = ({
                     <Button
                       variant="outline"
                       size="sm"
-                      className="h-9 gap-2 text-sm"
+                      className="min-h-9 gap-2 text-sm max-sm:min-h-11"
                       onClick={() => handleReconnectSession(activeSession)}
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -1294,7 +1133,7 @@ const ConnectionsPanel = ({
                     <Button
                       variant="ghost"
                       size="sm"
-                      className="h-9 text-sm text-muted-foreground hover:text-destructive"
+                      className="min-h-9 text-sm text-muted-foreground hover:text-destructive max-sm:min-h-11"
                       onClick={() => handleCloseSession(activeSession.id)}
                     >
                       {t("connections.closeSession")}
@@ -1310,18 +1149,20 @@ const ConnectionsPanel = ({
         {/* Playbook run tab content — single active viewer, unmounted on tab switch (unlike
             sessions, a playbook run has no client-side connection state to preserve). */}
         {activePlaybookTab && (
-          <div className={cn("flex-1 min-h-0 min-w-0 flex-col", expanded ? "flex" : "hidden")}>
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
             <div className="relative min-h-0 min-w-0 flex-1 overflow-hidden">
               <ErrorBoundary boundary="workspace" ownerRoute="connections" resetKey={activePlaybookTab.id}
                 fallback={<PageState kind="error" />}>
                 <Suspense fallback={<PageState kind="loading" />}>
-                  <PlaybookTabViewer tab={activePlaybookTab} />
+                  <PlaybookTabViewer tab={activePlaybookTab} onLaunchCreated={onPlaybookLaunchCreated} />
                 </Suspense>
               </ErrorBoundary>
             </div>
           </div>
         )}
+        </TabsContent>
       </SurfaceCard>
+      </Tabs>
     </div>
   );
 };

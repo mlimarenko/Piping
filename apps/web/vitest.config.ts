@@ -1,6 +1,26 @@
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { globSync } from "node:fs";
 import path from "path";
+
+// Only pure logic skips the DOM setup. Use the same files for both sides of the partition.
+const nodeTests = globSync(
+  [
+    "src/app/**/*.test.ts",
+    "src/features/{access-control,audit,playbooks,inventory,observability,site-runners,licensing,user-settings,webhooks}/**/*.{test,spec}.ts",
+    "src/features/connections/connection-config/**/*.test.ts",
+    "src/shared/i18n/__tests__/**/*.spec.ts",
+  ],
+  {
+    cwd: import.meta.dirname,
+    exclude: [
+      "src/app/automationNavigation.test.ts",
+      "src/features/playbooks/{playbookPageFormat,targetSetReturnFlow}.test.ts",
+      "src/features/inventory/{apiDelete,inventoryFilterBackendParity,inventoryTargetSetFlow,searchDestinations,sync-mapping-precision}.test.ts",
+      "src/features/observability/provisioning/api.test.ts",
+    ],
+  },
+).map((file) => file.split(path.sep).join("/"));
 
 export default defineConfig({
   plugins: [react()],
@@ -12,14 +32,27 @@ export default defineConfig({
       // pipeline needs telling - which is why a test importing the demo
       // handlers failed with "Denied ID" while the demo itself built fine.
       // This file does not inherit vite.config.ts, so the allowance belongs here.
-      allow: [path.resolve(__dirname, "../..")],
+      allow: [path.resolve(import.meta.dirname, "../..")],
     },
   },
   test: {
-    environment: "jsdom",
     globals: true,
-    setupFiles: ["./src/test/setup.ts"],
-    include: ["src/**/*.{test,spec}.{ts,tsx}"],
+    projects: [
+      {
+        extends: true,
+        test: { name: "node", environment: "node", include: nodeTests },
+      },
+      {
+        extends: true,
+        test: {
+          name: "jsdom",
+          environment: "jsdom",
+          setupFiles: ["./src/test/setup.ts"],
+          include: ["src/**/*.{test,spec}.{ts,tsx}"],
+          exclude: nodeTests,
+        },
+      },
+    ],
     coverage: {
       provider: "v8",
       reporter: ["lcov", "text-summary"],
@@ -41,6 +74,6 @@ export default defineConfig({
     },
   },
   resolve: {
-    alias: { "@": path.resolve(__dirname, "./src") },
+    alias: { "@": path.resolve(import.meta.dirname, "./src") },
   },
 });

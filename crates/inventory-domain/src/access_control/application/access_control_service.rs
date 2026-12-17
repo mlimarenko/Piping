@@ -407,6 +407,28 @@ where
         resource_id: Option<&str>,
         attributes: Option<&HashMap<String, Value>>,
     ) -> Result<PolicyDecisionMetadata, AppError> {
+        Self::check_access_with_resolved_policies_at(
+            policies,
+            request_context,
+            action,
+            resource_type,
+            resource_id,
+            attributes,
+            Utc::now(),
+        )
+    }
+
+    /// Evaluate a resource in an already resolved user-policy snapshot at one
+    /// caller-supplied authorization instant.
+    pub(super) fn check_access_with_resolved_policies_at(
+        policies: &[Policy],
+        request_context: &RequestContext,
+        action: Action,
+        resource_type: ResourceType,
+        resource_id: Option<&str>,
+        attributes: Option<&HashMap<String, Value>>,
+        at: DateTime<Utc>,
+    ) -> Result<PolicyDecisionMetadata, AppError> {
         if let Some(reason) =
             Self::token_scope_denial_reason(request_context, &action, &resource_type, resource_id)
         {
@@ -417,8 +439,13 @@ where
                 reasons: vec![reason.to_string()],
             });
         }
-        let context =
-            Self::build_policy_context(request_context, &resource_type, resource_id, attributes)?;
+        let context = Self::build_policy_context_at(
+            request_context,
+            &resource_type,
+            resource_id,
+            attributes,
+            at,
+        )?;
         let mut metadata =
             evaluate_policies_with_metadata(policies, action, resource_type, resource_id, &context);
         if metadata.reasons.is_empty() && metadata.decision == PolicyDecision::Deny {
@@ -676,7 +703,24 @@ where
         resource_type: ResourceType,
         resource_id: Option<&str>,
     ) -> Result<Value, AppError> {
-        Self::build_policy_context(request_context, &resource_type, resource_id, None)
+        self.constraint_context_for_request_at(
+            request_context,
+            resource_type,
+            resource_id,
+            Utc::now(),
+        )
+    }
+
+    /// The same request constraint context at one caller-supplied authorization
+    /// instant, for callers that already hold a snapshot's `at`.
+    pub fn constraint_context_for_request_at(
+        &self,
+        request_context: &RequestContext,
+        resource_type: ResourceType,
+        resource_id: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<Value, AppError> {
+        Self::build_policy_context_at(request_context, &resource_type, resource_id, None, at)
     }
 
     /// Build the constraint-evaluation context for a principal, so pure decision
@@ -858,6 +902,22 @@ where
         resource_id: Option<&str>,
         attributes: Option<&HashMap<String, Value>>,
     ) -> Result<Value, AppError> {
+        Self::build_policy_context_at(
+            request_context,
+            resource_type,
+            resource_id,
+            attributes,
+            Utc::now(),
+        )
+    }
+
+    fn build_policy_context_at(
+        request_context: &RequestContext,
+        resource_type: &ResourceType,
+        resource_id: Option<&str>,
+        attributes: Option<&HashMap<String, Value>>,
+        at: DateTime<Utc>,
+    ) -> Result<Value, AppError> {
         let mut context = Map::new();
         let mut subject = Map::new();
         let mut resource = Map::new();
@@ -885,10 +945,7 @@ where
             Value::String(request_context.correlation_id.clone()),
         );
 
-        context.insert(
-            "timestamp".to_string(),
-            Value::String(Utc::now().to_rfc3339()),
-        );
+        context.insert("timestamp".to_string(), Value::String(at.to_rfc3339()));
 
         resource.insert(
             "type".to_string(),
@@ -1171,9 +1228,11 @@ impl AccessControlService<SqlxUserRepository, SqlxRoleRepository, SqlxPolicyRepo
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
+    use chrono::{DateTime, Utc};
     use uuid::Uuid;
 
     use super::*;
+    use crate::access_control::application::PolicyEvaluationService;
     use crate::access_control::domain::{Group, PolicyEffect, Role, User};
     use crate::access_control::infrastructure::persistence::{
         NamedListFilter, PolicyFilter, PolicyRepository, RoleRepository, UserListFilter,
@@ -2170,6 +2229,58 @@ mod tests {
             .expect("out-of-range direct check should succeed"),
             PolicyDecision::Allow,
             "outside the denied range the constrained deny does not match"
+        );
+    }
+
+    /// The explicit authorization instant must reach the real policy context:
+    /// a `time_window`-constrained DENY fires inside the fixed window and does
+    /// not match outside it, without reading the wall clock.
+    #[test]
+    fn time_window_constrained_deny_uses_the_supplied_authorization_instant() {
+        let user_id = Uuid::now_v7();
+        let subject = vec![format!("user:{user_id}")];
+        let allow = policy_for(PolicyEffect::Allow, subject.clone());
+        let deny = Policy {
+            name: "deny-june-window".to_string(),
+            constraints: Some(serde_json::json!({
+                "time_window": {
+                    "start": "2026-06-01T00:00:00Z",
+                    "end": "2026-06-30T00:00:00Z"
+                }
+            })),
+            ..policy_for(PolicyEffect::Deny, subject)
+        };
+        let policies = vec![allow, deny];
+        let evaluation = PolicyEvaluationService::new(service(
+            StubUserRepo::new(),
+            StubRoleRepo::new(),
+            StubPolicyRepo::new(),
+        ));
+        let context = session_context(user_id);
+        let decision_at = |instant: &str| {
+            evaluation.ensure_access_with_policies_at(
+                &context,
+                Action::Read,
+                ResourceType::ConnectionTarget,
+                None,
+                None,
+                &policies,
+                DateTime::parse_from_rfc3339(instant)
+                    .expect("fixed authorization instant parses")
+                    .with_timezone(&Utc),
+            )
+        };
+
+        assert!(
+            matches!(
+                decision_at("2026-06-15T12:00:00Z"),
+                Err(AppError::Forbidden(message)) if message.as_str() == "Access denied"
+            ),
+            "inside the window the constrained DENY must fire at the supplied instant"
+        );
+        assert!(
+            decision_at("2026-07-15T12:00:00Z").is_ok(),
+            "outside the window the supplied instant must not match the DENY"
         );
     }
 

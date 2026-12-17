@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { canAutoFocusViewer } from "@/features/connections/hooks/useSessionViewport";
 import type { ConnectionFailure } from "@/features/connections/connectionFailure";
 import { connectionFailureFromWsClose } from "@/features/connections/connectionFailure";
 import ConnectionFailureOverlay from "@/features/connections/components/connections/ConnectionFailureOverlay";
@@ -236,7 +237,7 @@ const LiveRDP = ({
       if (!container) return;
       requestRemoteSize();
       applyViewport();
-      container.focus();
+      if (canAutoFocusViewer()) container.focus();
     });
     return () => window.cancelAnimationFrame(frame);
   }, [applyViewport, focusRequest, isActive, requestRemoteSize]);

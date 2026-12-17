@@ -11,23 +11,23 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::access_control_helpers::build_policy_evaluation_service;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings};
 use piping_inventory_domain::shared::pagination::{clamp_limit, clamp_offset};
 use piping_inventory_domain::shared::request_context::RequestContext;
-use crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::{
+use piping_sync::infrastructure::persistence::repositories::webhook_subscription_repository::{
     CreateWebhookSubscription, UpdateWebhookSubscription, WEBHOOK_SUBSCRIPTION_COLUMNS,
     WebhookSubscriptionListFilter,
 };
-use piping_inventory_domain::errors::AppError;
-use crate::api::rest::routes::validation::parse_uuid;
 
 // ---------------------------------------------------------------------------
 // DTOs
@@ -130,7 +130,7 @@ pub struct WebhookEventCatalogResponse {
 // Helpers
 // ---------------------------------------------------------------------------
 
-use crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::WebhookSubscription;
+use piping_sync::infrastructure::persistence::repositories::webhook_subscription_repository::WebhookSubscription;
 
 fn to_response(s: WebhookSubscription) -> WebhookSubscriptionResponse {
     WebhookSubscriptionResponse {
@@ -264,7 +264,7 @@ pub async fn create_webhook_subscription(
         return handle_app_error(e);
     }
 
-    if let Err(e) = crate::contexts::sync::application::WebhookSubscriptionService::validate_create(
+    if let Err(e) = piping_sync::application::WebhookSubscriptionService::validate_create(
         &payload.name,
         &payload.target_url,
         payload.secret.as_deref(),
@@ -377,7 +377,7 @@ pub async fn update_webhook_subscription(
     // Treat empty string as "no change" — only non-empty string sets a new secret.
     let secret_for_validation = payload.secret.as_deref().filter(|s| !s.is_empty());
 
-    if let Err(e) = crate::contexts::sync::application::WebhookSubscriptionService::validate_update(
+    if let Err(e) = piping_sync::application::WebhookSubscriptionService::validate_update(
         payload.name.as_deref(),
         payload.target_url.as_deref(),
         secret_for_validation.map(Some),

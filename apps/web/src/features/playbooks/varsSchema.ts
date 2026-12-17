@@ -101,12 +101,15 @@ export function missingRequiredParameters(schema: unknown, values: Extravars): V
   return parseVarsSchema(schema).filter((spec) => !isSecretParameter(spec) && spec.required && !Object.hasOwn(values, spec.name));
 }
 
+export function allowsFreeformParameters(schema: unknown): boolean {
+  return !isObject(schema) || !isObject(schema.properties);
+}
+
 export function parameterErrors(schema: unknown, values: Extravars, requireAll = true): Record<string, string> {
   const specs = parseVarsSchema(schema);
   const errors: Record<string, string> = Object.create(null) as Record<string, string>;
   const declared = new Set(specs.map((spec) => spec.name));
-  // Undeclared input is still allowed for jobs without a declared schema.
-  if (isObject(schema) && isObject(schema.properties)) {
+  if (!allowsFreeformParameters(schema)) {
     for (const key of Object.keys(values)) if (!declared.has(key)) errors[key] = "undeclared";
   }
   for (const spec of specs) {

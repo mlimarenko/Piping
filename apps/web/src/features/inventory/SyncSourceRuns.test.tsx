@@ -286,7 +286,20 @@ describe("SyncSourceRuns addressed run", () => {
     expect(coverageState()).toBe("unknown");
     expect(screen.getByText("0", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText(sync.runTagMembershipsCommitted).nextElementSibling).toHaveTextContent("—");
+    expect(screen.queryByText(sync.runSelection)).toBeNull();
     expect(screen.getByRole("link")).toHaveAttribute("href", runsHref);
+  });
+
+  it("shows all three recorded selection outcomes without changing coverage or write counts", async () => {
+    apiMocks.GET.mockResolvedValue({ data: {
+      ...RUN, status: "completed", selection: { included: 4, excluded: 0, unknown: 2 },
+    } });
+    renderRuns({ runId: RUN.id });
+
+    expect((await screen.findByText(sync.runSelection)).nextElementSibling)
+      .toHaveTextContent("Included: 4, excluded: 0, undetermined: 2");
+    expect(coverageState()).toBe("unknown");
+    expect(screen.getByText(sync.runEntitiesCommitted).nextElementSibling).toHaveTextContent(/^0$/);
   });
 
   it.each([
@@ -364,6 +377,67 @@ describe("SyncSourceRuns addressed run", () => {
     const value = (await screen.findByText(sync.runCensus)).nextElementSibling;
     expect(value).toHaveTextContent(sync.sourceDetail.unknown);
     expect(value?.querySelector("time, a")).toBeNull();
+  });
+
+  it("shows an earlier read as past evidence, never as the current census", async () => {
+    const observedAt = "2026-01-12T00:02:00Z";
+    apiMocks.GET.mockResolvedValue({ data: {
+      ...RUN,
+      census: {
+        state: "unavailable",
+        observation: null,
+        historical: {
+          provider_id: PROVIDER_ID, mapping_version: RUN.mapping_version,
+          observed_at: observedAt, run_id: RECORDING_RUN_ID,
+        },
+      },
+    } });
+    renderRuns({ runId: RUN.id });
+
+    const value = (await screen.findByText(sync.runCensus)).nextElementSibling;
+    // The current area stays unknown: it is not "none" and not a zero reading.
+    expect(value?.textContent?.startsWith(sync.sourceDetail.unknown)).toBe(true);
+    expect(value).not.toHaveTextContent(sync.runCensusNone);
+    expect(value).toHaveTextContent(sync.runCensusHistorical);
+    expect(value).toHaveTextContent(sync.runCensusHistoricalNote);
+    expect(value?.querySelector("time")).toHaveAttribute("datetime", observedAt);
+    expect(screen.getByRole("link", { name: sync.runCensusOpenHistoricalRun })).toHaveAttribute(
+      "href", `/inventory/sync/${PROVIDER_ID}/runs/${RECORDING_RUN_ID}`,
+    );
+    expect(screen.queryByRole("link", { name: sync.runCensusOpenRun })).toBeNull();
+  });
+
+  it.each([
+    { provider_id: OTHER_PROVIDER_ID, mapping_version: RUN.mapping_version },
+    { provider_id: PROVIDER_ID, mapping_version: "cfg-1:2" },
+  ])("withholds a past read of another source or mapping ($provider_id / $mapping_version)", async (scope) => {
+    apiMocks.GET.mockResolvedValue({ data: {
+      ...RUN, census: { state: "unavailable", historical: {
+        ...scope, observed_at: "2026-01-12T00:02:00Z", run_id: RECORDING_RUN_ID,
+      } },
+    } });
+    renderRuns({ runId: RUN.id });
+
+    const value = (await screen.findByText(sync.runCensus)).nextElementSibling;
+    expect(value).toHaveTextContent(sync.sourceDetail.unknown);
+    expect(value).not.toHaveTextContent(sync.runCensusHistorical);
+    expect(value?.querySelector("time, a")).toBeNull();
+  });
+
+  it("attributes a past read of the displayed run to that run instead of self-linking", async () => {
+    apiMocks.GET.mockResolvedValue({ data: {
+      ...RUN, id: RECORDING_RUN_ID, status: "completed", finished_at: "2026-01-12T00:02:00Z",
+      census: { state: "unavailable", historical: {
+        provider_id: PROVIDER_ID, mapping_version: RUN.mapping_version,
+        observed_at: "2026-01-12T00:02:00Z", run_id: RECORDING_RUN_ID,
+      } },
+    } });
+    renderRuns({ runId: RECORDING_RUN_ID });
+
+    const value = (await screen.findByText(sync.runCensus)).nextElementSibling;
+    expect(value).toHaveTextContent(sync.runCensusHistorical);
+    expect(value).toHaveTextContent(sync.runCensusThisRun);
+    expect(screen.queryByRole("link", { name: sync.runCensusOpenHistoricalRun })).toBeNull();
   });
 
   it("does not derive coverage from status or render an invalid timestamp", async () => {

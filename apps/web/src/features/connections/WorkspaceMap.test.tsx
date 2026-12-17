@@ -33,7 +33,7 @@ afterEach(() => { cleanup(); clients.splice(0).forEach(client => client.clear())
 describe("WorkspaceMap", () => {
   it("groups only the supplied targets, and selects targets through the shared inspector callback", async () => {
     const { onSelect } = mount(targets[0]);
-    expect(await screen.findByRole("button", { name: "2 targets · 1 sites" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Targets: 2 · Sites: 1" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Site hq: 2" }));
     expect(onSelect).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: /Worker/ }));
@@ -77,7 +77,7 @@ describe("WorkspaceMap", () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["inventory", "resources", "Sites"] });
     });
-    expect(await screen.findByRole("button", { name: "2 targets · 1 sites" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Targets: 2 · Sites: 1" })).toBeInTheDocument();
     expect(mocks.sites).toHaveBeenCalledTimes(2);
   });
 
@@ -99,22 +99,55 @@ describe("WorkspaceMap", () => {
     expect(onSelect).toHaveBeenCalledWith(frankfurt);
   });
 
-  it("opens unplaced targets as a list and returns with Escape", async () => {
+  it("opens unplaced targets, focuses the back control and returns focus to the unplaced trigger by button and Escape", async () => {
     const { onSelect } = mount();
     const trigger = await screen.findByRole("button", { name: "Unplaced targets (1)" });
     fireEvent.click(trigger);
     expect(await screen.findByText("No site assigned")).toBeInTheDocument();
+    const back = screen.getByRole("button", { name: "All locations" });
+    await waitFor(() => expect(back).toHaveFocus());
+    fireEvent.click(back);
+    await waitFor(() => expect(screen.queryByText("No site assigned")).toBeNull());
+    await waitFor(() => expect(trigger).toHaveFocus());
+    fireEvent.click(trigger);
+    await waitFor(() => expect(screen.getByRole("button", { name: "All locations" })).toHaveFocus());
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Search unplaced targets" }), { key: "Escape" });
     await waitFor(() => expect(screen.queryByText("No site assigned")).toBeNull());
-    await waitFor(() => expect(screen.getByRole("button", { name: "2 targets · 1 sites" })).toHaveFocus());
+    await waitFor(() => expect(trigger).toHaveFocus());
     fireEvent.click(trigger);
     fireEvent.click(await screen.findByRole("button", { name: /Unassigned/ }));
     expect(onSelect).toHaveBeenCalledWith(targets[2]);
   });
 
+  it("closes an unplaced detail from the summary without moving focus to the unplaced trigger", async () => {
+    mount();
+    const trigger = await screen.findByRole("button", { name: "Unplaced targets (1)" });
+    fireEvent.click(trigger);
+    const summary = screen.getByRole("button", { name: "Targets: 2 · Sites: 1" });
+    act(() => summary.focus());
+    fireEvent.click(summary);
+    await waitFor(() => expect(screen.queryByText("No site assigned")).toBeNull());
+    expect(summary).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("keeps unplaced-list focus through a Sites refresh", async () => {
+    const { client } = mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Unplaced targets (1)" }));
+    const back = screen.getByRole("button", { name: "All locations" });
+    await waitFor(() => expect(back).toHaveFocus());
+    await act(async () => { await client.invalidateQueries({ queryKey: ["inventory", "resources", "Sites"] }); });
+    expect(back).toHaveFocus();
+    const search = screen.getByRole("textbox", { name: "Search unplaced targets" });
+    search.focus();
+    await act(async () => { await client.invalidateQueries({ queryKey: ["inventory", "resources", "Sites"] }); });
+    expect(search).toHaveFocus();
+    expect(screen.getByText("No site assigned")).toBeInTheDocument();
+  });
+
   it("offers placed targets through an accessible list without relying on a canvas marker", async () => {
     const { onSelect } = mount();
-    fireEvent.click(await screen.findByRole("button", { name: "2 targets · 1 sites" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Targets: 2 · Sites: 1" }));
     const locations = await screen.findByRole("complementary", { name: "Targets by site" });
     fireEvent.click(within(locations).getByRole("button", { name: /Headquarters/ }));
     expect(onSelect).not.toHaveBeenCalled();
@@ -165,7 +198,7 @@ describe("WorkspaceMap", () => {
     await act(async () => { await client.invalidateQueries({ queryKey: ["inventory", "resources", "Sites"] }); });
     expect(search).toHaveFocus();
     fireEvent.keyDown(search, { key: "Escape" });
-    await waitFor(() => expect(screen.getByRole("button", { name: "2 targets · 1 sites" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Targets: 2 · Sites: 1" })).toHaveFocus());
   });
 
   it("filters overview markers with site search and clears the scope", async () => {
@@ -177,7 +210,8 @@ describe("WorkspaceMap", () => {
     fireEvent.change(search, { target: { value: "Frankfurt" } });
     expect(screen.queryByRole("button", { name: "Site hq: 2" })).toBeNull();
     expect(screen.getByRole("button", { name: "Site fra: 1" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Clear search and filters" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear site search" }));
+    expect(search).toHaveFocus();
     expect(screen.getByRole("button", { name: "Site hq: 2" })).toBeInTheDocument();
   });
 
@@ -189,12 +223,19 @@ describe("WorkspaceMap", () => {
     mount(null, [...targets, other]);
     fireEvent.click(await screen.findByRole("button", { name: "Site hq: 3" }));
     expect(screen.getByRole("button", { name: /Other/ })).toHaveTextContent("Second site");
-    fireEvent.change(screen.getByRole("combobox", { name: "Site in this location" }), { target: { value: "z-site" } });
+    const site = screen.getByRole("combobox", { name: "Site in this location" });
+    fireEvent.focus(site);
+    fireEvent.keyDown(site, { key: "ArrowDown" });
+    const second = await screen.findByRole("option", { name: "Second site (1)" });
+    fireEvent.keyDown(second, { key: "Enter" });
     expect(screen.getByText("1 of 3 targets")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Other/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Other/ })).toHaveTextContent("192.0.2.1");
     expect(screen.getByRole("button", { name: /Other/ })).not.toHaveTextContent("Second site");
     expect(screen.queryByRole("button", { name: /Gateway/ })).toBeNull();
+    fireEvent.keyDown(site, { key: "ArrowDown" });
+    fireEvent.keyDown(await screen.findByRole("option", { name: "All 2 sites" }), { key: "Enter" });
+    expect(screen.getByRole("button", { name: /Gateway/ })).toBeInTheDocument();
   });
 
   it("bounds 500 mixed targets, searches canonical context, filters, pages and returns with Escape", async () => {
@@ -223,7 +264,7 @@ describe("WorkspaceMap", () => {
     expect(screen.getByRole("navigation", { name: "Target pages" })).toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole("textbox", { name: "Search targets in this location" }), { key: "Escape" });
     expect(screen.queryByRole("list", { name: "Location targets" })).toBeNull();
-    await waitFor(() => expect(screen.getByRole("button", { name: "500 targets · 1 sites" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("button", { name: "Targets: 500 · Sites: 1" })).toHaveFocus());
   });
 
   it("does not describe unresolved loading as missing coordinates", async () => {
@@ -233,7 +274,7 @@ describe("WorkspaceMap", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Loading site locations");
     expect(screen.queryByRole("button", { name: /Unplaced/ })).toBeNull();
     resolve(sites);
-    expect(await screen.findByRole("button", { name: "2 targets · 1 sites" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Targets: 2 · Sites: 1" })).toBeInTheDocument();
   });
 
   it("does not publish stale placement counts after a site query fails, and retries", async () => {
@@ -243,7 +284,7 @@ describe("WorkspaceMap", () => {
     expect(screen.queryByText("private detail")).toBeNull();
     expect(screen.queryByRole("button", { name: /Unplaced/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByRole("button", { name: "2 targets · 1 sites" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Targets: 2 · Sites: 1" })).toBeInTheDocument();
   });
 
   it("keeps unplaced targets inspectable when no locations can be plotted", async () => {

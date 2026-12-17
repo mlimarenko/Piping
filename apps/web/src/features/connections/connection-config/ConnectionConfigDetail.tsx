@@ -91,7 +91,7 @@ export default function ConnectionConfigDetail() {
       { label: t("connectionConfig.fields.protocol"), value: <span className="font-medium uppercase">{record.protocol}</span> },
       { label: t("connectionConfig.assignments.configurationStatus"), value: <StatusChip status={record.enabled ? "positive" : "neutral"} label={t(record.enabled ? "enabled" : "disabled")} /> },
       { label: t("connectionConfig.fields.baseRecord"), value: record.base_record_id && baseRecordName ? <Link className="text-primary hover:underline" to={connectionConfigRecordHref(record.base_record_id)}>{baseRecordName}</Link> : t("connectionConfig.fields.baseRecordNone") },
-      { label: t(record.protocol === "app" ? "connectionConfig.fields.uri" : "connectionConfig.fields.host"), value: <span className="break-all font-mono text-[11px]">{(record.protocol === "app" ? config.url : config.host) || t(record.base_record_id ? "connectionConfig.inherited" : "connectionConfig.targetAddress")}</span> },
+      { label: t(record.protocol === "app" ? "connectionConfig.fields.uri" : "connectionConfig.fields.host"), emphasis: true, value: (record.protocol === "app" ? config.url : config.host) || t(record.base_record_id ? "connectionConfig.inherited" : "connectionConfig.targetAddress") },
       ...(config.port != null ? [{ label: t("connectionConfig.fields.port"), value: String(config.port) }] : []),
       { label: t("connectionConfig.section.presentation"), value: config.ui?.label || record.name },
     ]}
@@ -101,9 +101,9 @@ export default function ConnectionConfigDetail() {
     ]}
   >
     <Tabs value={tab} onValueChange={next => setParams(next === "overview" ? {} : { tab: next }, { replace: true })}>
-      <SectionTabs items={items} />
+      <SectionTabs aria-label={t("connectionConfig.title")} items={items} />
       <TabsContent value="overview">
-        {record.protocol === "ssh" && <div className="mt-4 min-w-0 space-y-4 border-t border-border pt-4">
+        {record.protocol === "ssh" && <div className="min-w-0 space-y-4">
           <section aria-label={t("connectionConfig.ssh.route")}>
             <h3 className="mb-2 text-sm font-medium">{t("connectionConfig.ssh.route")}</h3>
             {!jumpValid ? <p role="alert" className="text-sm text-destructive">{t("connectionConfig.fields.jumpInvalid")}</p>

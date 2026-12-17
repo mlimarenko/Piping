@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 
 use super::{CATALOG_API_VERSION, CatalogManifest, job_id, project_id, revision_id};
 use crate::contexts::playbooks::domain::{
-    InventorySelection, JobTemplate, LaunchSpec, ProjectEntry, ProjectEntryContent,
-    ProjectRevision, ProjectSource, VarsSchemaSource, resolve_parameters, resolve_vars_schema,
+    InventorySelection, JobTemplate, LaunchInventory, LaunchSpec, ProjectEntry,
+    ProjectEntryContent, ProjectRevision, ProjectSource, VarsSchemaSource, resolve_parameters,
+    resolve_vars_schema,
 };
 
 /// Server-issued evidence that launch inputs were checked against the shipped
@@ -145,7 +146,7 @@ pub fn has_certified_child_scan(launch: &LaunchSpec, entries: &[ProjectEntry]) -
         &BTreeMap::new(),
     )
     .is_ok_and(|resolved| resolved.effective == launch.options.extra_vars);
-    launch.template_id == job_id(SLUG)
+    launch.template_id == Some(job_id(SLUG))
         && launch.project_id == project_id()
         && launch.tree_sha256 == *tree_sha256
         && launch.revision_id == revision_id(tree_sha256)
@@ -153,7 +154,7 @@ pub fn has_certified_child_scan(launch: &LaunchSpec, entries: &[ProjectEntry]) -
         && launch.workdir == "."
         && launch.playbook_paths == definition.playbook_paths
         && launch.options.argv == definition.options.argv
-        && matches!(launch.inventory, InventorySelection::Managed { .. })
+        && matches!(launch.inventory, LaunchInventory::Managed { .. })
         && launch.options.env.is_empty()
         && launch.options.secret_refs.is_empty()
         && schema.is_some()

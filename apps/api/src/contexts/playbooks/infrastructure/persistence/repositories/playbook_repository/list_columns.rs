@@ -184,6 +184,9 @@ pub struct PlaybookRunListFilter {
     pub template_id: Vec<Uuid>,
     /// Multi-value `status` IN filter (matches any).
     pub status: Vec<PlaybookRunStatus>,
+    /// Restrict the scheduler history (run groups) to one schedule. Run lists
+    /// ignore it: a run carries its group's schedule, not its own.
+    pub schedule_id: Option<Uuid>,
     pub sort: Option<SortSpec>,
 }
 

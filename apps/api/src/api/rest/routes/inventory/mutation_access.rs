@@ -19,7 +19,11 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use crate::api::access_control_helpers::build_access_control_service;
 use crate::api::connection_authz_attributes::connection_target_authz_attributes;
+use crate::api::connection_target_visibility::{
+    connection_target_row_facets, connection_target_visibility_for_request_policies,
+};
 use crate::api::middleware::auth::inventory_job_token_scope_contexts;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
@@ -34,6 +38,7 @@ use piping_inventory_domain::shared::request_context::{ApiTokenScopeContext, Req
 pub(crate) struct MutationAccess<'a> {
     state: &'a AppState,
     context: &'a RequestContext,
+    inventory_host: Option<DataflowEndpoint>,
 }
 
 fn validate_projection(attributes: &HashMap<String, Value>) -> Result<(), AppError> {
@@ -55,7 +60,57 @@ fn validate_projection(attributes: &HashMap<String, Value>) -> Result<(), AppErr
 
 impl<'a> MutationAccess<'a> {
     pub(crate) fn new(state: &'a AppState, context: &'a RequestContext) -> Self {
-        Self { state, context }
+        Self {
+            state,
+            context,
+            inventory_host: None,
+        }
+    }
+
+    pub(crate) fn for_inventory_host(
+        state: &'a AppState,
+        context: &'a RequestContext,
+        host: DataflowEndpoint,
+    ) -> Self {
+        Self {
+            state,
+            context,
+            inventory_host: Some(host),
+        }
+    }
+
+    async fn ensure_inventory_host_visible(
+        &self,
+        connection: &mut PgConnection,
+        host: &DataflowEndpoint,
+    ) -> Result<(), AppError> {
+        let not_found = || AppError::NotFound("Host not found".into());
+        // Just as in the Inventory detail read, only the subject's target
+        // policies apply here. The PAT's current Inventory scope was checked
+        // separately; requiring a target scope would narrow that contract.
+        let policies = build_access_control_service(self.state)
+            .load_current_request_policies(connection, self.context)
+            .await?
+            .ok_or_else(not_found)?;
+        let Some(predicate) = connection_target_visibility_for_request_policies(
+            self.state,
+            self.context,
+            &policies,
+            chrono::Utc::now(),
+        )?
+        .into_filter() else {
+            return Ok(());
+        };
+        let facets = resolve_typed_connection_target_authorization_facets(
+            connection,
+            &BTreeSet::from([host.clone()]),
+        )
+        .await?;
+        let facets = facets.get(host).ok_or_else(not_found)?;
+        if !predicate.matches(&connection_target_row_facets(host.object_id, facets)) {
+            return Err(not_found());
+        }
+        Ok(())
     }
 
     /// Revalidate the middleware-authenticated job binding on the writer's
@@ -190,6 +245,19 @@ impl InventoryMutationAuthorizer for MutationAccess<'_> {
         Box::pin(async move {
             let attributes: HashMap<String, Value> = serde_json::from_value(attributes)?;
             validate_projection(&attributes)?;
+            let host_read = self
+                .inventory_host
+                .as_ref()
+                .filter(|_| action == Action::Read);
+            if let Some(host) = host_read
+                && (host.object_id != id
+                    || attributes.get("object_type").and_then(Value::as_str)
+                        != Some(host.object_type.as_str()))
+            {
+                return Err(AppError::Internal(
+                    "Inventory host authorization mismatch".into(),
+                ));
+            }
             self.decide(
                 connection,
                 action,
@@ -197,7 +265,11 @@ impl InventoryMutationAuthorizer for MutationAccess<'_> {
                 format!("inventory:{id}"),
                 attributes,
             )
-            .await
+            .await?;
+            if let Some(host) = host_read {
+                self.ensure_inventory_host_visible(connection, host).await?;
+            }
+            Ok(())
         })
     }
 

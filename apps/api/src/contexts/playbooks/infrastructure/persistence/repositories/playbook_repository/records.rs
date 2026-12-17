@@ -1,13 +1,28 @@
 use crate::contexts::playbooks::domain::{
     JobTemplate, JobTokenAudience, LaunchSpec, ParameterOverrides, PlaybookAssignment,
-    PlaybookAssignmentScopeKind, PlaybookCancelOutcome, PlaybookJobToken, PlaybookRun,
-    PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
-    PlaybookRunTriggerKind, PlaybookSchedule, PlaybookScheduleConcurrencyPolicy,
-    PlaybookScheduleMisfirePolicy, PlaybookTargetPreviewItem, PlaybookTargetSetMode,
-    ScheduleTargets,
+    PlaybookAssignmentScopeKind, PlaybookCancelOutcome, PlaybookJobToken,
+    PlaybookPreDispatchRefusal, PlaybookRun, PlaybookRunEvent, PlaybookRunEventKind,
+    PlaybookRunGroup, PlaybookRunStatus, PlaybookRunTriggerKind, PlaybookSchedule,
+    PlaybookScheduleConcurrencyPolicy, PlaybookScheduleMisfirePolicy, PlaybookTargetPreviewItem,
+    PlaybookTargetSetMode, ScheduleTargets,
 };
+use piping_contracts::{outbound_runner::RunOffer, playbook_runner::RunnerDispatchReceipt};
 use serde_json::Value;
 use uuid::Uuid;
+
+/// Live authority of one explicitly selected outbound runner.
+///
+/// `enrolled` is true only while a credential verifier exists; a revoked row
+/// keeps its identity but exposes no site, so it can never authorize dispatch.
+#[derive(Debug, Clone, Copy)]
+pub struct OutboundRunnerAuthority {
+    pub runner_id: Uuid,
+    pub site_id: Option<Uuid>,
+    pub generation: i64,
+    pub revoked: bool,
+    pub enrolled: bool,
+    pub ready: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateExecutionEnvironmentRecord {
@@ -28,6 +43,9 @@ pub struct CreateProjectRecord {
     pub name: String,
     pub description: Option<String>,
     pub source: crate::contexts::playbooks::domain::ProjectSource,
+    /// Write-only credential created and stored in the same transaction as the
+    /// project row and its canonical SCM usage binding.
+    pub new_credential: Option<crate::contexts::playbooks::application::NewProjectHttpsCredential>,
     pub user_id: Option<Uuid>,
 }
 
@@ -52,6 +70,7 @@ pub struct SeedSystemTemplateRecord {
 #[derive(Debug, Clone)]
 pub struct SeedSystemCatalogRecord {
     pub inventory_owner_user_id: Option<Uuid>,
+    pub seed_exporter_inventory: bool,
     /// The catalog source key carried by `ProjectSource::System`.
     pub source_key: String,
     pub project_id: Uuid,
@@ -149,6 +168,7 @@ pub struct UpdateAssignmentRecord {
 pub struct CreateScheduleRecord {
     pub template_id: Uuid,
     pub targets: ScheduleTargets,
+    pub outbound_runner: Option<crate::contexts::playbooks::domain::ScheduleOutboundRunner>,
     pub overrides: ParameterOverrides,
     pub owner_user_id: Option<Uuid>,
     pub service_principal_id: Option<Uuid>,
@@ -167,6 +187,8 @@ pub struct CreateScheduleRecord {
 pub struct UpdateScheduleRecord {
     pub id: Uuid,
     pub targets: Option<ScheduleTargets>,
+    /// `None` leaves the stored runner untouched; `Some(None)` clears it.
+    pub outbound_runner: Option<Option<crate::contexts::playbooks::domain::ScheduleOutboundRunner>>,
     pub overrides: Option<ParameterOverrides>,
     pub name: Option<String>,
     pub cron_expression: Option<String>,
@@ -186,6 +208,7 @@ pub struct UpdateScheduleRecord {
 pub struct RunGroupWithRuns {
     pub run_group: PlaybookRunGroup,
     pub runs: Vec<PlaybookRun>,
+    pub pre_dispatch_refusal: Option<PlaybookPreDispatchRefusal>,
 }
 
 #[derive(Debug, Clone)]
@@ -303,6 +326,61 @@ pub struct LeaseQueuedRunsRecord {
     pub max_concurrent_runs_per_group: i64,
     pub now: chrono::DateTime<chrono::Utc>,
     pub lease_expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Copy)]
+pub enum RunLeaseQueue<'a> {
+    Bundled,
+    Outbound {
+        runner_id: Uuid,
+        generation: i64,
+        credential_sha256: &'a str,
+    },
+}
+
+pub enum OutboundRunCheck<'a> {
+    Offer(&'a RunOffer),
+    Delivery(&'a RunOffer, &'a RunnerDispatchReceipt),
+    Progress(&'a RunnerDispatchReceipt),
+}
+
+pub struct FencedOutboundRun {
+    pub(crate) group: PlaybookRunGroup,
+    pub(crate) deadline: tokio::time::Instant,
+    pub(super) tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl FencedOutboundRun {
+    pub async fn release(
+        self,
+    ) -> Result<PlaybookRunGroup, piping_inventory_domain::errors::AppError> {
+        self.tx
+            .commit()
+            .await
+            .map_err(piping_inventory_domain::errors::classify_sqlx_error_owned)?;
+        Ok(self.group)
+    }
+
+    pub(crate) async fn during<T>(
+        self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, piping_inventory_domain::errors::AppError> {
+        let valid = || tokio::time::Instant::now() < self.deadline;
+        let result = if valid() {
+            tokio::time::timeout_at(self.deadline, work)
+                .await
+                .ok()
+                .filter(|_| valid())
+        } else {
+            None
+        };
+        self.release().await?;
+        result.ok_or_else(|| {
+            piping_inventory_domain::errors::AppError::Conflict(
+                "Outbound preparation exceeded its authority window".into(),
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -35,7 +35,8 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let pool = common::build_test_db_pool().await?;
-        piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+        piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
+            .await?;
         support::reset_license_tables(&pool).await?;
         sqlx::query("TRUNCATE auth_session, auth_user_api_token CASCADE")
             .execute(&pool)

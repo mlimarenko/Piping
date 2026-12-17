@@ -1102,13 +1102,13 @@ fn approved_launch_digest_message_binds_user_and_api_token() {
     use std::collections::BTreeMap;
 
     use crate::contexts::playbooks::domain::{
-        InventorySelection, LaunchOptions, LaunchSpec, ResolvedTarget,
+        LaunchInventory, LaunchOptions, LaunchSpec, ResolvedTarget,
     };
 
     let target_id = Uuid::new_v4();
     let spec = LaunchSpec {
         catalog_capability: None,
-        template_id: Uuid::new_v4(),
+        template_id: Some(Uuid::new_v4()),
         project_id: Uuid::new_v4(),
         revision_id: Uuid::new_v4(),
         tree_sha256: "0".repeat(64),
@@ -1117,8 +1117,8 @@ fn approved_launch_digest_message_binds_user_and_api_token() {
         image_digest: format!("sha256:{}", "0".repeat(64)),
         workdir: "/work".into(),
         playbook_paths: vec!["site.yml".into()],
-        inventory: InventorySelection::Managed {
-            target_set_id: Uuid::new_v4(),
+        inventory: LaunchInventory::Managed {
+            target_set_id: Some(Uuid::new_v4()),
         },
         vars_schema: None,
         options: LaunchOptions {
@@ -1134,6 +1134,7 @@ fn approved_launch_digest_message_binds_user_and_api_token() {
             target_id: Some(target_id),
             source_id: Some(Uuid::new_v4()),
         }],
+        outbound_recipient: None,
     };
     let user_id = Uuid::new_v4();
     let api_token_id = Uuid::new_v4();

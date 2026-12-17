@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import { Link } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Network, Pencil, Plus, Trash2 } from "lucide-react";
@@ -153,21 +154,17 @@ export default function BgpSessionsSection({
           <Badge variant="secondary">{items.length}</Badge>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <span>Mode</span>
-            <select
+            <FormSelect
+              label="Mode"
               aria-label="Filter BGP sessions by mode"
-              className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
               value={modeFilter}
-              onChange={(event) =>
-                setModeFilter(event.target.value as "all" | BgpSessionMode)
-              }
-            >
-              <option value="all">All modes</option>
-              <option value="static">Static peer</option>
-              <option value="listen_prefix">Listen prefix</option>
-            </select>
-          </label>
+              onValueChange={setModeFilter}
+              options={[
+                { value: "all", label: "All modes" },
+                { value: "static", label: "Static peer" },
+                { value: "listen_prefix", label: "Listen prefix" },
+              ]}
+            />
           {canEdit && editingId === null && (
             <Button type="button" size="sm" variant="outline" onClick={openCreate}>
               <Plus className="size-3.5" />
@@ -195,62 +192,54 @@ export default function BgpSessionsSection({
                 required
               />
             </label>
-            <label className="flex flex-col gap-1 text-xs font-medium">
-              <span>Mode</span>
-              <select
+              <FormSelect
+                label="Mode"
                 aria-label="BGP session mode"
-                className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
                 value={draft.mode}
-                onChange={(event) =>
+                onValueChange={(value) =>
                   setDraft((prev) =>
                     switchBgpSessionMode(
                       prev,
-                      event.target.value as BgpSessionMode,
+                      value as BgpSessionMode,
                     ),
                   )
                 }
-              >
-                <option value="static">Static peer (remote IP)</option>
-                <option value="listen_prefix">
-                  Listen prefix (remote prefix)
-                </option>
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-medium">
-              <span>Status</span>
-              <select
+                options={[
+                  { value: "static", label: "Static peer (remote IP)" },
+                  { value: "listen_prefix", label: "Listen prefix (remote prefix)" },
+                ]}
+              />
+              <FormSelect
+                label="Status"
                 aria-label="BGP session status"
-                className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
                 value={draft.status}
-                onChange={(event) =>
+                onValueChange={(value) =>
                   setDraft((prev) => ({
                     ...prev,
-                    status: event.target.value as BgpSessionStatus,
+                    status: value as BgpSessionStatus,
                   }))
                 }
-              >
-                <option value="active">Active</option>
-                <option value="draft">Draft</option>
-                <option value="disabled">Disabled</option>
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-xs font-medium">
-              <span>Address family</span>
-              <select
+                options={[
+                  { value: "active", label: "Active" },
+                  { value: "draft", label: "Draft" },
+                  { value: "disabled", label: "Disabled" },
+                ]}
+              />
+              <FormSelect
+                label="Address family"
                 aria-label="BGP address family"
-                className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
                 value={draft.address_family}
-                onChange={(event) =>
+                onValueChange={(value) =>
                   setDraft((prev) => ({
                     ...prev,
-                    address_family: event.target.value as BgpAddressFamily,
+                    address_family: value as BgpAddressFamily,
                   }))
                 }
-              >
-                <option value="ipv4_unicast">IPv4 unicast</option>
-                <option value="ipv6_unicast">IPv6 unicast</option>
-              </select>
-            </label>
+                options={[
+                  { value: "ipv4_unicast", label: "IPv4 unicast" },
+                  { value: "ipv6_unicast", label: "IPv6 unicast" },
+                ]}
+              />
             <label className="flex flex-col gap-1 text-xs font-medium">
               <span>Local Device ID</span>
               <Input

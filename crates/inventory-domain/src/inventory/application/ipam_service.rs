@@ -6,8 +6,9 @@ use sqlx::{PgConnection, Postgres, Row, Transaction};
 use uuid::Uuid;
 
 use crate::access_control::domain::Action;
-use crate::errors::AppError;
+use crate::errors::{AppError, classify_sqlx_error_owned};
 use crate::inventory::application::InventoryMutationAuthorizer;
+use crate::inventory::application::mutation_authorization::closed_reference_projection;
 use crate::inventory::domain::content_type;
 use crate::inventory::infrastructure::persistence::repositories::content_type_lookup::lookup_content_type_id_tx;
 
@@ -15,6 +16,19 @@ use crate::inventory::infrastructure::persistence::repositories::content_type_lo
 pub enum IpFamily {
     V4,
     V6,
+}
+
+/// The primary-IP selector of one host update.
+///
+/// `None` on a field means the request omitted it and the stored link must be
+/// preserved; `Some(None)` is an explicit clear; `Some(Some(value))` selects a
+/// new value. `address` keeps the legacy single-address selector, whose
+/// `Some(None)` clears both families.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrimaryIpUpdate<'a> {
+    pub address: Option<Option<&'a str>>,
+    pub primary_ip4_id: Option<Option<Uuid>>,
+    pub primary_ip6_id: Option<Option<Uuid>>,
 }
 
 #[derive(Clone)]
@@ -359,6 +373,283 @@ impl IpamService {
 
         receipt.primary_ip_id = Some(ip_id);
         Ok(receipt)
+    }
+
+    /// Apply one host update's primary-IP selector without treating an omitted
+    /// field as a clear. `address` retains the legacy address selector; the
+    /// per-family ids are the selective clear/set controls of the existing
+    /// nested editor.
+    pub(crate) async fn apply_primary_ip_update_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        host_kind: PrimaryIpHostKind,
+        host_id: Uuid,
+        tenant_id: Option<Uuid>,
+        update: PrimaryIpUpdate<'_>,
+        authorize: &mut dyn InventoryMutationAuthorizer,
+    ) -> Result<PrimaryIpMutationReceipt, AppError> {
+        if let Some(address) = update.address {
+            return match host_kind {
+                PrimaryIpHostKind::Device => {
+                    self.set_primary_ip_for_device_in_transaction(
+                        transaction,
+                        host_id,
+                        tenant_id,
+                        address,
+                        authorize,
+                    )
+                    .await
+                }
+                PrimaryIpHostKind::VirtualMachine => {
+                    self.set_primary_ip_for_vm_in_transaction(
+                        transaction,
+                        host_id,
+                        tenant_id,
+                        address,
+                        authorize,
+                    )
+                    .await
+                }
+            };
+        }
+
+        let mut receipt = PrimaryIpMutationReceipt::default();
+        if let Some(selection) = update.primary_ip4_id {
+            match selection {
+                None => {
+                    self.clear_primary_ip_family_in_transaction(
+                        transaction,
+                        host_kind,
+                        host_id,
+                        IpFamily::V4,
+                        authorize,
+                    )
+                    .await?;
+                }
+                Some(ip_id) => {
+                    self.bind_existing_primary_for_host_in_transaction(
+                        transaction,
+                        host_kind,
+                        host_id,
+                        IpFamily::V4,
+                        ip_id,
+                        authorize,
+                    )
+                    .await?;
+                    receipt.primary_ip_id = Some(ip_id);
+                }
+            }
+        }
+        if let Some(selection) = update.primary_ip6_id {
+            match selection {
+                None => {
+                    self.clear_primary_ip_family_in_transaction(
+                        transaction,
+                        host_kind,
+                        host_id,
+                        IpFamily::V6,
+                        authorize,
+                    )
+                    .await?;
+                }
+                Some(ip_id) => {
+                    self.bind_existing_primary_for_host_in_transaction(
+                        transaction,
+                        host_kind,
+                        host_id,
+                        IpFamily::V6,
+                        ip_id,
+                        authorize,
+                    )
+                    .await?;
+                    receipt.primary_ip_id = Some(ip_id);
+                }
+            }
+        }
+        Ok(receipt)
+    }
+
+    async fn clear_primary_ip_family_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        host_kind: PrimaryIpHostKind,
+        host_id: Uuid,
+        family: IpFamily,
+        authorize: &mut dyn InventoryMutationAuthorizer,
+    ) -> Result<(), AppError> {
+        let (host_table, column) = match (host_kind, family) {
+            (PrimaryIpHostKind::Device, IpFamily::V4) => ("dcim_device", "primary_ip4_id"),
+            (PrimaryIpHostKind::Device, IpFamily::V6) => ("dcim_device", "primary_ip6_id"),
+            (PrimaryIpHostKind::VirtualMachine, IpFamily::V4) => {
+                ("virtualization_virtualmachine", "primary_ip4_id")
+            }
+            (PrimaryIpHostKind::VirtualMachine, IpFamily::V6) => {
+                ("virtualization_virtualmachine", "primary_ip6_id")
+            }
+        };
+        let preimage = load_host_primary_attributes(transaction, host_kind, host_id).await?;
+        authorize
+            .authorize(
+                transaction.as_mut(),
+                Action::Update,
+                host_id,
+                preimage.clone(),
+            )
+            .await?;
+        let sql = format!("UPDATE {host_table} SET {column} = NULL WHERE id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(host_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|e| AppError::Database(format!("Failed to clear host primary IP: {}", e)))?;
+        let postimage = load_host_primary_attributes(transaction, host_kind, host_id).await?;
+        authorize
+            .authorize(transaction.as_mut(), Action::Update, host_id, postimage)
+            .await?;
+        Ok(())
+    }
+
+    /// Bind an existing IP that is already assigned to an interface of the
+    /// requested host. The stored type, family and owner are re-read under
+    /// `FOR SHARE`, so a same-shaped UUID from another host cannot satisfy the
+    /// selector.
+    async fn bind_existing_primary_for_host_in_transaction(
+        &self,
+        transaction: &mut Transaction<'_, Postgres>,
+        host_kind: PrimaryIpHostKind,
+        host_id: Uuid,
+        family: IpFamily,
+        ip_id: Uuid,
+        authorize: &mut dyn InventoryMutationAuthorizer,
+    ) -> Result<(), AppError> {
+        let (interface_token, owner_column, host_table, column) = match (host_kind, family) {
+            (PrimaryIpHostKind::Device, IpFamily::V4) => (
+                "dcim.interface",
+                "device_id",
+                "dcim_device",
+                "primary_ip4_id",
+            ),
+            (PrimaryIpHostKind::Device, IpFamily::V6) => (
+                "dcim.interface",
+                "device_id",
+                "dcim_device",
+                "primary_ip6_id",
+            ),
+            (PrimaryIpHostKind::VirtualMachine, IpFamily::V4) => (
+                "virtualization.vminterface",
+                "virtual_machine_id",
+                "virtualization_virtualmachine",
+                "primary_ip4_id",
+            ),
+            (PrimaryIpHostKind::VirtualMachine, IpFamily::V6) => (
+                "virtualization.vminterface",
+                "virtual_machine_id",
+                "virtualization_virtualmachine",
+                "primary_ip6_id",
+            ),
+        };
+        let content_type_id = lookup_content_type(
+            transaction,
+            interface_token.split('.').next().unwrap_or_default(),
+            interface_token.split('.').nth(1).unwrap_or_default(),
+        )
+        .await?;
+        let ip_row: Option<Value> = sqlx::query_scalar(
+            "SELECT to_jsonb(i) FROM ipam_ipaddress i WHERE i.id = $1 FOR SHARE",
+        )
+        .bind(ip_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+        let Some(ip_row) = ip_row else {
+            return Err(AppError::Validation(
+                "IP address is not assigned to a host interface".into(),
+            ));
+        };
+        // The address itself is a Read reference. A missing or unreadable row
+        // keeps the inventory model's indistinguishable refusal; the family,
+        // ownership and write decisions happen only after this check.
+        let projection = closed_reference_projection("ipam.ipaddress", &ip_row)?;
+        match authorize
+            .authorize(transaction.as_mut(), Action::Read, ip_id, projection)
+            .await
+        {
+            Ok(()) => {}
+            Err(AppError::Forbidden(_)) => {
+                return Err(AppError::Validation(
+                    "IP address is not assigned to a host interface".into(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        let interface_id = ip_row
+            .get("assigned_object_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let assigned_type = ip_row
+            .get("assigned_object_type_id")
+            .and_then(Value::as_str)
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let address = ip_row
+            .get("address")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (Some(interface_id), Some(assigned_type), Some(address)) =
+            (interface_id, assigned_type, address)
+        else {
+            return Err(AppError::Validation(
+                "IP address is not assigned to a host interface".into(),
+            ));
+        };
+        if assigned_type != content_type_id {
+            return Err(AppError::Validation(
+                "IP address is not assigned to a host interface".into(),
+            ));
+        }
+        if address.contains(':') != matches!(family, IpFamily::V6) {
+            return Err(AppError::Validation(
+                "IP address family does not match the selected primary field".into(),
+            ));
+        }
+        let interface_table = interface_token_table(host_kind);
+        let owner_sql =
+            format!("SELECT {owner_column} FROM {interface_table} WHERE id = $1 FOR SHARE");
+        let owner: Option<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(owner_sql))
+            .bind(interface_id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let Some(owner) = owner else {
+            return Err(AppError::Validation(
+                "IP assignment interface owner does not exist".into(),
+            ));
+        };
+        if owner != host_id {
+            return Err(AppError::Validation(
+                "IP address is not assigned to this host".into(),
+            ));
+        }
+        let preimage = load_host_primary_attributes(transaction, host_kind, host_id).await?;
+        authorize
+            .authorize(
+                transaction.as_mut(),
+                Action::Update,
+                host_id,
+                preimage.clone(),
+            )
+            .await?;
+        let sql = format!("UPDATE {host_table} SET {column} = $2 WHERE id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(host_id)
+            .bind(ip_id)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|e| AppError::Database(format!("Failed to bind host primary IP: {}", e)))?;
+        let postimage = load_host_primary_attributes(transaction, host_kind, host_id).await?;
+        authorize
+            .authorize(transaction.as_mut(), Action::Update, host_id, postimage)
+            .await?;
+        Ok(())
     }
 }
 

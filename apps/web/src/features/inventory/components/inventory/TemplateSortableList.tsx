@@ -17,9 +17,10 @@ import {
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { ArrowDown, ArrowUp, GripVertical } from "lucide-react";
+import { GripVertical } from "lucide-react";
 
 import { Button } from "@/shared/ui-primitives/button";
+import ReorderControls from "@/shared/ui-shared/ReorderControls";
 
 export type TemplateSortableListLabels = {
   handle: (label: string) => string;
@@ -90,18 +91,8 @@ function SortableRow({
           </Button>
         ),
         moveControls: (
-          <span className="inline-flex items-center gap-1">
-            <Button type="button" variant="ghost" size="icon-sm" disabled={disabled || index === 0}
-              aria-label={labels.moveUp(item.label)} aria-describedby={positionId}
-              onClick={() => move(index, index - 1)}>
-              <ArrowUp className="size-4" aria-hidden="true" />
-            </Button>
-            <Button type="button" variant="ghost" size="icon-sm" disabled={disabled || index === total - 1}
-              aria-label={labels.moveDown(item.label)} aria-describedby={positionId}
-              onClick={() => move(index, index + 1)}>
-              <ArrowDown className="size-4" aria-hidden="true" />
-            </Button>
-          </span>
+          <ReorderControls index={index} total={total} disabled={disabled} descriptionId={positionId}
+            up={labels.moveUp(item.label)} down={labels.moveDown(item.label)} onMove={delta => move(index, index + delta)} />
         ),
       })}
     </div>

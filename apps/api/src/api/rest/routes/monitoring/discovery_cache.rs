@@ -12,15 +12,14 @@
 //! cannot exhaust the pool. A request claims its query — and locks its slot —
 //! before queuing for that lock, so same-key requests that arrive while another
 //! key renders wait on one shared render. The rendered groups are serialized
-//! once; requests answer from the cached [`DiscoverySnapshot::groups`] value.
+//! once; requests share the encoded [`DiscoverySnapshot::body`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use axum::response::Response;
-use serde_json::Value;
+use axum::{body::Bytes, response::Response};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
@@ -45,18 +44,16 @@ pub(crate) const DEFAULT_CAPACITY: usize = 64;
 /// waited on that render receives it, but the cache never stores it.
 pub(crate) type DiscoverySnapshotOutcome = Result<Arc<DiscoverySnapshot>, Arc<SharedRenderError>>;
 
-/// One rendered snapshot. `groups` is serialized once per render; each request
-/// answers with the shared value instead of serializing the fleet again.
 #[derive(Debug)]
 pub(crate) struct DiscoverySnapshot {
-    pub(crate) groups: Value,
+    pub(crate) body: Bytes,
     pub(crate) targets_count: usize,
 }
 
 impl DiscoverySnapshot {
     pub(crate) fn from_render(render: DiscoveryRender) -> Result<Self, AppError> {
         Ok(Self {
-            groups: serde_json::to_value(render.groups)?,
+            body: serde_json::to_vec(&render.groups)?.into(),
             targets_count: render.targets_count,
         })
     }
@@ -360,7 +357,7 @@ mod tests {
 
     fn snapshot(targets_count: usize) -> DiscoverySnapshot {
         DiscoverySnapshot {
-            groups: serde_json::json!([]),
+            body: Bytes::from_static(b"[]"),
             targets_count,
         }
     }

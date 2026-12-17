@@ -36,21 +36,13 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
 import { Button } from "@/shared/ui-primitives/button";
-import { Checkbox } from "@/shared/ui-primitives/checkbox";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { cn } from "@/shared/lib/utils";
 import { notify } from "@/shared/lib/notifications";
@@ -1595,7 +1587,7 @@ const SshFileBrowserPanel = ({
               })}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel disabled={deletingSelection}>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               className="bg-status-negative text-white hover:bg-status-negative/90"
@@ -1608,7 +1600,7 @@ const SshFileBrowserPanel = ({
               {deletingSelection ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t("connections.toolsMenu.delete")}
             </AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </>

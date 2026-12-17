@@ -1,7 +1,43 @@
-import { useId } from "react";
-import { Label } from "@/shared/ui-primitives/label";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { useLayoutEffect, useRef } from "react";
+import { useTranslation } from "react-i18next";
+import { Button } from "@/shared/ui-primitives/button";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { cn } from "@/shared/lib/utils";
+
+export type FailedReference = Pick<UseQueryResult, "isFetching" | "refetch">;
+
+export function EditorNotice({ message, failed, focusId }: Readonly<{
+  message?: string;
+  failed?: FailedReference;
+  focusId: string;
+}>) {
+  const { t } = useTranslation();
+  const retried = useRef(false);
+  const retry = useRef<HTMLButtonElement>(null);
+  const unavailable = !!failed;
+  useLayoutEffect(() => {
+    if (unavailable) {
+      // Disabling a focused picker can leave focus on the document below the notice.
+      if (retry.current && (document.activeElement === document.body || document.activeElement?.matches(":disabled"))) {
+        retry.current.focus({ preventScroll: true });
+        retry.current.parentElement?.scrollIntoView?.({ block: "center" });
+      }
+      return;
+    }
+    if (!retried.current) return;
+    retried.current = false;
+    if (document.activeElement === document.body) document.getElementById(focusId)?.focus();
+  }, [unavailable, focusId]);
+  if (!message && !failed) return null;
+  return <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-status-warning md:col-span-2">
+    {failed ? t("playbooks.editorRefreshFailed") : message}
+    {failed && <Button ref={retry} variant="outline" type="button" aria-disabled={failed.isFetching} onClick={() => {
+      if (failed.isFetching) return;
+      retried.current = true;
+      void failed.refetch();
+    }}>{failed.isFetching ? t("loading") : t("retry")}</Button>}
+  </div>;
+}
 
 /** Read-only label/value pair for a detail sheet. */
 export function DetailField({
@@ -28,41 +64,6 @@ export function DetailField({
       >
         {children}
       </div>
-    </div>
-  );
-}
-
-export function SectionLabel({ children }: Readonly<{ children: React.ReactNode }>) {
-  return (
-    <h2 className="text-sm font-medium text-foreground">
-      {children}
-    </h2>
-  );
-}
-
-export function ToggleField({
-  label,
-  description,
-  checked,
-  onCheckedChange,
-  disabled = false,
-}: Readonly<{
-  label: string;
-  description?: string;
-  checked: boolean;
-  onCheckedChange: (checked: boolean) => void;
-  disabled?: boolean;
-}>) {
-  const id = useId();
-  return (
-    <div className="flex items-center justify-between gap-4 py-2">
-      <div className="min-w-0">
-        <Label htmlFor={id} className="text-sm font-medium">{label}</Label>
-        {description ? (
-          <p className="text-xs leading-snug text-muted-foreground">{description}</p>
-        ) : null}
-      </div>
-      <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onCheckedChange} />
     </div>
   );
 }

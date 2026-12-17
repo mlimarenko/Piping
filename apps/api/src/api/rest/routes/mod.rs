@@ -30,6 +30,7 @@ pub mod netbox_webhooks;
 pub mod object_activity;
 pub mod object_responsibility;
 pub mod openapi;
+pub mod outbound_runners;
 pub mod playbooks;
 pub mod provider_registry;
 pub mod providers;

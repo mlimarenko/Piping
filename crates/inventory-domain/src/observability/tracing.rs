@@ -4,7 +4,7 @@ use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::propagation::{Extractor, TextMapCompositePropagator};
 use opentelemetry::trace::TraceContextExt;
-use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
+use opentelemetry_otlp::{LogExporter, Protocol, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
@@ -124,50 +124,68 @@ pub fn init_tracing(
     }
 
     let protocol = resolve_otel_protocol();
-    let traces_enabled = signal_enabled(OtlpSignal::Traces);
-    let metrics_enabled = signal_enabled(OtlpSignal::Metrics);
-    let logs_enabled = signal_enabled(OtlpSignal::Logs);
-
-    let tracer_provider = traces_enabled
-        .then(|| build_tracer_provider(endpoint.as_str(), protocol))
+    let trace_exporter = signal_enabled(OtlpSignal::Traces)
+        .then(|| build_span_exporter(endpoint.as_str(), protocol))
         .transpose()?;
-    let meter_provider = metrics_enabled
+    let log_exporter = signal_enabled(OtlpSignal::Logs)
+        .then(|| build_log_exporter(endpoint.as_str(), protocol))
+        .transpose()?;
+    let meter_provider = signal_enabled(OtlpSignal::Metrics)
         .then(|| build_meter_provider(endpoint.as_str(), protocol))
         .transpose()?;
-    let logger_provider = logs_enabled
-        .then(|| build_logger_provider(endpoint.as_str(), protocol))
-        .transpose()?;
 
-    if let Some(provider) = tracer_provider.as_ref() {
-        global::set_tracer_provider(provider.clone());
-        let _ = TRACER_PROVIDER.set(provider.clone());
+    let providers = install_providers(meter_provider, trace_exporter, log_exporter);
+    if TRACING_INITIALIZED.set(true).is_err() {
+        return Ok(OtelProviders::default());
     }
+    Ok(providers)
+}
+
+fn install_providers(
+    meter_provider: Option<SdkMeterProvider>,
+    trace_exporter: Option<SpanExporter>,
+    log_exporter: Option<LogExporter>,
+) -> OtelProviders {
+    // The SDK binds its queue-loss instruments to the global meter when each
+    // batch processor is built. Installing the meter later leaves them no-op.
     if let Some(provider) = meter_provider.as_ref() {
         global::set_meter_provider(provider.clone());
         let _ = METER_PROVIDER.set(provider.clone());
+    }
+    let tracer_provider = trace_exporter.map(|exporter| {
+        SdkTracerProvider::builder()
+            .with_batch_exporter(exporter)
+            .with_resource(build_otel_resource())
+            .build()
+    });
+    let logger_provider = log_exporter.map(|exporter| {
+        SdkLoggerProvider::builder()
+            .with_resource(build_otel_resource())
+            .with_batch_exporter(exporter)
+            .build()
+    });
+    if let Some(provider) = tracer_provider.as_ref() {
+        global::set_tracer_provider(provider.clone());
+        let _ = TRACER_PROVIDER.set(provider.clone());
     }
     if let Some(provider) = logger_provider.as_ref() {
         let _ = LOGGER_PROVIDER.set(provider.clone());
     }
 
-    if TRACING_INITIALIZED.set(true).is_err() {
-        return Ok(OtelProviders::default());
-    }
-
-    Ok(OtelProviders {
+    OtelProviders {
+        traces_enabled: tracer_provider.is_some(),
+        metrics_enabled: meter_provider.is_some(),
+        logs_enabled: logger_provider.is_some(),
         tracer_provider,
         meter_provider,
         logger_provider,
-        traces_enabled,
-        metrics_enabled,
-        logs_enabled,
-    })
+    }
 }
 
-fn build_tracer_provider(
+fn build_span_exporter(
     endpoint: &str,
     protocol: OtlpProtocol,
-) -> Result<SdkTracerProvider, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<SpanExporter, Box<dyn std::error::Error + Send + Sync>> {
     let signal_endpoint = resolved_signal_endpoint(endpoint, protocol, OtlpSignal::Traces);
     let exporter = match protocol {
         OtlpProtocol::Grpc => SpanExporter::builder()
@@ -184,10 +202,7 @@ fn build_tracer_provider(
             .build()?,
     };
 
-    Ok(SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(build_otel_resource())
-        .build())
+    Ok(exporter)
 }
 
 fn build_meter_provider(
@@ -220,29 +235,26 @@ fn build_meter_provider(
         .build())
 }
 
-fn build_logger_provider(
+fn build_log_exporter(
     endpoint: &str,
     protocol: OtlpProtocol,
-) -> Result<SdkLoggerProvider, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<LogExporter, Box<dyn std::error::Error + Send + Sync>> {
     let signal_endpoint = resolved_signal_endpoint(endpoint, protocol, OtlpSignal::Logs);
     let exporter = match protocol {
-        OtlpProtocol::Grpc => opentelemetry_otlp::LogExporter::builder()
+        OtlpProtocol::Grpc => LogExporter::builder()
             .with_tonic()
             .with_endpoint(signal_endpoint)
             .with_protocol(Protocol::Grpc)
             .with_timeout(Duration::from_secs(5))
             .build()?,
-        OtlpProtocol::HttpProtobuf => opentelemetry_otlp::LogExporter::builder()
+        OtlpProtocol::HttpProtobuf => LogExporter::builder()
             .with_http()
             .with_endpoint(signal_endpoint)
             .with_protocol(Protocol::HttpBinary)
             .with_timeout(Duration::from_secs(5))
             .build()?,
     };
-    Ok(SdkLoggerProvider::builder()
-        .with_resource(build_otel_resource())
-        .with_batch_exporter(exporter)
-        .build())
+    Ok(exporter)
 }
 
 /// Returns true when OpenTelemetry tracing layer is configured and active.
@@ -269,6 +281,11 @@ pub fn http_request_span(
     let span = tracing::info_span!(
         target: PRODUCT_LOG_TARGET,
         "http_request",
+        "otel.kind" = "server",
+        "http.request.method" = %method,
+        "http.route" = %path,
+        "url.path" = %path,
+        "http.response.status_code" = field::Empty,
         request_id = %request_id,
         correlation_id = %request_id,
         method = %method,
@@ -278,6 +295,20 @@ pub fn http_request_span(
         span_id = field::Empty
     );
     span
+}
+
+/// Record the HTTP outcome on the request span. `spanmetrics` turns the route,
+/// method and status into RED metrics; a 5xx also marks the span as failed so
+/// trace search can isolate errors without scanning logs.
+pub fn record_http_response(span: &Span, status: u16) {
+    span.record("http.response.status_code", status);
+    if status >= 500 {
+        span.context()
+            .span()
+            .set_status(opentelemetry::trace::Status::error(format!(
+                "HTTP {status}"
+            )));
+    }
 }
 
 /// Adopt the caller's W3C trace context (`traceparent`/`tracestate`) as the
@@ -712,6 +743,69 @@ mod tests {
             ),
             "https://collector.example/custom/metrics"
         );
+    }
+
+    #[test]
+    #[ignore = "installs process-global providers; run in isolation"]
+    fn sdk_queue_losses_reach_metrics_when_receiver_stalls() {
+        use super::{build_log_exporter, build_span_exporter, install_providers};
+        use opentelemetry::logs::{Logger as _, LoggerProvider as _};
+        use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+        use opentelemetry_sdk::metrics::{InMemoryMetricExporter, SdkMeterProvider};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        // Keep the receiver open without reading any batches so its own
+        // accepted/rejected counters could not account for these drops.
+        let stalled_receiver = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", stalled_receiver.local_addr().unwrap());
+        let captured = InMemoryMetricExporter::default();
+        let meter = SdkMeterProvider::builder()
+            .with_periodic_exporter(captured.clone())
+            .build();
+        let providers = install_providers(
+            Some(meter.clone()),
+            Some(build_span_exporter(&endpoint, OtlpProtocol::HttpProtobuf).unwrap()),
+            Some(build_log_exporter(&endpoint, OtlpProtocol::HttpProtobuf).unwrap()),
+        );
+        let tracer_provider = providers.tracer_provider.unwrap();
+        let logger_provider = providers.logger_provider.unwrap();
+        let tracer = tracer_provider.tracer("test");
+        let logger = logger_provider.logger("test");
+        for _ in 0..8192 {
+            tracer.start("test").end();
+            logger.emit(logger.create_log_record());
+        }
+        meter.force_flush().unwrap();
+        let metrics = captured.get_finished_metrics().unwrap();
+        for name in [
+            "otel.sdk.processor.span.processed",
+            "otel.sdk.processor.log.processed",
+        ] {
+            let dropped = metrics
+                .iter()
+                .flat_map(|resource| resource.scope_metrics())
+                .flat_map(|scope| scope.metrics())
+                .filter(|metric| metric.name() == name)
+                .filter_map(|metric| match metric.data() {
+                    AggregatedMetrics::U64(MetricData::Sum(sum)) => Some(sum),
+                    _ => None,
+                })
+                .flat_map(|sum| sum.data_points())
+                .filter(|point| {
+                    point.attributes().any(|attr| {
+                        attr.key.as_str() == "error.type" && attr.value.as_str() == "queue_full"
+                    })
+                })
+                .map(|point| point.value())
+                .sum::<u64>();
+            assert!(dropped > 0, "missing {name} with error.type=queue_full");
+        }
+        drop(stalled_receiver);
+        let _ = tracer_provider.shutdown_with_timeout(Duration::from_secs(5));
+        let _ = logger_provider.shutdown_with_timeout(Duration::from_secs(5));
+        meter.shutdown().unwrap();
     }
 
     #[test]

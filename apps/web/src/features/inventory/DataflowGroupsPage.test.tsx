@@ -42,7 +42,7 @@ function mount(path = "/inventory/dataflows/groups", readOnly = false) {
   const content = <MemoryRouter initialEntries={[path]}><Routes>
     <Route path="/inventory/dataflows/groups" element={<DataflowGroupsPage />} />
   </Routes><Probe /></MemoryRouter>;
-  render(<QueryClientProvider client={client}>
+  return render(<QueryClientProvider client={client}>
     {readOnly
       ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test:read", isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>
       : <AllPermissions>{content}</AllPermissions>}
@@ -95,7 +95,8 @@ describe("flow groups tree", () => {
     await screen.findByRole("button", { name: "Inspect Edge" });
     expect(screen.queryByRole("button", { name: "Inspect Core" })).not.toBeInTheDocument();
 
-    fireEvent.change(screen.getByLabelText("Parent group"), { target: { value: "root" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Parent group" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Root groups" }));
     await waitFor(() => expect(screen.getByTestId("url")).toHaveTextContent("parent=root"));
     expect(screen.getByTestId("url")).toHaveTextContent("application=app-1");
     expect(screen.getByRole("button", { name: "Inspect Core" })).toBeInTheDocument();
@@ -140,8 +141,8 @@ describe("flow groups tree", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edge" })).not.toBeInTheDocument());
     await waitFor(() => expect(opener).toHaveFocus());
     expect(screen.getByPlaceholderText("Search")).toHaveValue("edge");
-    expect(screen.getByLabelText("Application")).toHaveValue("app-1");
-    expect(screen.getByLabelText("Parent group")).toHaveValue("group-core");
+    expect(screen.getByRole("combobox", { name: "Application" })).toHaveTextContent("Payments");
+    expect(screen.getByRole("combobox", { name: "Parent group" })).toHaveTextContent("Core");
     expect(screen.getByTestId("url")).toHaveTextContent("q=edge");
     expect(screen.getByTestId("url")).toHaveTextContent("application=app-1");
     expect(screen.getByTestId("url")).toHaveTextContent("parent=group-core");
@@ -172,5 +173,32 @@ describe("flow groups tree", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Move its flows and child groups first.");
     expect(catalog.deleteDataflowGroup).toHaveBeenCalledWith("group-core", expect.anything());
+  });
+});
+
+describe("flow group catalog empty states", () => {
+  it("distinguishes an empty catalog from filtered no matches and restores focus", async () => {
+    catalog.listDataflowGroups.mockResolvedValueOnce([]);
+    const first = mount();
+    expect(await screen.findByText("No flow groups yet")).toBeInTheDocument();
+    expect(screen.getByText("0 items")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "New group" })).toHaveLength(1);
+    first.unmount();
+    mount("/inventory/dataflows/groups?q=missing&application=absent&parent=absent");
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(await screen.findByRole("button", { name: "Inspect Core" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveFocus();
+    expect(screen.getByText("2 items")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="page-chrome-badge"]')).toBeNull();
+    expect(screen.getByTestId("url")).not.toHaveTextContent(/q=|application=|parent=/);
+  });
+
+  it("retries a failed catalog read without losing the search", async () => {
+    catalog.listDataflowGroups.mockRejectedValueOnce(new Error("unavailable"));
+    mount("/inventory/dataflows/groups?q=Core");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Inspect Core" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveValue("Core");
   });
 });

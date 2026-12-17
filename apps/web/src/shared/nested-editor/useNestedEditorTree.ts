@@ -375,9 +375,7 @@ export function useNestedEditorTree(
         levelTotal: 0,
       },
     }));
-    // A new row under a parent is most useful expanded so its own children (if
-    // any) can be added immediately.
-    if (parentLocalId) setExpanded((prev) => new Set(prev).add(localId));
+    setExpanded((prev) => new Set(prev).add(localId));
     return localId;
   }, []);
 

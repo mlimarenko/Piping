@@ -42,7 +42,7 @@ function mount(path = "/inventory/dataflows/address-groups", readOnly = false) {
   const content = <MemoryRouter initialEntries={[path]}><Routes>
     <Route path="/inventory/dataflows/address-groups" element={<AddressGroupsPage />} />
   </Routes><Probe /></MemoryRouter>;
-  render(<QueryClientProvider client={client}>
+  return render(<QueryClientProvider client={client}>
     {readOnly
       ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test:read", isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>
       : <AllPermissions>{content}</AllPermissions>}
@@ -170,5 +170,31 @@ describe("address groups catalog", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("Delete is blocked by related records");
     expect(catalog.deleteAddressGroup).toHaveBeenCalledWith("ag-office", expect.anything());
+  });
+});
+
+describe("address group catalog empty states", () => {
+  it("distinguishes an empty catalog from a search with no matches and restores focus", async () => {
+    catalog.listAddressGroups.mockResolvedValueOnce([]);
+    const first = mount();
+    expect(await screen.findByText("No address groups yet")).toBeInTheDocument();
+    expect(screen.getByText("0 items")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "New address group" })).toHaveLength(1);
+    first.unmount();
+    mount("/inventory/dataflows/address-groups?q=missing");
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(await screen.findByRole("button", { name: "Inspect Office" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveFocus();
+    expect(screen.getByText("2 items")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="page-chrome-badge"]')).toBeNull();
+  });
+
+  it("retries a failed catalog read without losing the search", async () => {
+    catalog.listAddressGroups.mockRejectedValueOnce(new Error("unavailable"));
+    mount("/inventory/dataflows/address-groups?q=Office");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Inspect Office" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveValue("Office");
   });
 });

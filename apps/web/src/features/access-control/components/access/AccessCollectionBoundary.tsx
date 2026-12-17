@@ -33,7 +33,7 @@ export function AccessCollectionBoundary({ collection, children }: Readonly<Acce
     return (
       <PageState
         kind="error"
-        description={state.error instanceof Error ? state.error.message : undefined}
+        description={t("dataTable.errorDescription")}
         action={
           <Button size="sm" variant="outline" onClick={() => state.refetch()}>
             <RotateCcw className="h-3 w-3" />

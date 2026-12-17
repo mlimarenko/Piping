@@ -26,7 +26,7 @@ impl WorkspaceFixture {
     pub(crate) fn launch_spec(&self, targets: Vec<ResolvedTarget>) -> LaunchSpec {
         LaunchSpec {
             catalog_capability: None,
-            template_id: self.template.id,
+            template_id: Some(self.template.id),
             project_id: self.project.id,
             revision_id: self.revision.revision_id,
             tree_sha256: self.revision.tree_sha256.clone(),
@@ -35,10 +35,11 @@ impl WorkspaceFixture {
             image_digest: format!("sha256:{}", "a".repeat(64)),
             workdir: self.template.workdir.clone(),
             playbook_paths: self.template.playbook_paths.clone(),
-            inventory: self.template.inventory.clone(),
+            inventory: self.template.inventory.clone().into(),
             vars_schema: None,
             options: self.template.options.clone(),
             targets,
+            outbound_recipient: None,
         }
     }
 
@@ -60,12 +61,16 @@ pub(crate) async fn seed_workspace(
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let suffix = Uuid::now_v7();
     let project = repo
-        .create_project(CreateProjectRecord {
-            name: format!("automation-workspace-{suffix}"),
-            description: None,
-            source: ProjectSource::Editable,
-            user_id: None,
-        })
+        .create_project(
+            CreateProjectRecord {
+                name: format!("automation-workspace-{suffix}"),
+                description: None,
+                source: ProjectSource::Editable,
+                new_credential: None,
+                user_id: None,
+            },
+            None,
+        )
         .await?;
     let revision = repo
         .change_project_revision(

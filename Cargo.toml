@@ -6,6 +6,7 @@ members = [
     "crates/contracts",
     "crates/inventory-domain",
     "crates/monitoring",
+    "crates/sync",
 ]
 
 [workspace.package]
@@ -132,6 +133,10 @@ codegen-units = 16
 opt-level = 0
 codegen-units = 16
 
+[profile.release.package.piping-sync]
+opt-level = 0
+codegen-units = 16
+
 [profile.dev.package.piping-backend]
 # Match the release codegen-units bound in dev/test builds (including backend:contracts)
 # so Cargo's default 256 CGUs do not duplicate LLVM modules and OOM 12 GiB runners.
@@ -141,4 +146,7 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.dev.package.piping-inventory-domain]
+codegen-units = 16
+
+[profile.dev.package.piping-sync]
 codegen-units = 16

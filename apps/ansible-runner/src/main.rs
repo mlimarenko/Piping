@@ -5,6 +5,7 @@ mod kubernetes;
 mod launch;
 mod native;
 mod notification;
+mod outbound;
 mod route;
 mod sandbox;
 mod store;
@@ -25,15 +26,16 @@ use piping_contracts::execution_image::{
 };
 use piping_contracts::playbook_runner::{
     AcquireFailure, AcquireFailureCode, AcquireProjectRequest, AcquireProjectResponse, ConsoleAck,
-    RUNNER_CONTRACT_VERSION, RunnerConsoleBatch, RunnerDispatchReceipt, RunnerDispatchStatus,
-    RunnerGroupCompletionBatch, RunnerGroupCompletionItem, RunnerGroupEventBatch, RunnerJobRequest,
-    RunnerJobState, RunnerRunStatus, SupervisorCallbacks,
+    DEPENDENCY_INSTALL_EXIT_CODE, RUNNER_CONTRACT_VERSION, RunnerConsoleBatch,
+    RunnerDispatchReceipt, RunnerDispatchStatus, RunnerGroupCompletionBatch,
+    RunnerGroupCompletionItem, RunnerGroupEventBatch, RunnerJobRequest, RunnerJobState,
+    RunnerRunStatus, SupervisorCallbacks,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, Semaphore, oneshot, watch};
 use tokio::time::{Instant, interval};
 use tracing::{error, warn};
 use uuid::Uuid;
@@ -59,6 +61,20 @@ struct AppState {
 struct JobControl {
     data: Mutex<PersistedDispatch>,
     cancel: watch::Sender<bool>,
+}
+
+struct OutboundStartGate {
+    ready: oneshot::Sender<()>,
+    decision: oneshot::Receiver<Option<Instant>>,
+}
+
+/// One addressed acquisition is accepted for a bounded window. The deadline is
+/// absolute so a slow claim, redemption or sandbox setup cannot start or extend
+/// work beyond the offered lease.
+#[derive(Clone, Copy)]
+pub(crate) struct AcquisitionWindow {
+    pub(crate) start_before: Instant,
+    pub(crate) seconds: u32,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,9 +116,21 @@ struct ApiError(StatusCode, &'static str);
 #[error("Git acquisition failed")]
 struct AcquisitionFailure(AcquireFailureCode);
 
-enum AcquireApiError {
+/// A sandbox teardown could not be confirmed. The text is fixed and carries no
+/// path, identity or command output. Marking the supervisor unhealthy stops new
+/// work so startup reconciliation can remove the workspace and, on Kubernetes,
+/// the job-scoped Secret.
+pub(crate) const ACQUISITION_CLEANUP_UNCONFIRMED: &str =
+    "runner acquisition cleanup is unconfirmed; restart the runner";
+
+#[derive(Debug, thiserror::Error)]
+#[error("runner acquisition cleanup is unconfirmed; restart the runner")]
+pub(crate) struct CleanupUnconfirmed;
+
+pub(crate) enum AcquireApiError {
     Api(ApiError),
     Acquisition(AcquireFailureCode),
+    CleanupUnconfirmed,
 }
 impl From<ApiError> for AcquireApiError {
     fn from(error: ApiError) -> Self {
@@ -116,6 +144,11 @@ impl IntoResponse for AcquireApiError {
             Self::Acquisition(code) => {
                 (StatusCode::BAD_GATEWAY, Json(AcquireFailure { code })).into_response()
             }
+            Self::CleanupUnconfirmed => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"detail": ACQUISITION_CLEANUP_UNCONFIRMED})),
+            )
+                .into_response(),
         }
     }
 }
@@ -129,6 +162,13 @@ fn internal(_: impl std::fmt::Display) -> ApiError {
         StatusCode::SERVICE_UNAVAILABLE,
         "runner operation could not be completed",
     )
+}
+/// Record an unconfirmed teardown in the existing supervisor state. New
+/// acquisitions are refused and the HTTP server drains into startup
+/// reconciliation instead of starting a second cleanup protocol.
+fn mark_unhealthy(state: &AppState) -> CleanupUnconfirmed {
+    state.shutdown.send_replace(true);
+    CleanupUnconfirmed
 }
 fn auth(headers: &HeaderMap, secret: &str) -> Result<(), ApiError> {
     let expected = format!("Bearer {secret}");
@@ -158,6 +198,14 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+/// Private supervisor state root, shared by the daemon and the one-shot
+/// outbound control modes.
+fn data_root() -> PathBuf {
+    PathBuf::from(
+        std::env::var("PIPING_ANSIBLE_RUNNER__DATA_DIR")
+            .unwrap_or_else(|_| "/var/lib/piping-runner".into()),
+    )
 }
 fn limits(sandbox: &Sandbox, seconds: u32) -> SandboxLimits {
     SandboxLimits {
@@ -259,6 +307,13 @@ async fn save_acquisition(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mode = outbound::parse_mode(std::env::args().skip(1))?;
+    let outbound_service = matches!(mode, Some(outbound::Mode::Service));
+    if let Some(mode) = mode
+        && !outbound_service
+    {
+        return outbound::run(mode, &data_root()).await;
+    }
     if std::env::args().any(|arg| arg == "--health-check") {
         let address =
             std::env::var("PIPING_ANSIBLE_RUNNER__BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -282,15 +337,16 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter("piping_ansible_runner=info")
         .init();
-    let secret = std::env::var("PIPING_ANSIBLE_RUNNER__SHARED_SECRET")
-        .context("runner shared secret is required")?;
-    if secret.is_empty() {
+    let secret = if outbound_service {
+        String::new()
+    } else {
+        std::env::var("PIPING_ANSIBLE_RUNNER__SHARED_SECRET")
+            .context("runner shared secret is required")?
+    };
+    if !outbound_service && secret.is_empty() {
         bail!("runner shared secret is required");
     }
-    let root = PathBuf::from(
-        std::env::var("PIPING_ANSIBLE_RUNNER__DATA_DIR")
-            .unwrap_or_else(|_| "/var/lib/piping-runner".into()),
-    );
+    let root = data_root();
     for name in [
         "PIPING_SANDBOX_WORKSPACE_ROOT",
         "PIPING_SANDBOX_RUNTIME_DIR",
@@ -380,18 +436,40 @@ async fn main() -> anyhow::Result<()> {
         shutdown: watch::channel(false).0,
     });
     let callbacks = tokio::spawn(deliver_callbacks(Arc::clone(&state)));
-    let app = router(Arc::clone(&state));
-    let bind =
-        std::env::var("PIPING_ANSIBLE_RUNNER__BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let listener = tokio::net::TcpListener::bind(bind).await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = state.shutdown.clone();
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=terminate.recv()=>{} }
-            shutdown.send_replace(true);
-        })
-        .await;
+    let result = if outbound_service {
+        let service = outbound::serve(Arc::clone(&state), &root);
+        tokio::pin!(service);
+        tokio::select! {
+            result = &mut service => result,
+            _ = tokio::signal::ctrl_c() => {
+                state.shutdown.send_replace(true);
+                service.await
+            }
+            _ = terminate.recv() => {
+                state.shutdown.send_replace(true);
+                service.await
+            }
+        }
+    } else {
+        let app = router(Arc::clone(&state));
+        let bind =
+            std::env::var("PIPING_ANSIBLE_RUNNER__BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        let mut draining = shutdown.subscribe();
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                tokio::select! {
+                    _=tokio::signal::ctrl_c()=>{},
+                    _=terminate.recv()=>{},
+                    _=draining.changed()=>{},
+                }
+                shutdown.send_replace(true);
+            })
+            .await
+            .context("serve runner HTTP")
+    };
     state.shutdown.send_replace(true);
     let _drained = tokio::time::timeout(
         Duration::from_secs(600),
@@ -403,7 +481,7 @@ async fn main() -> anyhow::Result<()> {
         state.sandbox.terminate(&handle).await?;
     }
     callbacks.abort();
-    result.context("serve runner HTTP")
+    result
 }
 
 fn router(state: Arc<AppState>) -> Router {
@@ -471,7 +549,7 @@ async fn create_job(
     auth(&headers, &state.secret)?;
     // An HTTP disconnect must not cancel the acceptance transaction between
     // its durable write and its in-memory registration/worker start.
-    tokio::spawn(create_job_owned(state, job))
+    tokio::spawn(create_job_owned(state, job, None, None))
         .await
         .map_err(internal)?
 }
@@ -479,6 +557,8 @@ async fn create_job(
 async fn create_job_owned(
     state: Arc<AppState>,
     job: RunnerJobRequest,
+    start_before: Option<Instant>,
+    start_gate: Option<OutboundStartGate>,
 ) -> Result<(StatusCode, Json<RunnerDispatchReceipt>), ApiError> {
     if job.protocol_version != RUNNER_CONTRACT_VERSION || job.dispatch_attempt < 1 {
         return Err(ApiError(
@@ -537,6 +617,12 @@ async fn create_job_owned(
     ensure_sandbox_token_api(&state.client, &job.callback_base_url, job.run_group_id)
         .await
         .map_err(SandboxTokenApiError::api_error)?;
+    if !dispatch_may_start(&state, start_before) {
+        return Err(ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "dispatch authority ended before acceptance",
+        ));
+    }
     let permit = state.slots.clone().try_acquire_owned().map_err(|_| {
         ApiError(
             StatusCode::TOO_MANY_REQUESTS,
@@ -583,7 +669,10 @@ async fn create_job_owned(
     drop(jobs);
     tokio::spawn(async move {
         let _permit = permit;
-        if execute_job(&state, job, &control).await.is_err() {
+        if execute_job(&state, job, &control, start_before, start_gate)
+            .await
+            .is_err()
+        {
             error!(
                 "runner execution stopped without a durable terminal receipt; reconciliation required"
             );
@@ -671,10 +760,16 @@ async fn persist_chunks(
     Ok(())
 }
 
+fn dispatch_may_start(state: &AppState, start_before: Option<Instant>) -> bool {
+    !*state.shutdown.borrow() && start_before.is_none_or(|deadline| Instant::now() < deadline)
+}
+
 async fn execute_job(
     state: &AppState,
     job: Arc<RunnerJobRequest>,
     control: &JobControl,
+    start_before: Option<Instant>,
+    start_gate: Option<OutboundStartGate>,
 ) -> anyhow::Result<()> {
     let workspace = state
         .sandbox
@@ -689,7 +784,7 @@ async fn execute_job(
     let job_limits = limits(&state.sandbox, job.launch.timeout_seconds);
     let mut known_secrets = Vec::new();
     let result=async {
-        if *shutdown.borrow() {bail!("supervisor is stopping");}
+        if !dispatch_may_start(state, start_before) {bail!("dispatch authority ended before launch");}
         let prepare_job=Arc::clone(&job); let directory=workspace.clone();
         let prepared=tokio::task::spawn_blocking(move || {
             std::fs::create_dir(&directory)?; store::private_directory(&directory)?;
@@ -697,13 +792,37 @@ async fn execute_job(
         }).await??;
         known_secrets = prepared.known_secrets.clone();
         let mut cancellation=control.cancel.subscribe();
-        if *shutdown.borrow() {bail!("supervisor is stopping");}
+        if !dispatch_may_start(state, start_before) {bail!("dispatch authority ended before launch");}
         if *cancellation.borrow() { return Ok((RunnerJobState::Canceled,None,Some("run canceled"))); }
         let created=state.sandbox.create(&prepared.spec).await?; handle=Some(created.clone());
         {let mut data=control.data.lock().await; data.sandbox=Some(created.clone()); save(state,&data).await?;}
-        let mut stream=if state.sandbox.attach_before_start() {
-            let stream=state.sandbox.stream(&created,OUTPUT_LIMIT).await?; state.sandbox.start(&created).await?; stream
-        } else { state.sandbox.start(&created).await?; state.sandbox.stream(&created,OUTPUT_LIMIT).await? };
+        let attached=if state.sandbox.attach_before_start() {
+            Some(state.sandbox.stream(&created,OUTPUT_LIMIT).await?)
+        } else { None };
+        let start_before = if let Some(gate) = start_gate {
+            if !dispatch_may_start(state, start_before) { bail!("dispatch authority ended before launch"); }
+            if *cancellation.borrow() { return Ok((RunnerJobState::Canceled,None,Some("run canceled"))); }
+            gate.ready.send(()).map_err(|_| anyhow::anyhow!("runner start was not authorized"))?;
+            tokio::select! {
+                decision = gate.decision => match decision.ok().flatten() {
+                    Some(deadline) => Some(deadline),
+                    None => bail!("runner start was not authorized"),
+                },
+                _ = shutdown.changed() => bail!("supervisor is stopping"),
+                _ = cancellation.changed() => return Ok((RunnerJobState::Canceled,None,Some("run canceled"))),
+            }
+        } else {
+            start_before
+        };
+        if !dispatch_may_start(state, start_before) {bail!("dispatch authority ended before launch");}
+        if *cancellation.borrow() { return Ok((RunnerJobState::Canceled,None,Some("run canceled"))); }
+        state.sandbox.start(&created, || {
+            dispatch_may_start(state, start_before) && !*cancellation.borrow()
+        }).await?;
+        let mut stream=match attached {
+            Some(stream) => stream,
+            None => state.sandbox.stream(&created,OUTPUT_LIMIT).await?,
+        };
         {let mut data=control.data.lock().await; if !data.cancel_requested {data.status=RunnerJobState::Running;} save(state,&data).await?;}
         collector=Some(Collector::new(prepared.known_secrets,OUTPUT_LIMIT,CHUNK_LIMIT).map_err(|_|anyhow::anyhow!("invalid redaction inputs"))?);
         let collector=collector.as_mut().context("console was not initialized")?;
@@ -713,7 +832,16 @@ async fn execute_job(
         let outcome=loop {
             if *cancellation.borrow() {break (RunnerJobState::Canceled,None,Some("run canceled"));}
             if *shutdown.borrow() {break (RunnerJobState::Failed,None,Some("supervisor stopped"));}
-            if let Some(rc)=exited && eof {break (if rc==0 {RunnerJobState::Succeeded}else{RunnerJobState::Failed},Some(rc),if rc==78 {Some("needs_input: unattended execution cannot answer prompts")}else if rc!=0 {Some("native Ansible exited with failure")}else{None});}
+            if let Some(rc) = exited && eof {
+                let message = match rc {
+                    0 => None,
+                    78 => Some("needs_input: unattended execution cannot answer prompts"),
+                    DEPENDENCY_INSTALL_EXIT_CODE => Some("Ansible could not install dependencies"),
+                    _ => Some("native Ansible exited with failure"),
+                };
+                let status = if rc == 0 { RunnerJobState::Succeeded } else { RunnerJobState::Failed };
+                break (status, Some(rc), message);
+            }
             tokio::select! {
                 _=cancellation.changed()=>{},
                 _=shutdown.changed()=>{},
@@ -1075,15 +1203,21 @@ async fn acquire_project(
     Json(request): Json<AcquireProjectRequest>,
 ) -> Result<Json<AcquireProjectResponse>, AcquireApiError> {
     auth(&headers, &state.secret)?;
-    tokio::spawn(acquire_project_owned(state, request))
+    tokio::spawn(acquire_project_owned(state, request, None))
         .await
         .map_err(internal)?
 }
 
-async fn acquire_project_owned(
+pub(crate) async fn acquire_project_owned(
     state: Arc<AppState>,
     request: AcquireProjectRequest,
+    window: Option<AcquisitionWindow>,
 ) -> Result<Json<AcquireProjectResponse>, AcquireApiError> {
+    // An unhealthy supervisor drains and reconciles; a new acquisition must not
+    // start into a shutdown whose teardown is already unconfirmed.
+    if *state.shutdown.borrow() {
+        return Err(AcquireApiError::CleanupUnconfirmed);
+    }
     acquisition::validate(&request).map_err(|_| {
         ApiError(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1147,9 +1281,9 @@ async fn acquire_project_owned(
         .map_err(internal)?;
     records.insert(request.acquisition_id, record);
     drop(records);
-    let task = tokio::spawn(async move {
+    let result = async move {
         let _permit = permit;
-        let result = execute_acquisition(&state, &request).await;
+        let result = execute_acquisition(&state, &request, window).await;
         let mut records = state.acquisitions.lock().await;
         if let Some(record) = records.get_mut(&request.acquisition_id) {
             if let Ok(response) = &result {
@@ -1164,29 +1298,41 @@ async fn acquire_project_owned(
             save_acquisition(&state, request.acquisition_id, record).await?;
         }
         result
-    });
-    task.await.map_err(internal)?.map(Json).map_err(|error| {
-        if let Some(failure) = error.downcast_ref::<AcquisitionFailure>() {
-            AcquireApiError::Acquisition(failure.0)
-        } else {
-            AcquireApiError::Api(internal(error))
+    }
+    .await;
+    match result {
+        Ok(response) => Ok(Json(response)),
+        Err(error) if error.downcast_ref::<CleanupUnconfirmed>().is_some() => {
+            Err(AcquireApiError::CleanupUnconfirmed)
         }
-    })
+        Err(error) => Err(
+            if let Some(failure) = error.downcast_ref::<AcquisitionFailure>() {
+                AcquireApiError::Acquisition(failure.0)
+            } else {
+                AcquireApiError::Api(internal(error))
+            },
+        ),
+    }
 }
 async fn execute_acquisition(
     state: &AppState,
     request: &AcquireProjectRequest,
+    window: Option<AcquisitionWindow>,
 ) -> anyhow::Result<AcquireProjectResponse> {
+    let seconds = window.map_or(600, |window| window.seconds);
+    let start_before = window.map(|window| window.start_before);
+    let deadline =
+        start_before.unwrap_or_else(|| Instant::now() + Duration::from_secs(u64::from(seconds)));
     let workspace = state
         .sandbox
         .workspace_root()
         .join(format!("{}-acquire", request.acquisition_id));
     let prepare = request.clone();
     let directory = workspace.clone();
-    let job_limits = limits(&state.sandbox, 600);
+    let job_limits = limits(&state.sandbox, seconds);
     let mut shutdown = state.shutdown.subscribe();
-    if *shutdown.borrow() {
-        bail!("supervisor is stopping");
+    if !acquisition_may_start(state, start_before) {
+        bail!("acquisition authority ended before preparation");
     }
     let prepared = tokio::task::spawn_blocking(move || {
         acquisition::prepare_request(&prepare, &directory, job_limits)
@@ -1195,28 +1341,48 @@ async fn execute_acquisition(
     let spec = match prepared {
         Ok(spec) => spec,
         Err(error) => {
-            cleanup_workspace(&state.sandbox, &workspace).await?;
+            cleanup_workspace(&state.sandbox, &workspace)
+                .await
+                .map_err(|_| mark_unhealthy(state))?;
             return Err(error);
         }
     };
+    if !acquisition_may_start(state, start_before) {
+        cleanup_workspace(&state.sandbox, &workspace)
+            .await
+            .map_err(|_| mark_unhealthy(state))?;
+        bail!("acquisition authority ended before sandbox creation");
+    }
     let handle = match state.sandbox.create(&spec).await {
         Ok(handle) => handle,
         Err(error) => {
             state
                 .sandbox
                 .cleanup_dispatch(&request.acquisition_id.to_string(), "acquire")
-                .await?;
-            cleanup_workspace(&state.sandbox, &workspace).await?;
+                .await
+                .map_err(|_| mark_unhealthy(state))?;
+            cleanup_workspace(&state.sandbox, &workspace)
+                .await
+                .map_err(|_| mark_unhealthy(state))?;
             return Err(error.into());
         }
     };
     let operation = async {
+        if !acquisition_may_start(state, start_before) {
+            bail!("acquisition authority ended before launch");
+        }
         let mut stream = if state.sandbox.attach_before_start() {
             let stream = state.sandbox.stream(&handle, OUTPUT_LIMIT).await?;
-            state.sandbox.start(&handle).await?;
+            state
+                .sandbox
+                .start(&handle, || acquisition_may_start(state, start_before))
+                .await?;
             stream
         } else {
-            state.sandbox.start(&handle).await?;
+            state
+                .sandbox
+                .start(&handle, || acquisition_may_start(state, start_before))
+                .await?;
             state.sandbox.stream(&handle, OUTPUT_LIMIT).await?
         };
         let mut stdout = Vec::new();
@@ -1248,27 +1414,48 @@ async fn execute_acquisition(
         }
         Ok::<_, anyhow::Error>(stdout)
     };
-    let deadline = spec.limits.timeout;
     let stopping = *shutdown.borrow_and_update();
     let result = if stopping {
         Err(anyhow::anyhow!("supervisor stopped"))
     } else {
         tokio::select! {
-            result=tokio::time::timeout(deadline,operation)=>result.context("acquisition timeout").and_then(|result|result),
+            result=tokio::time::timeout_at(deadline,operation)=>result.context("acquisition timeout").and_then(|result|result),
             _=shutdown.changed()=>Err(anyhow::anyhow!("supervisor stopped")),
         }
     };
-    state.sandbox.terminate(&handle).await?;
-    cleanup_workspace(&state.sandbox, &workspace).await?;
+    teardown_acquisition(state, &handle, &workspace).await?;
     let bytes = result?;
     let request = request.clone();
     tokio::task::spawn_blocking(move || acquisition::collect_response(&request, &bytes)).await?
 }
 
+/// Confirm both the sandbox removal and the workspace removal. Either failure is
+/// an unhealthy-runner fact, never a Git result: the container may still run and
+/// the workspace or its Kubernetes Secret may still exist, so only startup
+/// reconciliation may remove them.
+async fn teardown_acquisition(
+    state: &AppState,
+    handle: &SandboxHandle,
+    workspace: &std::path::Path,
+) -> Result<(), CleanupUnconfirmed> {
+    state
+        .sandbox
+        .terminate(handle)
+        .await
+        .map_err(|_| mark_unhealthy(state))?;
+    cleanup_workspace(&state.sandbox, workspace)
+        .await
+        .map_err(|_| mark_unhealthy(state))
+}
+
+fn acquisition_may_start(state: &AppState, start_before: Option<Instant>) -> bool {
+    !*state.shutdown.borrow() && start_before.is_none_or(|deadline| Instant::now() < deadline)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use piping_contracts::playbook_runner::{RunnerEventKind, RunnerGroupEvent};
+    use piping_contracts::playbook_runner::{AcquireAuth, RunnerEventKind, RunnerGroupEvent};
 
     #[tokio::test]
     async fn acquisition_failure_response_contains_only_fixed_category() {
@@ -1281,6 +1468,48 @@ mod tests {
         let failure: AcquireFailure = serde_json::from_slice(&body).unwrap();
         assert_eq!(failure.code, AcquireFailureCode::AuthenticationFailed);
         assert_eq!(body.as_ref(), br#"{"code":"authentication_failed"}"#);
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_cleanup_response_is_fixed_and_safe() {
+        let response = AcquireApiError::CleanupUnconfirmed.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            format!("{{\"detail\":\"{ACQUISITION_CLEANUP_UNCONFIRMED}\"}}").as_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn bundled_acquisition_is_refused_once_cleanup_is_unconfirmed() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let dispatch = Uuid::new_v4();
+        let control = Arc::new(JobControl {
+            data: Mutex::new(dispatch_data()),
+            cancel: watch::channel(false).0,
+        });
+        let state = Arc::new(delivery_state(&root, dispatch, &control)?);
+        let unhealthy = mark_unhealthy(&state);
+        assert_eq!(unhealthy.to_string(), ACQUISITION_CLEANUP_UNCONFIRMED);
+        assert!(*state.shutdown.borrow());
+        let request = AcquireProjectRequest {
+            protocol_version: RUNNER_CONTRACT_VERSION,
+            acquisition_id: Uuid::new_v4(),
+            url: "https://example.test/repo.git".into(),
+            reference: "main".into(),
+            auth: AcquireAuth::Anonymous,
+            image: "docker.io/library/busybox".into(),
+            image_digest: format!("sha256:{}", "a".repeat(64)),
+        };
+        let error = acquire_project_owned(Arc::clone(&state), request, None)
+            .await
+            .err();
+        assert!(matches!(error, Some(AcquireApiError::CleanupUnconfirmed)));
+        assert!(state.acquisitions.lock().await.is_empty());
+        Ok(())
     }
 
     fn dispatch_data() -> PersistedDispatch {

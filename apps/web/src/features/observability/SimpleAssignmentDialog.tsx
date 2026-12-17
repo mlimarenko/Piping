@@ -2,9 +2,10 @@ import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
-import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import FormField from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import ScopeFields from "./ScopeFields";
 import { type MonitoringScopeType } from "./scope";
@@ -59,7 +60,6 @@ const SimpleAssignmentDialog = ({
   const { t } = useTranslation();
   const targetFieldId = useId();
   const weightFieldId = useId();
-  const enabledFieldId = useId();
   const [draft, setDraft] = useState<AssignmentDraft>(initial);
 
   // `initial` is rebuilt every render by the parent, so we key the render-phase
@@ -124,7 +124,7 @@ const SimpleAssignmentDialog = ({
           entities={entities}
         />
 
-        <div className="grid gap-4 sm:grid-cols-2">
+        <FormGrid className="gap-4 sm:grid-cols-2">
           <FormField htmlFor={weightFieldId} label={t("observability.assign.weight", { defaultValue: "Weight" })}>
             <Input
               id={weightFieldId}
@@ -134,18 +134,10 @@ const SimpleAssignmentDialog = ({
               onChange={(e) => set("weight", e.target.value)}
             />
           </FormField>
-          <FormField htmlFor={enabledFieldId} label={t("observability.assign.enabled", { defaultValue: "Enabled" })}>
-            <div className="flex h-9 items-center">
-              <FormFieldControl>
-                <Switch
-                  id={enabledFieldId}
-                  checked={draft.enabled}
-                  onCheckedChange={(v) => set("enabled", v)}
-                />
-              </FormFieldControl>
-            </div>
+          <FormField>
+            <SwitchRow label={t("observability.assign.enabled")} checked={draft.enabled} onCheckedChange={v => set("enabled", v)} />
           </FormField>
-        </div>
+        </FormGrid>
       </fieldset>
     </EntityEditorHost>
   );

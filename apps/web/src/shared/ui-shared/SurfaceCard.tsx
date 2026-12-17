@@ -20,8 +20,8 @@ const SurfaceCard = ({ children, className, variant = "default", hover, selected
       className={cn(
         variantClass,
         "min-w-0 rounded-lg",
-        hover && "transition-colors hover:border-primary/40",
-        selected && "selection-ring",
+        hover && "transition-colors hover:bg-surface-2",
+        selected && "selection-accent bg-accent hover:bg-accent",
         className,
       )}
       {...props}
@@ -52,7 +52,7 @@ export const SurfaceCardHeader = ({
   return (
     <div
       data-slot="surface-card-header"
-      className={cn("flex flex-wrap items-start justify-between gap-4 border-b border-border p-4", className)}
+      className={cn("flex flex-wrap items-start justify-between gap-4 p-4", className)}
       {...props}
     >
       <div data-slot="surface-card-heading" className="flex min-w-0 flex-1 basis-full flex-col gap-1 sm:basis-64">
@@ -82,7 +82,7 @@ export const SurfaceCardContent = ({ className, ...props }: HTMLAttributes<HTMLD
 );
 
 export const SurfaceCardFooter = ({ className, ...props }: HTMLAttributes<HTMLDivElement>) => (
-  <div data-slot="surface-card-footer" className={cn("flex items-center gap-2 border-t border-border p-4", className)} {...props} />
+  <div data-slot="surface-card-footer" className={cn("flex items-center gap-2 p-4", className)} {...props} />
 );
 
 export default SurfaceCard;

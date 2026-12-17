@@ -6,7 +6,10 @@ import "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
 import { automationLaunchSpec } from "@/test/automationFixtures";
 import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
+import { searchAuditActors } from "@/features/audit/api";
 import { RUN_GROUP_EVENTS_PAGE, RunDetailPanel } from "./RunDetailPanel";
+import PlaybookTabViewer from "./PlaybookTabViewer";
+import type { PlaybookTab } from "./playbookTabs";
 import { OutputEndMarker } from "./components/run-detail/RunOutputView";
 import { PhaseGlyph } from "./components/run-detail/RunStatusBar";
 import { RunEventsPanel } from "./components/run-detail/RunEventsPanel";
@@ -21,6 +24,8 @@ import type {
 } from "./api";
 
 const RUN_GROUP_DETAIL_LIMIT = 50_000;
+
+vi.mock("@/features/audit/api", () => ({ searchAuditActors: vi.fn() }));
 
 const playbookApiMock = vi.hoisted(() => ({
   cancelPlaybookRun: vi.fn(),
@@ -48,7 +53,7 @@ vi.mock("@/features/playbooks/api", () => ({
   listPlaybookRunGroupEvents: playbookApiMock.listPlaybookRunGroupEvents,
 }));
 
-function renderPanel(groupId = "group-1") {
+function renderPanel(groupId = "group-1", selectedRunId: string | null = null) {
   const client = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -60,12 +65,18 @@ function renderPanel(groupId = "group-1") {
       <QueryClientProvider client={client}>
         <RunDetailPanel
           target={{ kind: "group", groupId }}
+          selectedRunId={selectedRunId}
           playbookName="System update"
           visible
         />
       </QueryClientProvider>
     </AllPermissions>,
   );
+}
+
+async function openRunSection(name: string) {
+  const button = await screen.findByRole("button", { name });
+  if (button.getAttribute("aria-expanded") !== "true") fireEvent.click(button);
 }
 
 function run(index: number, overrides: Partial<PlaybookRun> = {}): PlaybookRun {
@@ -141,7 +152,7 @@ describe("RunDetailPanel empty grouped output", () => {
     const artifact = { id: "artifact-1", run_id: "run-1", name: "result.json", artifact_type: "result", content_type: "application/json", content_size_bytes: 2, content_json: {}, metadata: {}, created_at: "2026-07-08T00:00:00Z" };
     playbookApiMock.listPlaybookRunArtifacts.mockResolvedValue({ items: [artifact] });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const content = (active: boolean) => <QueryClientProvider client={client}><RunEventsPanel run={run(1, { status: "succeeded" })} panelActive={active} pollPerRun={false} /></QueryClientProvider>;
+    const content = (active: boolean) => <AllPermissions><QueryClientProvider client={client}><RunEventsPanel run={run(1, { status: "succeeded" })} panelActive={active} pollPerRun={false} /></QueryClientProvider></AllPermissions>;
     const view = render(content(true));
     const opener = await screen.findByRole("button", { name: /result.json/ });
     fireEvent.click(opener);
@@ -154,9 +165,9 @@ describe("RunDetailPanel empty grouped output", () => {
     }
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    if (state === "survives" || state === "error") await waitFor(() => expect(opener).toHaveFocus());
-    else if (state === "inactive") expect(screen.getByRole("region", { name: "Run events (not native output)" })).not.toHaveFocus();
-    else await waitFor(() => expect(screen.getByRole("region", { name: "Run events (not native output)" })).toHaveFocus());
+    if (state === "survives") await waitFor(() => expect(opener).toHaveFocus());
+    else if (state === "inactive") expect(screen.getByRole("region", { name: "Run events" })).not.toHaveFocus();
+    else await waitFor(() => expect(screen.getByRole("region", { name: "Run events" })).toHaveFocus());
     client.clear();
   });
   beforeEach(() => {
@@ -189,6 +200,144 @@ describe("RunDetailPanel empty grouped output", () => {
     vi.clearAllMocks();
   });
 
+  it("shows the recorded initiator and scheduled trigger without exposing diagnostic IDs in the header", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [], {
+      trigger_kind: "schedule", requested_by_user_id: "owner-id", finished_at: "2026-07-08T00:01:00Z",
+    }));
+    vi.mocked(searchAuditActors).mockResolvedValue([{ id: "owner-id", label: "Schedule owner" }]);
+    renderPanel();
+    const header = (await screen.findByText("Schedule owner")).closest("header")!;
+    expect(searchAuditActors).toHaveBeenCalledWith({ search: "owner-id", limit: 1 });
+    expect(within(header).getByText("Scheduled")).toBeVisible();
+    expect(header).not.toHaveTextContent("owner-id");
+    await openRunSection("Run details");
+    expect(screen.getByText("owner-id")).toBeVisible();
+    expect(screen.getByText("Finished at").parentElement?.querySelector("time")).toHaveAttribute("datetime", "2026-07-08T00:01:00Z");
+  });
+
+  it("only attributes an exact service identity and drops the name when audit access is withdrawn", async () => {
+    const permissions: PermissionsValue = { roles: [], userId: "reader", scopeKey: "reader", isAdmin: false,
+      can: () => true, canAny: () => false, hasRole: () => false };
+    const client = new QueryClient();
+    const show = (value: PermissionsValue) => <PermissionsContext.Provider value={value}>
+      <QueryClientProvider client={client}><RunDetailPanel target={{ kind: "group", groupId: "group-1" }} /></QueryClientProvider>
+    </PermissionsContext.Provider>;
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [], {
+      trigger_kind: "event", service_principal_id: "service-id",
+    }));
+    vi.mocked(searchAuditActors).mockResolvedValue([{ id: "service-id", label: "Inventory service" }]);
+    const view = render(show(permissions));
+    expect(await screen.findByText("Inventory service")).toBeVisible();
+    expect(screen.getByText("Service account")).toBeVisible();
+    view.rerender(show({ ...permissions, can: action => action === "READ" }));
+    expect(screen.queryByText("Inventory service")).not.toBeInTheDocument();
+    expect(screen.getByText("Name unavailable")).toBeVisible();
+    expect(searchAuditActors).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not mistake another search result or caller metadata for the initiator", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [], {
+      requested_by_user_id: "requester", metadata: { username: "Not the initiator" },
+    }));
+    vi.mocked(searchAuditActors).mockResolvedValue([{ id: "different", label: "Another account" }]);
+    renderPanel();
+    expect(await screen.findByText("Name unavailable")).toBeVisible();
+    expect(screen.queryByText(/Another account|Not the initiator/)).not.toBeInTheDocument();
+  });
+
+  it("shows a partial failure and only the selected run's events", async () => {
+    const succeeded = run(1, { status: "succeeded" });
+    const failed = run(2, { status: "failed", exit_code: 3, error_message: "private diagnostic" });
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("failed", [succeeded, failed], { dispatch_attempt: 1 }));
+    playbookApiMock.getPlaybookRun.mockResolvedValue(failed);
+    const event = (id: string, runId: string | null, message: string, sequence: number) => ({
+      id, run_id: runId, run_group_id: "group-1", event_sequence: sequence, event_kind: "stderr",
+      event_type: "console_line", message, payload: {}, created_at: "2026-07-08T00:00:00Z",
+    });
+    playbookApiMock.listPlaybookRunEvents.mockResolvedValue({ items: [
+      event("selected", failed.id, "Failed while checking the service", 1),
+      event("group-only", null, "Group-only output", 2),
+      event("sibling", succeeded.id, "Sibling output", 3),
+    ], total: 3 });
+    renderPanel("group-1", failed.id);
+    expect(await screen.findByText("Partial failure")).toBeInTheDocument();
+    expect(await screen.findByText("Failed while checking the service")).toBeInTheDocument();
+    expect(screen.getByText("exit 3")).toBeInTheDocument();
+    expect(screen.queryByText(failed.id, { exact: true })).not.toBeInTheDocument();
+    await openRunSection("Run details");
+    expect(screen.getByText(failed.id, { exact: true })).toBeVisible();
+    expect(screen.queryByText("Group-only output")).not.toBeInTheDocument();
+    expect(screen.queryByText("Sibling output")).not.toBeInTheDocument();
+    expect(screen.queryByText("private diagnostic")).not.toBeInTheDocument();
+    expect(playbookApiMock.getPlaybookRun).toHaveBeenCalledWith(failed.id, expect.any(AbortSignal));
+    expect(playbookApiMock.listPlaybookRunGroupEvents).not.toHaveBeenCalled();
+    expect(playbookApiMock.getRunGroupConsole).not.toHaveBeenCalled();
+  });
+
+  it.each(["known", "foreign"])("does not fetch an alternate journal when the requested run is unavailable (%s)", async mode => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [run(1, { status: "succeeded" })]));
+    playbookApiMock.getPlaybookRun.mockRejectedValue(new Error("addressed Read denied"));
+    renderPanel("group-1", mode === "known" ? "run-1" : "another-group-run");
+    expect(await screen.findByText("This target's result is unavailable.")).toBeInTheDocument();
+    expect(playbookApiMock.getPlaybookRun).toHaveBeenCalledTimes(mode === "known" ? 1 : 0);
+    expect(playbookApiMock.listPlaybookRunEvents).not.toHaveBeenCalled();
+    expect(playbookApiMock.listPlaybookRunArtifacts).not.toHaveBeenCalled();
+    expect(playbookApiMock.listPlaybookRunGroupEvents).not.toHaveBeenCalled();
+    expect(playbookApiMock.getRunGroupConsole).not.toHaveBeenCalled();
+  });
+
+  it("explains the worker refusal without exposing its diagnostic or opening runner output", async () => {
+    const refused = run(1, { status: "failed", error_message: "private setup diagnostic" });
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue({
+      ...groupDetail("failed", [refused], { metadata: { pre_dispatch_refusal: "credentials_unavailable" } }),
+      pre_dispatch_refusal: "access_denied",
+    });
+    renderPanel();
+    expect(await screen.findByText("Not dispatched")).toBeInTheDocument();
+    expect(screen.getByText("The execution owner did not have the required permissions when the run was prepared.")).toBeInTheDocument();
+    expect(screen.queryByText("private setup diagnostic")).not.toBeInTheDocument();
+    expect(playbookApiMock.getRunGroupConsole).not.toHaveBeenCalled();
+    expect(playbookApiMock.listPlaybookRunGroupEvents).not.toHaveBeenCalled();
+  });
+
+  it("waits for compact membership and keeps the selected run when Run Read is lost", async () => {
+    const child = run(1, { status: "succeeded" });
+    const group = groupDetail("succeeded", [child]);
+    let resolveGroup!: (value: PlaybookRunGroupDetail) => void;
+    playbookApiMock.getPlaybookRunGroup.mockReturnValueOnce(new Promise<PlaybookRunGroupDetail>(resolve => { resolveGroup = resolve; })).mockResolvedValue(group);
+    playbookApiMock.getPlaybookRun.mockResolvedValue(child);
+    const tab: PlaybookTab = {
+      id: "group-1", groupId: "group-1", target: { kind: "seed", groupId: "group-1", runs: [child] },
+      playbookName: "System update", hostSummary: child.hostname, phase: "queued", startedAt: child.queued_at,
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const show = (permissions: PermissionsValue) => <PermissionsContext.Provider value={permissions}>
+      <QueryClientProvider client={client}><PlaybookTabViewer tab={tab} /></QueryClientProvider>
+    </PermissionsContext.Provider>;
+    const owner: PermissionsValue = { roles: [], userId: "operator", scopeKey: "with-run-read", isAdmin: false,
+      can: action => action === "READ", canAny: () => false, hasRole: () => false };
+    const view = render(show(owner));
+    await waitFor(() => expect(playbookApiMock.getPlaybookRunGroup).toHaveBeenCalled());
+    expect(screen.getAllByText(/loading/i).length).toBeGreaterThan(0);
+    expect(screen.queryByText("This target's result is unavailable.")).not.toBeInTheDocument();
+    expect(playbookApiMock.getPlaybookRun).not.toHaveBeenCalled();
+    act(() => { resolveGroup(group); });
+    fireEvent.click(await screen.findByRole("button", { name: child.target_name ?? child.hostname }));
+    await waitFor(() => expect(playbookApiMock.getPlaybookRun).toHaveBeenCalledWith(child.id, expect.any(AbortSignal)));
+    await openRunSection("Run details");
+    expect(await screen.findByText(child.id, { exact: true })).toBeVisible();
+    playbookApiMock.listPlaybookRunGroupEvents.mockClear();
+    playbookApiMock.getRunGroupConsole.mockClear();
+    view.rerender(show({ ...owner, scopeKey: "group-read-only", can: (action, resource) => action === "READ" && resource !== "PLAYBOOK_RUN" }));
+    expect(await screen.findByText("This target's result is unavailable.")).toBeInTheDocument();
+    expect(screen.queryByText(child.id, { exact: true })).not.toBeInTheDocument();
+    expect(playbookApiMock.listPlaybookRunGroupEvents).not.toHaveBeenCalled();
+    expect(playbookApiMock.getRunGroupConsole).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Group log" }));
+    await waitFor(() => expect(playbookApiMock.listPlaybookRunGroupEvents).toHaveBeenCalled());
+    client.clear();
+  });
+
   it("shows a persisted ingest receipt in a completed group without a live event", async () => {
     playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [run(1, { status: "succeeded" })]));
     playbookApiMock.listPlaybookRunGroupEvents.mockResolvedValue({ items: [{
@@ -207,20 +356,23 @@ describe("RunDetailPanel empty grouped output", () => {
     expect(screen.getByText("Write · server-recorded")).toBeInTheDocument();
   });
 
-  it("shows the run revision, commit and successful sync captured by its launch spec", async () => {
+  it("keeps the launch revision, commit and successful sync in run details", async () => {
     playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [run(1, { status: "succeeded" })], {
       launch_spec: automationLaunchSpec({ project_id: "project-9", revision_id: "revision-9", tree_sha256: "a".repeat(64), image_digest: `sha256:${"b".repeat(64)}` }),
     }));
     playbookApiMock.getProjectRevision.mockResolvedValue(revision("project-9", "revision-9"));
     renderPanel();
+    await waitFor(() => expect(playbookApiMock.getProjectRevision).toHaveBeenCalledWith("project-9", "revision-9"));
+    expect(screen.queryByText("c".repeat(8), { exact: true })).not.toBeInTheDocument();
+    expect(screen.queryByText("revision-9")).not.toBeInTheDocument();
+    await openRunSection("Run details");
     const source = await screen.findByRole("region", { name: "Git source" });
-    expect(playbookApiMock.getProjectRevision).toHaveBeenCalledWith("project-9", "revision-9");
     expect(playbookApiMock.getProject).not.toHaveBeenCalled();
     expect(within(source).getByText("revision-9")).toBeInTheDocument();
     expect(within(source).getByText("c".repeat(40))).toBeInTheDocument();
     expect(within(source).getByText("a".repeat(64))).toBeInTheDocument();
     expect(within(source).getByText(`sha256:${"b".repeat(64)}`)).toBeInTheDocument();
-    expect(within(source).getByText("Pin commit")).toBeInTheDocument();
+    expect(within(source).queryByText("Pin commit")).not.toBeInTheDocument();
     expect(within(source).getByText("Last successful sync").parentElement?.querySelector("time"))
       .toHaveAttribute("datetime", "2026-11-09T20:55:00Z");
   });
@@ -229,6 +381,7 @@ describe("RunDetailPanel empty grouped output", () => {
     playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
     playbookApiMock.getProjectRevision.mockRejectedValue(new Error("private upstream diagnostic"));
     renderPanel();
+    await openRunSection("Run details");
     const source = await screen.findByRole("region", { name: "Run source" });
     expect(await within(source).findByRole("alert")).toHaveTextContent("The source revision could not be read. No other revision is substituted.");
     expect(within(source).getByText("revision-1")).toBeInTheDocument();
@@ -255,6 +408,7 @@ describe("RunDetailPanel empty grouped output", () => {
     render(<PermissionsContext.Provider value={permissions}><QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <RunDetailPanel target={{ kind: "group", groupId: "group-1" }} visible />
     </QueryClientProvider></PermissionsContext.Provider>);
+    await openRunSection("Run details");
     const source = await screen.findByRole("region", { name: "Run source" });
     expect(within(source).getByText("Source details are not available to your role.")).toBeInTheDocument();
     expect(within(source).getByText("revision-1")).toBeInTheDocument();
@@ -288,6 +442,7 @@ describe("RunDetailPanel empty grouped output", () => {
       </PermissionsContext.Provider>
     );
     const result = render(view(allowAll));
+    await openRunSection("Run details");
     expect(await screen.findByText("c".repeat(40))).toBeInTheDocument();
     expect(screen.getByText("Last successful sync").parentElement?.querySelector("time"))
       .toHaveAttribute("datetime", "2026-11-09T20:55:00Z");
@@ -298,6 +453,7 @@ describe("RunDetailPanel empty grouped output", () => {
     // The cache still holds the revision; masking must come from the permission
     // owner, not from losing the query data.
     expect(client.getQueryData(projectRevisionQueryKey("project-1", "revision-1"))).toBeDefined();
+    await openRunSection("Run details");
     const source = await screen.findByRole("region", { name: "Run source" });
     expect(within(source).getByText("Source details are not available to your role.")).toBeInTheDocument();
     expect(within(source).getByText("revision-1")).toBeInTheDocument();
@@ -317,7 +473,8 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
     await waitFor(() => expect(playbookApiMock.getProjectRevision).toHaveBeenCalled());
     expect(screen.queryByRole("region", { name: "Git source" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Run source" })).not.toBeInTheDocument();
+    await openRunSection("Run details");
+    expect(await within(screen.getByRole("region", { name: "Run source" })).findByText("revision-1")).toBeInTheDocument();
     expect(playbookApiMock.getProject).not.toHaveBeenCalled();
   });
 
@@ -328,7 +485,7 @@ describe("RunDetailPanel empty grouped output", () => {
     render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><PermissionsContext.Provider value={permissions}>
       <RunDetailPanel target={mode === "group" ? { kind: "group", groupId: "group-1" } : { kind: "seed", runs: [run(1)] }} visible />
     </PermissionsContext.Provider></QueryClientProvider>);
-    expect(screen.getByRole("alert")).toHaveTextContent("You don't have access");
+    expect(screen.getByRole("alert")).toHaveTextContent("Access denied");
     expect(playbookApiMock.getPlaybookRunGroup).not.toHaveBeenCalled();
     expect(playbookApiMock.getPlaybookRun).not.toHaveBeenCalled();
     expect(playbookApiMock.listPlaybookRunGroupEvents).not.toHaveBeenCalled();
@@ -344,7 +501,7 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
-    expect(within(panel).getByText("Pending")).toBeInTheDocument();
+    expect(within(panel).queryByText("Pending")).not.toBeInTheDocument();
     expect(within(panel).getAllByText("Loading...").length).toBeGreaterThan(0);
     expect(within(panel).queryByText("Succeeded")).not.toBeInTheDocument();
     expect(
@@ -363,6 +520,27 @@ describe("RunDetailPanel empty grouped output", () => {
     const signal = playbookApiMock.getRunGroupConsole.mock.calls[0]![1].signal as AbortSignal;
     view.rerender(panel(false));
     expect(signal.aborted).toBe(true);
+  });
+
+  it("shows native inventory instead of a false empty-host-run state", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", []));
+    renderPanel();
+    const panel = await screen.findByRole("region", { name: "Run detail" });
+    expect((await within(panel).findAllByText("Project inventory")).length).toBeGreaterThan(0);
+    expect(within(panel).queryByText("No runs in this group.")).not.toBeInTheDocument();
+    expect(within(panel).queryByText("0/0")).not.toBeInTheDocument();
+    expect(within(panel).getByRole("region", { name: "Native run console" })).toBeInTheDocument();
+  });
+
+  it("keeps the managed empty host state", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("succeeded", [], {
+      launch_spec: automationLaunchSpec({ inventory: { kind: "managed", target_set_id: "set-1" } }),
+    }));
+    renderPanel();
+    const panel = await screen.findByRole("region", { name: "Run detail" });
+    expect(await within(panel).findByText("No runs in this group.")).toBeInTheDocument();
+    expect(within(panel).queryByText("Project inventory")).not.toBeInTheDocument();
+    expect(within(panel).queryByText("0/0")).not.toBeInTheDocument();
   });
 
   it.each([false, true])("requires run-group UPDATE for cancellation, regardless of job execution permission (%s)", async (allowed) => {
@@ -413,6 +591,7 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
+    await openRunSection("Run events");
     expect(
       await within(panel).findByText("Run is still active. Output has not arrived yet."),
     ).toBeInTheDocument();
@@ -440,6 +619,7 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
+    await openRunSection("Run events");
     expect(
       await within(panel).findByText("Stop requested. Waiting for the run to finish."),
     ).toBeInTheDocument();
@@ -457,6 +637,7 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
+    await openRunSection("Run events");
     expect(
       await within(panel).findByText("Run is still active. Output has not arrived yet."),
     ).toBeInTheDocument();
@@ -469,7 +650,7 @@ describe("RunDetailPanel empty grouped output", () => {
     expect(within(panel).queryByTestId("run-output-end-marker")).not.toBeInTheDocument();
   });
 
-  it("marks canceled all-target output and terminal footer as canceled instead of succeeded", async () => {
+  it("marks canceled all-target output and header as canceled instead of succeeded", async () => {
     playbookApiMock.getPlaybookRunGroup.mockResolvedValue(
       groupDetail("canceled", [
         run(1, { status: "canceled" }),
@@ -480,15 +661,13 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
+    await openRunSection("Run events");
     expect(
       await within(panel).findByText("Run was canceled before any output was received."),
     ).toBeInTheDocument();
     expect(within(panel).getByText("2/2 targets finished")).toBeInTheDocument();
     expect(within(panel).getByText("2 canceled")).toBeInTheDocument();
-    expect(within(panel).getByTestId("run-output-end-marker")).toHaveAttribute(
-      "data-state",
-      "canceled",
-    );
+    expect(within(panel).getByText("Canceled", { exact: true })).toBeVisible();
     expect(within(panel).queryByText("Succeeded")).not.toBeInTheDocument();
   });
 
@@ -505,7 +684,8 @@ describe("RunDetailPanel empty grouped output", () => {
     const panel = await screen.findByRole("region", { name: "Run detail" });
     // The process verdict stays Succeeded, while the host without a report is
     // counted and labelled separately instead of being folded into success.
-    expect(await within(panel).findByText("Unreported")).toBeInTheDocument();
+    await openRunSection("2 targets");
+    expect(await within(panel).findByText("Unreported", { exact: true })).toBeVisible();
     expect(within(panel).getByText("2/2 targets finished")).toBeInTheDocument();
     expect(within(panel).getAllByText("1 unreported").length).toBeGreaterThan(0);
     expect(within(panel).getAllByText("Succeeded").length).toBeGreaterThan(0);
@@ -516,7 +696,7 @@ describe("RunDetailPanel empty grouped output", () => {
       groupDetail("failed", [
         run(1, { status: "unreported" }),
         run(2, { status: "unreported" }),
-      ]),
+      ], { dispatch_attempt: 1 }),
     );
 
     renderPanel();
@@ -525,10 +705,6 @@ describe("RunDetailPanel empty grouped output", () => {
     expect(await within(panel).findAllByText("Failed")).not.toHaveLength(0);
     expect(within(panel).getByText("2/2 targets finished")).toBeInTheDocument();
     expect(within(panel).getAllByText("2 unreported").length).toBeGreaterThan(0);
-    expect(within(panel).getByTestId("run-output-end-marker")).toHaveAttribute(
-      "data-state",
-      "failed",
-    );
     expect(within(panel).queryByText("Succeeded")).not.toBeInTheDocument();
   });
 
@@ -545,7 +721,8 @@ describe("RunDetailPanel empty grouped output", () => {
     renderPanel();
 
     const panel = await screen.findByRole("region", { name: "Run detail" });
-    expect(await within(panel).findByText(diagnostic)).toBeInTheDocument();
+    expect(await within(panel).findByText("The runner reported success, but some required journal events are missing.")).toBeInTheDocument();
+    expect(within(panel).queryByText(diagnostic)).not.toBeInTheDocument();
     expect(within(panel).getAllByText("Succeeded").length).toBeGreaterThan(0);
     expect(within(panel).queryByText("Unreported")).not.toBeInTheDocument();
   });
@@ -613,6 +790,23 @@ describe("RunGroupEventsPanel incremental accumulation", () => {
     vi.clearAllMocks();
   });
 
+  it("explains a dependency failure even when no host reported a result", async () => {
+    playbookApiMock.getPlaybookRunGroup.mockResolvedValue(groupDetail("failed", [], { dispatch_attempt: 1 }));
+    playbookApiMock.listPlaybookRunGroupEvents.mockResolvedValue({
+      items: [{
+        ...groupEvent(1, "private installer output"),
+        event_kind: "result",
+        event_type: "run_group_completed",
+        payload: { reason_code: "dependency_install_failed" },
+      }],
+    });
+
+    renderPanel();
+
+    expect(await screen.findByText(/could not install dependencies/i)).toBeInTheDocument();
+    expect(screen.queryByText("private installer output")).not.toBeInTheDocument();
+  });
+
   it("loop-drains the backlog via the cursor and shows output beyond the first page", async () => {
     // A FULL first page (EVENTS_PAGE items) is what makes the drain fetch a
     // second page. Only the head marker is console output (stdout, rendered);
@@ -638,6 +832,7 @@ describe("RunGroupEventsPanel incremental accumulation", () => {
 
     // A line PAST the first page renders → the cursor+loop fetched the whole
     // backlog in one poll instead of truncating at the first page.
+    await openRunSection("Run events");
     expect(await screen.findByText(/BEYOND-FIRST-PAGE-MARKER/)).toBeInTheDocument();
     // The head of page one is still present → pages accumulate, never replace.
     expect(screen.getByText(/FIRST-PAGE-HEAD-MARKER/)).toBeInTheDocument();

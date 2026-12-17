@@ -2611,7 +2611,7 @@ mod tests {
             "persistence test must only write to a disposable PWA coverage database"
         );
         let db = sqlx::PgPool::connect_with(options).await?;
-        crate::storage::database::migrations::run_migrations(&db).await?;
+        piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db).await?;
         let actor = Uuid::now_v7();
         sqlx::query(
             "INSERT INTO identity_user (id, username, email, status, auth_source) \

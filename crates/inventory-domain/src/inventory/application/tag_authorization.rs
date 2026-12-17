@@ -140,6 +140,76 @@ pub fn retain_supplied_memberships(value: &serde_json::Value) -> Result<(), AppE
         .map_err(|_| AppError::Internal("Inventory payload was already extracted".into()))
 }
 
+/// Merge an explicit membership replacement with stored memberships whose Tag
+/// the caller cannot read.
+///
+/// An owner response exposes its structural tag ids with the owner even when the
+/// caller has no Tag-card read (the canonical SiteGroup update test asserts
+/// this), but that visibility never lets a replacement delete an edge the
+/// caller cannot see. Readable stored ids are replaced by `supplied`; hidden or
+/// unloadable stored ids are retained ahead of the supplied set.
+pub(crate) async fn retain_unreadable_memberships(
+    connection: &mut PgConnection,
+    supplied: &[String],
+    stored: &[String],
+) -> Result<Vec<String>, AppError> {
+    let Some(context) = mutation_context::current() else {
+        return Ok(supplied.to_vec());
+    };
+    let Some(authority) = context.native.as_ref() else {
+        return Ok(supplied.to_vec());
+    };
+    let supplied_ids: std::collections::HashSet<Uuid> = supplied
+        .iter()
+        .filter_map(|raw| Uuid::parse_str(raw).ok())
+        .collect();
+    let mut candidates = Vec::new();
+    for raw in stored {
+        let Ok(id) = Uuid::parse_str(raw) else {
+            continue;
+        };
+        if !supplied_ids.contains(&id) && !candidates.contains(&id) {
+            candidates.push(id);
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(supplied.to_vec());
+    }
+    let mut tags: std::collections::HashMap<_, _> = load_membership_tags(connection, &candidates)
+        .await?
+        .into_iter()
+        .map(|tag| (tag.id, tag))
+        .collect();
+    let mut authorizer = RequestTagAuthorizer {
+        policy_evaluation: &authority.policy_evaluation,
+        user_api_tokens: &authority.user_api_tokens,
+        context: &authority.request,
+        action: Action::Read,
+    };
+    let mut retained = Vec::new();
+    for id in candidates {
+        let Some(tag) = tags.remove(&id) else {
+            // A stored identity we cannot load is not ours to delete.
+            retained.push(id.to_string());
+            continue;
+        };
+        match authorizer.authorize(connection, tag).await {
+            Ok(()) => {}
+            Err(AppError::Forbidden(_)) => retained.push(id.to_string()),
+            Err(error) => return Err(error),
+        }
+    }
+    if retained.is_empty() {
+        return Ok(supplied.to_vec());
+    }
+    for raw in supplied {
+        if !retained.iter().any(|existing| existing == raw) {
+            retained.push(raw.clone());
+        }
+    }
+    Ok(retained)
+}
+
 /// Called by the canonical native transaction starter, before other write locks.
 /// Internal import/replay transactions retain their explicit commit authority.
 pub(crate) async fn authorize_native_memberships(

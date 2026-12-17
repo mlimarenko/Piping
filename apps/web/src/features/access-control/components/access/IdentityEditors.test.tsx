@@ -137,7 +137,7 @@ describe.each([
     fireEvent.change(within(editor).getByLabelText(new RegExp(`^${name}`, "i")), { target: { value: "Draft" } });
     fireEvent.click(within(editor).getByRole("button", { name: "Cancel" }));
     expect(screen.getByRole("alertdialog")).toBeInTheDocument();
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     await waitFor(() => expect(screen.queryByTestId("entity-editor-page")).not.toBeInTheDocument());
     expect(screen.getByRole("heading", { level: 1, name: "Access control" })).toBeInTheDocument();
   });

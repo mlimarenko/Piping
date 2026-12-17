@@ -56,6 +56,13 @@ pub enum VarsSchemaSource {
     ProjectFile { path: String },
 }
 
+impl VarsSchemaSource {
+    /// True when the template declares no parameters at all.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// Run/schedule overrides on the wire and in persistence.
 ///
 /// The named `extra_vars` object keeps room for future launch options without
@@ -443,6 +450,66 @@ fn validate_secret_declaration(
 fn is_secret_declaration(declaration: &Value) -> bool {
     declaration.get("writeOnly") == Some(&Value::Bool(true))
         && declaration.get("format").and_then(Value::as_str) == Some(SECRET_REFERENCE_FORMAT)
+}
+
+/// A one-off draft cannot forward a schema that declares a secret reference.
+pub fn schema_declares_secrets(schema: &Value) -> bool {
+    match schema {
+        Value::Object(object) => {
+            object.get("writeOnly") == Some(&Value::Bool(true))
+                || object.get("format").and_then(Value::as_str) == Some(SECRET_REFERENCE_FORMAT)
+                || object.values().any(schema_declares_secrets)
+        }
+        Value::Array(values) => values.iter().any(schema_declares_secrets),
+        _ => false,
+    }
+}
+
+/// Copy a scalar only if both the launch snapshot and the new schema describe
+/// it as non-secret. A template edit cannot reclassify the old value.
+pub fn repeat_parameter_values(
+    previous: Option<&ResolvedVarsSchema>,
+    current: Option<&ResolvedVarsSchema>,
+    values: &Value,
+) -> Value {
+    let (Some(previous), Some(current), Some(values)) = (previous, current, values.as_object())
+    else {
+        return empty_object();
+    };
+    let eligible = |schema: &Value, name: &str| {
+        let Some(declaration) = schema.get("properties").and_then(|props| props.get(name)) else {
+            return false;
+        };
+        let scalar = |kind: &Value| {
+            matches!(
+                kind.as_str(),
+                Some("string" | "boolean" | "integer" | "number" | "null")
+            )
+        };
+        !schema_declares_secrets(declaration)
+            && match declaration.get("type") {
+                Some(Value::Array(kinds)) => !kinds.is_empty() && kinds.iter().all(scalar),
+                Some(kind) => scalar(kind),
+                None => false,
+            }
+    };
+    let projected = Value::Object(
+        values
+            .iter()
+            .filter(|(name, value)| {
+                !value.is_object()
+                    && !value.is_array()
+                    && eligible(&previous.schema, name)
+                    && eligible(&current.schema, name)
+            })
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+    );
+    if validate_values(&extra_vars_schema(&current.schema), &projected, true).is_ok() {
+        projected
+    } else {
+        empty_object()
+    }
 }
 
 fn validate_schema_path(path: &str) -> Result<(), AppError> {

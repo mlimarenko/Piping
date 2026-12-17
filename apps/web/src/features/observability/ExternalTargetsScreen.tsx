@@ -2,18 +2,19 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Info, Link2, Pencil, Plus, Trash2 } from "lucide-react";
+import { Link2, Pencil, Plus, Trash2 } from "lucide-react";
 
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import RowActions from "@/shared/ui-shared/RowActions";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
-import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
+import { Badge } from "@/shared/ui-primitives/badge";
 import {
   deleteStaticTargetGroup,
   listAllStaticTargetGroups,
@@ -97,15 +98,12 @@ const ExternalTargetsScreen = () => {
       label: t("observability.externalTargets.name", { defaultValue: "Target group" }),
       className: "whitespace-normal",
       render: (row) => (
-        <div className="min-w-[200px] max-w-[440px]">
-          <Link
-            to={observabilityRecordHref(base, row.id)}
-            className="truncate text-sm font-medium text-primary underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:ring-ring"
-          >
+        <CatalogNameButton asChild className="flex-col items-start gap-0">
+          <Link to={observabilityRecordHref(base, row.id)} aria-label={row.name}>
             {row.name}
+            <span className="font-mono text-xs font-normal text-muted-foreground">{row.slug}</span>
           </Link>
-          <p className="truncate font-mono text-xs text-muted-foreground">{row.slug}</p>
-        </div>
+        </CatalogNameButton>
       ),
     },
     {
@@ -185,7 +183,7 @@ const ExternalTargetsScreen = () => {
           )}
           {can("DELETE", "MONITORING") && (
             <DropdownMenuItem
-              variant="destructive"
+              data-variant="destructive"
               disabled={mutation.isPending}
               onSelect={() => setDeleting(row)}
             >
@@ -200,13 +198,7 @@ const ExternalTargetsScreen = () => {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-col gap-3">
-      <p className="flex items-start gap-2 rounded-md border border-border bg-accent px-3 py-2 text-xs leading-5 text-muted-foreground">
-        <Info className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden="true" />
-        {t("observability.externalTargets.inventoryCallout", {
-          defaultValue:
-            "These endpoints are typed in by hand. They are not inventory hosts: no host, site, role or tenant labels are added, and nothing is resolved from the inventory.",
-        })}
-      </p>
+      <p className="text-sm text-muted-foreground">{t("observability.externalTargets.inventoryCallout")}</p>
       <DataTable<StaticTargetGroupItem>
         tableId="observability.external_targets"
         columns={columns}
@@ -215,7 +207,6 @@ const ExternalTargetsScreen = () => {
         loading={query.isPending}
         error={query.error ?? undefined}
         onRetry={() => query.refetch()}
-        className="min-h-[420px]"
         columnFilters={filters}
         onColumnFilterChange={(key, values) =>
           setFilters((current) => ({ ...current, [key]: values }))
@@ -226,8 +217,6 @@ const ExternalTargetsScreen = () => {
               placeholder={t("search")}
               value={search}
               onValueChange={setSearch}
-              onClear={() => setSearch("")}
-              clearLabel={t("clear", { defaultValue: "Clear" })}
             />
             {can("CREATE", "MONITORING") && (
               <Button asChild className="gap-1.5">
@@ -245,23 +234,7 @@ const ExternalTargetsScreen = () => {
             title={t("observability.externalTargets.empty", {
               defaultValue: "No external target groups",
             })}
-            description={t("observability.externalTargets.emptyHint", {
-              defaultValue:
-                "Add a group to scrape endpoints that are not in the inventory, such as Istio sidecars or an external database exporter.",
-            })}
-            className="min-h-[260px] py-8"
-            actions={
-              can("CREATE", "MONITORING") && (
-                <Button asChild className="gap-1.5">
-                  <Link to={observabilityNewHref(base)}>
-                    <Plus className="size-4" />
-                    {t("observability.externalTargets.add", {
-                      defaultValue: "New target group",
-                    })}
-                  </Link>
-                </Button>
-              )
-            }
+            description={t("observability.externalTargets.emptyHint")}
           />
         }
       />

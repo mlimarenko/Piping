@@ -150,29 +150,31 @@ export function computeEventPresets(catalog: WebhookEventCatalogItem[]): EventPr
     }
   }
 
-  // Per group.
-  for (const grp of groupCatalog(catalog)) {
+  const groups = groupCatalog(catalog);
+  for (const grp of groups) {
     if (grp.values.length > 1) {
       presets.push({ id: `group:${grp.group}`, kind: "group", token: grp.group, values: grp.values });
     }
   }
 
-  // Per object (qualified by group to stay unique across groups).
-  const byObject = new Map<string, { token: string; values: string[] }>();
-  for (const item of catalog) {
-    const key = `${item.group}/${item.object}`;
-    const existing = byObject.get(key);
-    if (existing) existing.values.push(item.value);
-    else byObject.set(key, { token: item.object, values: [item.value] });
-  }
-  for (const [key, { token, values }] of byObject) {
-    const uniq = uniqueValues(values);
-    if (uniq.length > 1) {
-      presets.push({ id: `object:${key}`, kind: "object", token, values: uniq });
+  for (const { group, objects } of groups) {
+    if (objects.length === 1) continue;
+    for (const { object, items } of objects) {
+      const values = uniqueValues(items.map(item => item.value));
+      if (values.length > 1) {
+        presets.push({ id: `object:${group}/${object}`, kind: "object", token: object, values });
+      }
     }
   }
 
-  return presets;
+  // A small catalog can give several labels to the same selection.
+  const seen = new Set<string>();
+  return presets.filter(({ values }) => {
+    const key = JSON.stringify([...values].sort());
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function uniqueValues(values: string[]): string[] {

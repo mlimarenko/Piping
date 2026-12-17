@@ -1,4 +1,4 @@
-import { expect, expectRoutedPage, openActionsMenu, test } from "./fixtures";
+import { captureLayoutThemes, expect, expectRoutedPage, openActionsMenu, test } from "./fixtures";
 import {
   inventoryCategories,
   isPseudoInventoryRailKey,
@@ -8,6 +8,46 @@ const viewports = [
   { name: "desktop", width: 1440, height: 900 },
   { name: "mobile", width: 390, height: 844 },
 ] as const;
+
+for (const width of [320, 1440]) {
+  test(`inventory links stay put while counts arrive at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.addInitScript(() => {
+      const original = window.fetch.bind(window);
+      const ready = new Promise<void>(resolve => window.addEventListener("release-disks", () => resolve(), { once: true }));
+      window.fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input, location.href);
+        if (url.pathname === "/api/v1/inventory/virtual-disks") {
+          await ready;
+          const limit = Number(url.searchParams.get("limit"));
+          const items = Array.from({ length: limit }, (_, index) => ({ id: `disk-${index}`, name: `Disk ${index}`, size: 10 }));
+          return Response.json({ items, total: 183, limit, offset: 0 });
+        }
+        return original(input, init);
+      };
+    });
+    await page.goto("/inventory/resources?entity=Virtual+Disks&lang=ru");
+    const links = page.locator('[data-slot="section-link"]');
+    const disks = links.filter({ hasText: "Виртуальные диски" });
+    await disks.focus();
+    await page.evaluate(() => document.fonts.ready);
+    const geometry = () => links.evaluateAll(nodes => nodes.map(node => {
+      const { x, y, width, height } = node.getBoundingClientRect();
+      return [x, y, width, height];
+    }));
+    const before = await geometry();
+    const proof = process.env.PIPING_UI_PROOF_DIR;
+    await captureLayoutThemes(page, proof, `disks-pending-${width}`);
+    await page.evaluate(() => window.dispatchEvent(new Event("release-disks")));
+    await expect(disks).toHaveAccessibleName("Виртуальные диски 183");
+    const first = await geometry();
+    await expect(links.filter({ hasText: "Виртуализация" })).toHaveAccessibleName(/Виртуализация \d+$/);
+    await captureLayoutThemes(page, proof, `disks-ready-${width}`);
+    expect(await geometry()).toEqual(before);
+    expect(first).toEqual(before);
+    await expect(disks).toBeFocused();
+  });
+}
 
 for (const viewport of viewports) {
   test.describe(`inventory layout at ${viewport.name}`, () => {

@@ -49,7 +49,7 @@ describe("demo connection launches", () => {
   it("renders the device heading from the actual demo target-detail HTTP response", async () => {
     const response = await fetch(`${base}/targets`);
     const { items } = await response.json() as { items: components["schemas"]["ConnectionTargetListRowResponse"][] };
-    const target = items.find(item => item.is_cctv)!;
+    const target = items.find(item => item.is_cctv && item.family === "onvif")!;
     expect(target).toBeDefined();
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(createElement(QueryClientProvider, { client },
@@ -63,7 +63,7 @@ describe("demo connection launches", () => {
     ));
     expect(await screen.findByRole("heading", { level: 1, name: target.name })).toBeInTheDocument();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
-    expect(screen.getByText(target.family!)).toBeInTheDocument();
+    expect(screen.getByText("ONVIF")).toBeInTheDocument();
     expect(await getConnectionTarget(target.id)).toMatchObject({
       id: target.id, name: target.name, primaryIp: target.address, targetKind: target.target_kind,
       family: target.family, deviceId: target.device_id, platformId: target.platform_id ?? undefined,

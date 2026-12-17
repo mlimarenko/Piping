@@ -17,7 +17,7 @@ import { emptySelectorModel } from "./selectorModel";
 import type { ProjectAuthOptions } from "./useProjectAuthOptions";
 import type * as ConnectionsApi from "@/features/connections/api";
 
-const emptyAuthOptions: ProjectAuthOptions = { secrets: [], secretsLoading: false, secretsGap: null, sshRecords: [], sshRecordsLoading: false, sshRecordsGap: null };
+const emptyAuthOptions: ProjectAuthOptions = { sshRecords: [], sshRecordsLoading: false, sshRecordsGap: null };
 
 vi.mock("@/features/connections/api", async (importOriginal) => {
   const actual = await importOriginal<typeof ConnectionsApi>();
@@ -65,7 +65,7 @@ describe("automation authoring", () => {
   });
 
   it("offers a job save action supplied by its owner", () => {
-    render(<AllPermissions><JobTemplateEditor form={{ ...emptyJobTemplateForm(), name: "Job", projectId: "project" }} projects={[]} targetSets={[]} executionEnvironments={[]} onFormChange={vi.fn()} onBack={vi.fn()} onSave={vi.fn()} submitting={false} /></AllPermissions>);
+    render(<AllPermissions><JobTemplateEditor form={{ ...emptyJobTemplateForm(), name: "Job", projectId: "project" }} projects={[]} targetSets={[]} executionEnvironments={[]} authOptions={emptyAuthOptions} onFormChange={vi.fn()} onBack={vi.fn()} onSave={vi.fn()} submitting={false} /></AllPermissions>);
     expect(screen.getByRole("button", { name: /^save$/i })).toBeInTheDocument();
     expect(screen.queryByText(/source playbook/i)).not.toBeInTheDocument();
   });
@@ -110,7 +110,7 @@ describe("automation authoring", () => {
       const editor = (submitting: boolean) => {
         switch (family) {
           case "project": return <ProjectEditor {...base} submitting={submitting} form={emptyProjectForm()} onFormChange={change} authOptions={emptyAuthOptions} />;
-          case "job template": return <JobTemplateEditor {...base} submitting={submitting} form={emptyJobTemplateForm()} projects={[]} targetSets={[]} executionEnvironments={[]} onFormChange={change} />;
+          case "job template": return <JobTemplateEditor {...base} submitting={submitting} form={emptyJobTemplateForm()} projects={[]} targetSets={[]} executionEnvironments={[]} authOptions={emptyAuthOptions} onFormChange={change} />;
           case "execution environment": return <ExecutionEnvironmentEditor {...base} submitting={submitting} form={emptyExecutionEnvironmentForm()} onFormChange={change} />;
           case "target set": return <TargetSetEditor {...base} submitting={submitting} editing={false} name="" onNameChange={change} mode="static" onModeChange={vi.fn()} selectorModel={emptySelectorModel()} onSelectorModelChange={vi.fn()} staticHosts={[]} onStaticHostsChange={vi.fn()} />;
           case "schedule": return <ScheduleEditor onBack={back} submitting={submitting} form={emptyScheduleForm()} jobTemplates={[]} targetSets={[]} onFormChange={change} />;

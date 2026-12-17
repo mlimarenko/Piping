@@ -51,14 +51,16 @@ describe("UserMenu global controls", () => {
     renderMenu();
     const trigger = await openMenu();
     expect(screen.getByText("operator@example.test")).toBeVisible();
-    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Account" })).toHaveFocus());
+    await waitFor(() => expect(screen.getByRole("menuitem", { name: "Personal settings" })).toHaveFocus());
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await waitFor(() => expect(trigger).toHaveFocus());
   });
   it("navigates to account settings through the existing menu", async () => {
     renderMenu(); await openMenu();
-    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Account" }), { key: "Enter" });
+    const settingsLink = screen.getByRole("menuitem", { name: "Personal settings" });
+    expect(settingsLink).toHaveAttribute("href", "/user/settings");
+    fireEvent.keyDown(settingsLink, { key: "Enter" });
     await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/user/settings"));
   });
   it("switches themes through the existing settings owner", async () => {

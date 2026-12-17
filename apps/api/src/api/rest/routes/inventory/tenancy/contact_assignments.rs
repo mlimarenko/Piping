@@ -580,7 +580,7 @@ pub async fn delete_contact_assignment(
         .delete(id, &mut MutationAccess::new(&state, &request_context))
         .await
     {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => handle_app_error(error),
     }
 }

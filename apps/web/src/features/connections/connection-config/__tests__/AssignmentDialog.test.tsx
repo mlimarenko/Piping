@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import i18n from "@/shared/i18n";
+import { listResources } from "@/features/inventory/api";
 import type * as ConnectionApi from "../api";
 import type * as InventoryApi from "@/features/inventory/api";
 import AssignmentDialog from "../AssignmentDialog";
@@ -16,6 +17,27 @@ beforeEach(() => vi.clearAllMocks());
 afterEach(() => {
   // Finish Radix focus restoration in the same DOM realm before Vitest replaces it.
   vi.useFakeTimers(); cleanup(); vi.runOnlyPendingTimers(); vi.useRealTimers();
+});
+
+it("recovers a failed target list without losing the weight or carrying a target into global scope", async () => {
+  vi.mocked(listResources).mockRejectedValueOnce(new Error("unavailable"));
+  const client = new QueryClient({defaultOptions: {queries: {retry: false}}});
+  render(<QueryClientProvider client={client}><AssignmentDialog open recordId="record-id" onOpenChange={vi.fn()} /></QueryClientProvider>);
+  const weight = screen.getByRole("spinbutton", {name: "Weight"});
+  fireEvent.change(weight, {target: {value: "27"}});
+  const retry = await screen.findByRole("button", {name: i18n.t("retry")});
+  retry.focus();
+  fireEvent.click(retry);
+  const target = screen.getByRole("combobox", {name: "Target"});
+  await waitFor(() => expect(target).toHaveFocus());
+  expect(weight).toHaveValue(27);
+  expect(screen.getByRole("button", {name: "Add"})).toBeDisabled();
+  fireEvent.click(screen.getByRole("combobox", {name: "Scope"}));
+  fireEvent.click(screen.getByRole("option", {name: "Global"}));
+  expect(target).not.toBeInTheDocument();
+  expect(screen.queryByLabelText("Target")).toBeNull();
+  expect(screen.getByRole("button", {name: "Add"})).toBeEnabled();
+  expect(api.createAssignment).not.toHaveBeenCalled();
 });
 
 it.each([false, true])("locks the entire assignment draft and cancel during a deferred save (edit=%s)", async editing => {

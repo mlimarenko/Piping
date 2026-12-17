@@ -4,7 +4,7 @@ IFS=$'\n\t'
 umask 077
 
 # Rendered by the source publisher, never selected from the caller's environment.
-PUBLIC_VERSION='1.0.2'
+PUBLIC_VERSION='1.0.3'
 SOURCE_FILE="${BASH_SOURCE[0]:-}"
 SOURCE_DIR=""
 if [[ -n "$SOURCE_FILE" && -f "$SOURCE_FILE" ]]; then
@@ -32,6 +32,8 @@ RES_LARGE_CPUS=""
 RES_LARGE_MEM=""
 RUNNER_CPUS=""
 RUNNER_MEM=""
+# Honor a caller-supplied switch before the first start; 0 disables dispatch.
+RUNNER_REPLICAS="${PIPING_ANSIBLE_RUNNER_REPLICAS:-1}"
 PROJECT_NAME=""
 BACKEND_IMAGE=""
 FRONTEND_IMAGE=""
@@ -76,6 +78,7 @@ Options:
   --large-memory SIZE       Large-service memory limit (default: 4G)
   --runner-cpus CPUS        Runner CPU limit (default: 8.00, at most host)
   --runner-memory SIZE      Runner memory limit (default: 4G)
+  --runner-replicas 0|1     Local runner scale (default: 1; 0 disables)
   --project-name NAME       Compose project for the new installation
   --skip-pull               Fresh install: use images already available in Docker
   --help                    Show help
@@ -83,7 +86,10 @@ Options:
 The installed .env keeps the image references and settings for Docker Compose.
 Use Docker Compose to start and update an existing installation. Fresh installs
 require the local Docker socket and root or passwordless sudo to prepare private
-runner directories. Jobs have no network unless the operator configures one.
+runner directories. Jobs use a private internal network created for this
+installation; attach targets to it. Set PIPING_ANSIBLE_JOB_NETWORK to keep an
+operator-managed network, or PIPING_ANSIBLE_RUNNER_REPLICAS=0 in .env to disable
+the local runner. The job callback uses stack-generated HTTPS trust material.
 USAGE
 }
 
@@ -235,6 +241,7 @@ parse_args() {
       --large-memory) RES_LARGE_MEM="$2" ;;
       --runner-cpus) RUNNER_CPUS="$2" ;;
       --runner-memory) RUNNER_MEM="$2" ;;
+      --runner-replicas) RUNNER_REPLICAS="$2" ;;
       --project-name) PROJECT_NAME="$2" ;;
       --backend-image) validate_image_reference "$2"; BACKEND_IMAGE="$2" ;;
       --frontend-image) validate_image_reference "$2"; FRONTEND_IMAGE="$2" ;;
@@ -310,8 +317,8 @@ prepare_layout() {
     printf 'PIPING_HTTP_PORT=%s\nPIPING_HTTPS_PORT=%s\nPIPING_EDGE_BIND=%s\nPIPING_PUBLIC_HOST=%s\n' "$HTTP_PORT" "$HTTPS_PORT" "$EDGE_BIND" "$PUBLIC_HOST"
     printf 'PIPING_POSTGRES_PORT=%s\nPIPING_POSTGRES_BIND=%s\nPIPING_REDIS_PORT=%s\nPIPING_REDIS_BIND=%s\nPIPING_FRONTEND_BIND=%s\n' "$POSTGRES_PORT" "$POSTGRES_BIND" "$REDIS_PORT" "$REDIS_BIND" "$FRONTEND_BIND"
     printf 'PIPING_RES_SMALL_CPUS=%s\nPIPING_RES_SMALL_MEM=%s\nPIPING_RES_MEDIUM_CPUS=%s\nPIPING_RES_MEDIUM_MEM=%s\nPIPING_RES_LARGE_CPUS=%s\nPIPING_RES_LARGE_MEM=%s\n' "$RES_SMALL_CPUS" "$RES_SMALL_MEM" "$RES_MEDIUM_CPUS" "$RES_MEDIUM_MEM" "$RES_LARGE_CPUS" "$RES_LARGE_MEM"
-    printf 'PIPING_ANSIBLE_RUNNER_CPUS=%s\nPIPING_ANSIBLE_RUNNER_MEM=%s\n' "$RUNNER_CPUS" "$RUNNER_MEM"
-    printf 'PIPING_DOCKER_GID=%s\nPIPING_ANSIBLE_STATE_ROOT=%s\nPIPING_ANSIBLE_JOB_ROOT=%s\nPIPING_ANSIBLE_JOB_NETWORK=\n' "$DOCKER_GID" "$INSTALL_DIR/ansible-state" "$INSTALL_DIR/ansible-jobs"
+    printf 'PIPING_ANSIBLE_RUNNER_CPUS=%s\nPIPING_ANSIBLE_RUNNER_MEM=%s\nPIPING_ANSIBLE_RUNNER_REPLICAS=%s\n' "$RUNNER_CPUS" "$RUNNER_MEM" "$RUNNER_REPLICAS"
+    printf 'PIPING_DOCKER_GID=%s\nPIPING_ANSIBLE_STATE_ROOT=%s\nPIPING_ANSIBLE_JOB_ROOT=%s\nPIPING_ANSIBLE_JOB_NETWORK=%s-jobs\n' "$DOCKER_GID" "$INSTALL_DIR/ansible-state" "$INSTALL_DIR/ansible-jobs" "$PROJECT_NAME"
     printf 'PIPING_BACKEND_IMAGE=%s\nPIPING_FRONTEND_IMAGE=%s\nPIPING_ANSIBLE_RUNNER_IMAGE=%s\n' "$BACKEND_IMAGE" "$FRONTEND_IMAGE" "$ANSIBLE_RUNNER_IMAGE"
     printf 'POSTGRES_USER=piping\nPOSTGRES_DB=piping\nPOSTGRES_PASSWORD=%s\n' "$database_password"
     printf 'REDIS_PASSWORD=%s\n' "$redis_password"
@@ -409,7 +416,11 @@ main() {
   require_cmd docker; require_cmd openssl; require_cmd flock
   docker compose version >/dev/null 2>&1 || die "Docker Compose v2 is required"
   validate_local_docker_endpoint
-  docker info >/dev/null 2>&1 || die "Docker daemon is unavailable"
+  local engine_version
+  engine_version="$(docker version --format '{{.Server.Version}}' 2>/dev/null)" ||
+    die "Docker daemon is unavailable"
+  [[ "$engine_version" =~ ^([0-9]{1,3})\. ]] && (( 10#${BASH_REMATCH[1]} >= 28 )) ||
+    die "Docker Engine 28 or newer is required for the isolated job network"
   [[ -S /var/run/docker.sock ]] || die "Fresh installation requires the local /var/run/docker.sock"
   DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)"
   [[ "$DOCKER_GID" =~ ^[0-9]+$ ]] || die "Cannot determine Docker socket group ID"
@@ -432,6 +443,7 @@ main() {
   [[ -z "$FRONTEND_BIND" ]] || validate_bind_address "$FRONTEND_BIND"
   apply_resource_defaults
   validate_resource_limits
+  [[ "$RUNNER_REPLICAS" =~ ^[01]$ ]] || die "Runner replicas must be 0 or 1"
   validate_public_host
 
   mkdir -p -- "$INSTALL_DIR"

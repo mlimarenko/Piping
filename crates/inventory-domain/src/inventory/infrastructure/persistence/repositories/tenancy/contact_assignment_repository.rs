@@ -204,7 +204,7 @@ pub trait ContactAssignmentRepository: Send + Sync {
         &self,
         id: Uuid,
         authorize: &mut dyn InventoryMutationAuthorizer,
-    ) -> Result<(), AppError>;
+    ) -> Result<bool, AppError>;
 }
 
 #[derive(Clone)]
@@ -338,7 +338,7 @@ impl SqlxContactAssignmentRepository {
     /// The canonical native write transaction: READ COMMITTED, tag membership
     /// authorization, then the hardware graph. An assignment stores but never
     /// writes `tags` or `custom_field_data`, so it takes no field-catalog lock.
-    async fn begin_mutation(&self) -> Result<Transaction<'static, Postgres>, AppError> {
+    pub async fn begin_mutation(&self) -> Result<Transaction<'static, Postgres>, AppError> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             .execute(&mut *transaction)
@@ -416,7 +416,7 @@ impl SqlxContactAssignmentRepository {
         .bind(new_assignment.priority.as_deref())
         .execute(connection)
         .await
-        .map_err(|e| AppError::Database(format!("Failed to create contact_assignment: {}", e)))?;
+        .map_err(classify_sqlx_error_owned)?;
         Ok(())
     }
 
@@ -560,7 +560,7 @@ impl SqlxContactAssignmentRepository {
     /// echo. The single writer wraps it in its own transaction; the bulk writer
     /// wraps each item in a savepoint of the batch transaction, so a refused or
     /// failed item rolls back as one unit.
-    async fn create_in_transaction(
+    pub async fn create_in_transaction(
         transaction: &mut Transaction<'_, Postgres>,
         new_assignment: &NewContactAssignment,
         authorize: &mut dyn InventoryMutationAuthorizer,
@@ -877,7 +877,7 @@ impl ContactAssignmentRepository for SqlxContactAssignmentRepository {
         &self,
         id: Uuid,
         authorize: &mut dyn InventoryMutationAuthorizer,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let mut transaction = self.begin_mutation().await?;
         // Delete authority is decided on the requested identity inside the write
         // transaction, before the shared guard scans the graph. An assignment has no
@@ -885,22 +885,23 @@ impl ContactAssignmentRepository for SqlxContactAssignmentRepository {
         authorize
             .authorize(transaction.as_mut(), Action::Delete, id, Self::projection())
             .await?;
-        // A missing row keeps the established idempotent 204 contract.
-        if Self::lock_preimage(&mut transaction, id).await?.is_some() {
+        let rows_affected = if Self::lock_preimage(&mut transaction, id).await?.is_some() {
             super::super::delete_guard::delete_inventory_record_in_transaction(
                 &mut transaction,
                 "tenancy_contactassignment",
                 id,
             )
-            .await?;
-        }
+            .await?
+        } else {
+            0
+        };
         // The guard scans referencing rows after the first decision; replay the
         // same identity before commit.
         authorize
             .authorize(transaction.as_mut(), Action::Delete, id, Self::projection())
             .await?;
         transaction.commit().await?;
-        Ok(())
+        Ok(rows_affected != 0)
     }
 }
 

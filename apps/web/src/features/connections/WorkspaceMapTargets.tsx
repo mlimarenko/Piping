@@ -4,6 +4,7 @@ import { Monitor, Search, Server } from "lucide-react";
 import type { ConnectionTarget, Resource } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
 import { TooltipText } from "@/shared/ui-shared/Hint";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { TablePagination } from "@/shared/ui-shared/Pagination";
 import { matchesTargetSearch } from "./components/connections/filters-utils";
@@ -44,19 +45,30 @@ export default function WorkspaceMapTargets({ targets, selectedTarget, onSelect,
   const currentPage = Math.min(page, Math.max(0, Math.ceil(filtered.length / pageSize) - 1));
   const start = currentPage * pageSize;
   const clear = () => { setQuery(""); setKind("all"); setSiteId(""); setPage(0); input.current?.focus(); };
-  const changePage = (next: number) => { setPage(next); list.current?.scrollTo?.(0, 0); };
+  const changePage = (next: number) => { setPage(next); list.current?.scrollIntoView?.({ block: "start" }); };
 
-  return <div className="flex min-h-0 flex-1 flex-col">
+  return <div className="flex flex-col">
     <div className="flex flex-col gap-2 border-b border-border p-3">
       <SearchInput ref={input} aria-label={searchLabel} placeholder={searchLabel} value={query} onValueChange={value => { setQuery(value); setPage(0); }} onClear={clear} clearLabel={t("connections.map.clearSearch")} containerClassName="sm:w-full" className="h-11" />
       {!query && (kind !== "all" || siteId) && <Button variant="ghost" className="min-h-11" onClick={clear}>{t("connections.map.clearSearch")}</Button>}
-      {sites && sites.length > 1 && <select aria-label={t("connections.map.siteFilter")} value={siteId} onChange={event => { setSiteId(event.target.value); setPage(0); }} className="control-surface h-11 w-full min-w-0 rounded-md px-2 text-sm"><option value="">{t("connections.map.allSites", { count: sites.length })}</option>{sites.map(site => <option key={site.id} value={site.id}>{site.name} ({siteCounts.get(site.id) ?? 0})</option>)}</select>}
+      {sites && sites.length > 1 && (
+        <FormSelect
+          aria-label={t("connections.map.siteFilter")}
+          value={siteId}
+          onValueChange={value => { setSiteId(value); setPage(0); }}
+          triggerClassName="min-h-11"
+          options={[
+            { value: "", label: t("connections.map.allSites", { count: sites.length }) },
+            ...sites.map(site => ({ value: site.id, label: `${site.name} (${siteCounts.get(site.id) ?? 0})` })),
+          ]}
+        />
+      )}
       <div className="flex flex-wrap gap-1" aria-label={t("connections.map.targetTypes")}>
         {[["all", scoped.length], ["device", devices], ["virtual_machine", scoped.length - devices]].map(([value, count]) => <Button key={value} variant={kind === value ? "secondary" : "ghost"} size="sm" className="min-h-11 gap-1 px-2 text-xs" aria-pressed={kind === value} onClick={() => { setKind(String(value)); setPage(0); }}>{t(`connections.map.kinds.${value}`)} <span className="tabular-nums text-muted-foreground">{count}</span></Button>)}
       </div>
       {(query || kind !== "all" || siteId) && <p role="status" className="text-xs text-muted-foreground">{t("connections.map.results", { count: filtered.length, total: targets.length })}</p>}
     </div>
-    <ul ref={list} aria-label={t("connections.map.targetResults")} className="min-h-0 flex-1 overflow-y-auto p-2">
+    <ul ref={list} aria-label={t("connections.map.targetResults")} className="p-[8px]">
       {filtered.slice(start, start + pageSize).map(target => {
         const reason = reasonById.get(target.id);
         const Icon = target.targetKind === "device" ? Server : Monitor;
@@ -65,12 +77,12 @@ export default function WorkspaceMapTargets({ targets, selectedTarget, onSelect,
             <Icon className="size-4 shrink-0 text-muted-foreground" />
             <span className="flex min-w-0 flex-1 flex-col gap-1">
               <TooltipText className="line-clamp-2 whitespace-normal break-words text-sm font-medium">{target.name}</TooltipText>
-              <span className="line-clamp-2 break-words text-xs text-muted-foreground">
+              <span className="break-words text-xs text-muted-foreground">
                 {reason ? t(`connections.map.reasons.${reason}`) : [target.primaryIp, sites?.length === 1 || siteId ? null : target.site].filter(Boolean).join(" · ") || t(`connections.map.kinds.${target.targetKind}`)}
               </span>
             </span>
           </button>
-          {renderActions && <div className="w-full min-w-0">{renderActions(target, intentFor(target.id), intentExplicit(target.id))}</div>}
+          {renderActions && <div className="@container/quick w-full min-w-0">{renderActions(target, intentFor(target.id), intentExplicit(target.id))}</div>}
         </li>;
       })}
       {filtered.length === 0 && <li className="flex flex-col items-center gap-2 p-6 text-center"><Search className="size-6 text-muted-foreground" /><p className="text-sm">{t("connections.map.noResults")}</p><Button variant="outline" size="sm" className="min-h-11" onClick={clear}>{t("connections.map.clearSearch")}</Button></li>}

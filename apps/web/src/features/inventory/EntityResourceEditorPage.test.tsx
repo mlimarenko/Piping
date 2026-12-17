@@ -66,6 +66,7 @@ function renderEditor(initialEntry: string) {
             <Route path="/inventory/resources/:entity/new" element={<EntityResourceEditorPage />} />
             <Route path="/inventory/resources/:entity/:id/edit" element={<EntityResourceEditorPage />} />
             <Route path="/inventory/resources" element={<div>list-probe</div>} />
+            <Route path="/connections" element={<div>connections-probe</div>} />
           </Routes>
         </MemoryRouter>
       </AllPermissions>
@@ -77,7 +78,7 @@ describe("EntityResourceEditorPage", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiMocks.listAllResources.mockResolvedValue([]);
-      apiMocks.listChildResourcesByRouteQuery.mockResolvedValue({ rows: [], total: 0, limit: 50, offset: 0 });
+    apiMocks.listChildResourcesByRouteQuery.mockResolvedValue({ rows: [], total: 0, limit: 50, offset: 0 });
   });
 
   it.each([
@@ -130,7 +131,7 @@ describe("EntityResourceEditorPage", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Description" }), { target: { value: "Retained parent edit" } });
     fireEvent.click(await screen.findByRole("button", { name: "Add Module bays" }));
     const child = screen.getByRole("listitem");
-    fireEvent.click(within(child).getByRole("button", { name: "Expand" }));
+    expect(within(child).getByRole("button", { name: "Collapse" })).toHaveAttribute("aria-expanded", "true");
     fireEvent.change(within(child).getByRole("textbox", { name: /^Name/ }), { target: { value: "Retained bay" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(apiMocks.createResource).toHaveBeenCalledTimes(1));
@@ -172,7 +173,7 @@ describe("EntityResourceEditorPage", () => {
     renderEditor("/inventory/resources/Module%20Types/mt/edit");
     fireEvent.click(await screen.findByRole("button", { name: "Add Cooling Outflow Templates" }));
     const child = screen.getByRole("listitem");
-    fireEvent.click(within(child).getByRole("button", { name: "Expand" }));
+    expect(within(child).getByRole("button", { name: "Collapse" })).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(within(child).getByRole("combobox", { name: "Cooling intake" }));
     expect(await screen.findByRole("option", { name: /Same hardware inlet/ })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /Other hardware inlet/ })).not.toBeInTheDocument();
@@ -359,6 +360,167 @@ describe("EntityResourceEditorPage", () => {
     expect(await screen.findByText("list-probe")).toBeInTheDocument();
   });
 
+  it.each([["Devices", "Interfaces"], ["Virtual Machines", "VM interfaces"]])(
+    "guards an unsaved interface in the %s editor opened from the host",
+    async (entity, section) => {
+      apiMocks.getResource.mockResolvedValue({ id: "host", name: "Web", siteId: "site" });
+      renderEditor(`/inventory/resources/${encodeURIComponent(entity)}/host/edit?return=%2Fconnections%3Fhost%3Dhost#interfaces`);
+
+      const add = await screen.findByRole("button", { name: `Add ${section}` });
+      expect(document.activeElement).toHaveAttribute("id", "interfaces");
+      fireEvent.click(add);
+      expect(screen.getByRole("button", { name: "Save Changes" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
+      expect(apiMocks.updateResource).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([["Devices", "Interfaces"], ["Virtual Machines", "VM Interfaces"]])(
+    "saves only the changed %s nested rows without updating the host",
+    async (entity, section) => {
+      // No site: an untouched host draft would fail its own required-field
+      // validation, but a pure nested save must neither validate nor send it.
+      apiMocks.getResource.mockResolvedValue({ id: "host", name: "Web" });
+      apiMocks.listChildResourcesByRouteQuery.mockImplementation((childEntity: string) => Promise.resolve(
+        childEntity === section
+          ? { rows: [{ id: "iface-1", name: "eth0", type: "interface" }], total: 1, offset: 0, limit: 50 }
+          : { rows: [], total: 0, offset: 0, limit: 50 },
+      ));
+      apiMocks.updateResource.mockResolvedValue({ id: "iface-1", name: "eth1", type: "interface" });
+      renderEditor(`/inventory/resources/${encodeURIComponent(entity)}/host/edit?return=${encodeURIComponent("/connections?host=host#interfaces")}`);
+
+      await screen.findByRole("heading", { level: 1, name: "Web" });
+      const label = await screen.findByText("eth0");
+      const row = label.closest("li");
+      if (!row) throw new Error("Nested row not rendered");
+      fireEvent.click(within(row).getByRole("button", { name: "Expand" }));
+      fireEvent.change(within(row).getByRole("textbox", { name: /^Name/ }), { target: { value: "eth1" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+
+      await waitFor(() => expect(apiMocks.updateResource).toHaveBeenCalledTimes(1));
+      expect(apiMocks.updateResource).toHaveBeenCalledWith(section, "iface-1", expect.objectContaining({ name: "eth1" }));
+      expect(apiMocks.updateResource).not.toHaveBeenCalledWith(entity, expect.anything(), expect.anything());
+      expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    },
+  );
+
+  const hostIpCases = [
+    { entity: "Devices", interfaces: "Interfaces", address: "10.0.0.2/32", moved: "2001:db8::2/64", field: "primaryIp4Id", other: "primaryIp6Id" },
+    { entity: "Virtual Machines", interfaces: "VM Interfaces", address: "2001:db8::2/64", moved: "10.0.0.2/32", field: "primaryIp6Id", other: "primaryIp4Id" },
+  ] as const;
+
+  async function openHostIpRow(c: typeof hostIpCases[number], selected: string | null, expand = false, other = "other-family") {
+    apiMocks.getResource.mockResolvedValue({
+      id: "host", name: "Web", siteId: "site", [c.field]: selected, [c.other]: other,
+    });
+    apiMocks.listChildResourcesByRouteQuery.mockImplementation(async (entity: string) => {
+      const rows = entity === c.interfaces ? [{ id: "iface-1", name: "eth0", type: "interface" }]
+        : entity === "IP Addresses" ? [{ id: "ip-1", prefix: c.address, type: "ip_address", status: "active" }] : [];
+      return { rows, total: rows.length, offset: 0, limit: 50 };
+    });
+    apiMocks.updateResource.mockImplementation(async (_entity: string, id: string, payload: Record<string, unknown>) => ({
+      id, name: "Web", ...payload,
+    }));
+    renderEditor(`/inventory/resources/${encodeURIComponent(c.entity)}/host/edit?return=${encodeURIComponent("/connections?host=host#interfaces")}`);
+    const iface = (await screen.findByText("eth0")).closest("li");
+    if (!iface) throw new Error("Missing interface row");
+    fireEvent.click(within(iface).getByRole("button", { name: "Expand" }));
+    const ip = (await screen.findByText(c.address)).closest("li");
+    if (!ip) throw new Error("Missing address row");
+    const row = within(ip);
+    if (expand) fireEvent.click(row.getByRole("button", { name: "Expand" }));
+    return row;
+  }
+
+  it.each(hostIpCases)("persists a primary IP chosen from the $entity nested IP rows", async c => {
+    const row = await openHostIpRow(c, "previous");
+    expect(apiMocks.listChildResourcesByRouteQuery).toHaveBeenCalledWith(
+      "IP Addresses", "/api/v1/inventory/ip-addresses",
+      expect.objectContaining({ assigned_object_id: "iface-1", [c.entity === "Devices" ? "device_id" : "virtual_machine_id"]: "host" }),
+    );
+    fireEvent.click(row.getByRole("button", { name: "Set as primary IP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateResource).toHaveBeenCalledWith(c.entity, "host", expect.objectContaining({ [c.field]: "ip-1" }));
+    const payload = apiMocks.updateResource.mock.calls[0]?.[2];
+    expect(payload).not.toHaveProperty("primaryIp");
+    expect(payload).not.toHaveProperty(c.other);
+  });
+
+  it.each(hostIpCases)("clears only the selected $entity primary-IP family from its star", async c => {
+    const row = await openHostIpRow(c, "ip-1");
+    fireEvent.click(row.getByRole("button", { name: "Remove as primary IP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateResource).toHaveBeenCalledWith(c.entity, "host", expect.objectContaining({ [c.field]: null }));
+    const payload = apiMocks.updateResource.mock.calls[0]?.[2];
+    expect(payload).not.toHaveProperty(c.other);
+    expect(payload).not.toHaveProperty("primaryIp");
+  });
+
+  for (const alreadyPrimary of [true, false]) {
+    it.each(hostIpCases)(`blocks a family change on a ${alreadyPrimary ? "stored" : "newly selected"} $entity primary IP`, async c => {
+      const row = await openHostIpRow(c, alreadyPrimary ? "ip-1" : null, true);
+      if (!alreadyPrimary) fireEvent.click(row.getByRole("button", { name: "Set as primary IP" }));
+      fireEvent.change(row.getByRole("textbox", { name: "Address" }), { target: { value: c.moved } });
+      fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+      await waitFor(() => expect(apiMocks.notify).toHaveBeenCalledWith("error", expect.stringContaining("Remove the primary-IP assignment")));
+      expect(apiMocks.updateResource).not.toHaveBeenCalled();
+      expect(screen.getByRole("heading", { level: 1, name: "Web" })).toBeInTheDocument();
+    });
+  }
+
+  it.each(hostIpCases)("repairs a $entity address whose family and primary field no longer agree", async c => {
+    const row = await openHostIpRow(c, "other-primary", true, "ip-1");
+    fireEvent.change(row.getByRole("textbox", { name: "Address" }), { target: { value: c.moved } });
+    const wrongSlot = c.other === "primaryIp6Id" ? "IPv6" : "IPv4";
+    const clear = row.getByRole("button", { name: `Remove as primary ${wrongSlot}` });
+    expect(clear).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(clear);
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(2);
+    expect(apiMocks.updateResource).toHaveBeenNthCalledWith(1, c.entity, "host", expect.objectContaining({ [c.other]: null }));
+    expect(apiMocks.updateResource.mock.calls[0]?.[2]).not.toHaveProperty(c.field);
+    expect(apiMocks.updateResource).toHaveBeenNthCalledWith(2, "IP Addresses", "ip-1", expect.objectContaining({ prefix: c.moved }));
+  });
+
+  it.each(hostIpCases)("preserves the valid $entity field when both primary fields reference the same row", async c => {
+    const row = await openHostIpRow(c, "ip-1", false, "ip-1");
+    fireEvent.click(row.getByRole("button", { name: /^Remove as primary IPv[46]$/ }));
+    expect(row.getByRole("button", { name: "Remove as primary IP" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateResource).toHaveBeenCalledWith(c.entity, "host", expect.objectContaining({ [c.other]: null }));
+    expect(apiMocks.updateResource.mock.calls[0]?.[2]).not.toHaveProperty(c.field);
+  });
+
+  it.each(hostIpCases)("requires saving the edited $entity address before selecting it as primary", async c => {
+    const row = await openHostIpRow(c, null, true);
+    fireEvent.change(row.getByRole("textbox", { name: "Address" }), { target: { value: c.moved } });
+    expect(row.getByRole("button", { name: "Save the address before making it primary" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(1);
+    expect(apiMocks.updateResource).toHaveBeenCalledWith("IP Addresses", "ip-1", expect.objectContaining({ prefix: c.moved }));
+  });
+
+  it.each(hostIpCases)("unassigns the old $entity family before writing the edited address", async c => {
+    const row = await openHostIpRow(c, "ip-1", true);
+    fireEvent.change(row.getByRole("textbox", { name: "Address" }), { target: { value: c.moved } });
+    fireEvent.click(row.getByRole("button", { name: "Remove as primary IP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("connections-probe")).toBeInTheDocument();
+    expect(apiMocks.updateResource).toHaveBeenCalledTimes(2);
+    expect(apiMocks.updateResource).toHaveBeenNthCalledWith(1, c.entity, "host", expect.objectContaining({ [c.field]: null }));
+    expect(apiMocks.updateResource.mock.calls[0]?.[2]).not.toHaveProperty(c.other);
+    expect(apiMocks.updateResource).toHaveBeenNthCalledWith(2, "IP Addresses", "ip-1", expect.objectContaining({ prefix: c.moved }));
+  });
+
   it.each(["Devices", "Virtual Machines", "Sites"])("refreshes cached target variants only after a successful %s update", async entity => {
     let targetName = "Old target";
     apiMocks.getResource.mockResolvedValue({ id: "target-1", name: "Old target", siteId: "site-fixture" });
@@ -417,7 +579,7 @@ describe("EntityResourceEditorPage", () => {
     // Back triggers the discard confirmation while dirty.
     fireEvent.click(screen.getByRole("button", { name: /back to list/i }));
     const alert = await screen.findByRole("alertdialog");
-    fireEvent.click(within(alert).getByRole("button", { name: /discard/i }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Leave without saving" }));
     expect(await screen.findByText("list-probe")).toBeInTheDocument();
   });
 
@@ -550,7 +712,7 @@ describe("EntityResourceEditorPage", () => {
     // The breadcrumb leaves the root, so it stays guarded too.
     fireEvent.click(screen.getByRole("button", { name: "Site" }));
     const alert = await screen.findByRole("alertdialog");
-    fireEvent.click(within(alert).getByRole("button", { name: /discard/i }));
+    fireEvent.click(within(alert).getByRole("button", { name: "Leave without saving" }));
     expect(await screen.findByText("list-probe")).toBeInTheDocument();
   });
 });

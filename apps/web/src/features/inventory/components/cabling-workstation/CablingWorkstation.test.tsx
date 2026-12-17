@@ -86,12 +86,23 @@ describe("CablingWorkstation", () => {
     });
   });
 
-  it("shows the explicit start state before a query or filter", () => {
+  it("shows one start state, no count and no refresh before a query or filter", () => {
     renderWithClient(<><PageChrome title="Cabling Workstation" /><CablingWorkstation /></>);
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.getByRole("heading", { level: 1, name: "Cabling Workstation" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { level: 2, name: "Cabling Workstation" })).not.toBeInTheDocument();
-    expect(screen.getByText("Search cabling endpoints")).toBeInTheDocument();
+    // One state, not three empty columns with repeating prompts.
+    expect(screen.getAllByText("Search cabling endpoints")).toHaveLength(1);
+    expect(screen.queryByText("Endpoint Finder")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ordered Trace")).not.toBeInTheDocument();
+    expect(screen.queryByText("Inspector")).not.toBeInTheDocument();
+    // No invented zero count and no request to repeat before one exists.
+    expect(screen.queryByText(/0 endpoints/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Inspect" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Open cable list/i })).toBeInTheDocument();
     expect(apiMocks.listCablingEndpoints).not.toHaveBeenCalled();
   });
 
@@ -119,7 +130,7 @@ describe("CablingWorkstation", () => {
   it("navigates open actions through the router", async () => {
     const view = renderWithClient(<CablingWorkstation />);
 
-    fireEvent.click(screen.getByRole("button", { name: /Open cable/i }));
+    fireEvent.click(screen.getByRole("link", { name: /Open cable/i }));
     expect(view.getLocation()).toBe("/inventory/resources?entity=Cables");
 
     fireEvent.change(screen.getByPlaceholderText("Search device, endpoint, cable, circuit..."), {
@@ -127,12 +138,16 @@ describe("CablingWorkstation", () => {
     });
 
     await waitFor(() => expect(apiMocks.traceCablingEndpoint).toHaveBeenCalled());
-    fireEvent.click(screen.getByRole("button", { name: "pdu-a" }));
+    fireEvent.click(screen.getByRole("link", { name: "pdu-a" }));
     expect(view.getLocation()).toBe("/inventory/resources/Devices/pdu-1/edit");
   });
 
   it("exposes find/trace as real tabpanels and the mobile inspector as a dialog action outside the tablist", async () => {
     renderWithClient(<CablingWorkstation />);
+    fireEvent.change(screen.getByPlaceholderText("Search device, endpoint, cable, circuit..."), {
+      target: { value: "pdu" },
+    });
+    expect(await screen.findAllByText("pdu-a · outlet 08")).not.toHaveLength(0);
 
     const panelOf = (name: string) => {
       const trigger = screen.getByRole("tab", { name });
@@ -229,13 +244,12 @@ describe("CablingWorkstation", () => {
     expect(within(cableField).getByText("Name unavailable")).toBeInTheDocument();
 
     await waitFor(() => expect(apiMocks.traceCablingEndpoint).toHaveBeenCalled());
-    const [segment] = await screen.findAllByRole("listitem");
-    if (!segment) throw new Error("trace segment missing");
+    const segment = await within(screen.getByRole("tabpanel", { name: "Trace" })).findByRole("listitem");
     expect(within(segment).getByText("pdu-a · port 1")).toBeInTheDocument();
     expect(within(segment).getByText("Name unavailable")).toBeInTheDocument();
 
     // The related action keeps its structural target and a non-empty name.
-    fireEvent.click(screen.getByRole("button", { name: "Name unavailable" }));
+    fireEvent.click(screen.getByRole("link", { name: "Name unavailable" }));
     expect(view.getLocation()).toBe("/inventory/resources/Devices/pdu-2/edit");
   });
 
@@ -264,6 +278,60 @@ describe("CablingWorkstation", () => {
     if (!parentField) throw new Error("inspector parent field missing");
     expect(within(parentField).getByText("—")).toBeInTheDocument();
     expect(screen.getByText("No related links")).toBeInTheDocument();
+  });
+
+  it("applies a structured filter and resets search, filter and problems", async () => {
+    renderWithClient(<CablingWorkstation />);
+    const search = screen.getByPlaceholderText("Search device, endpoint, cable, circuit...");
+    fireEvent.change(search, { target: { value: "pdu" } });
+    await waitFor(() => expect(apiMocks.listCablingEndpoints).toHaveBeenCalledWith(expect.objectContaining({ query: "pdu" })));
+
+    fireEvent.click(screen.getByRole("combobox", { name: "All endpoint kinds" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Power outlet" }));
+    await waitFor(() => expect(apiMocks.listCablingEndpoints).toHaveBeenLastCalledWith(expect.objectContaining({ endpoint_kind: ["power-outlet"] })));
+
+    const issues = screen.getByRole("checkbox");
+    fireEvent.click(issues);
+    expect(issues).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(search).toHaveValue("");
+    expect(issues).not.toBeChecked();
+    expect(screen.getByRole("combobox", { name: "All endpoint kinds" })).toHaveTextContent("All endpoint kinds");
+  });
+
+  it("replaces empty results with one state and returns the search field on reset", async () => {
+    apiMocks.listCablingEndpoints.mockResolvedValue({ items: [], total: 0, limit: 50, offset: 0 });
+    renderWithClient(<CablingWorkstation />);
+    const search = screen.getByPlaceholderText("Search device, endpoint, cable, circuit...");
+    fireEvent.change(search, { target: { value: "pdu" } });
+
+    expect(await screen.findByText("No endpoints found")).toBeInTheDocument();
+    expect(screen.queryByText("Endpoint Finder")).not.toBeInTheDocument();
+    expect(screen.queryByText("Ordered Trace")).not.toBeInTheDocument();
+    expect(screen.queryByText("Inspector")).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 endpoints")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    expect(screen.getByText("Search cabling endpoints")).toBeInTheDocument();
+    expect(apiMocks.listCablingEndpoints).toHaveBeenCalledTimes(1);
+  });
+
+  it("retries the trace without losing the selection or issuing another search", async () => {
+    apiMocks.traceCablingEndpoint.mockRejectedValueOnce(new Error("Trace failed"));
+    renderWithClient(<CablingWorkstation />);
+    const search = screen.getByPlaceholderText("Search device, endpoint, cable, circuit...");
+    fireEvent.change(search, { target: { value: "pdu" } });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText("1 endpoint")).toBeVisible();
+    fireEvent.click(retry);
+    expect(await screen.findByText("Unsupported endpoint")).toBeVisible();
+    expect(search).toHaveFocus();
+    expect(apiMocks.listCablingEndpoints).toHaveBeenCalledOnce();
+    expect(apiMocks.traceCablingEndpoint).toHaveBeenCalledTimes(2);
   });
 
   it("renders readable names without the unavailable fallback", async () => {

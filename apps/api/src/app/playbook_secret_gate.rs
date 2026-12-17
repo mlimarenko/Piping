@@ -27,7 +27,7 @@ use crate::contexts::playbooks::application::{
 use crate::api::event_object_visibility::{EventObjectVisibility, EventSourceImages};
 use crate::contexts::event_rules::{RULE_WRITE_ACTIONS, SourceEvent};
 use crate::contexts::playbooks::application::playbook_service::EventRunLaunch;
-use crate::contexts::playbooks::domain::{InventorySelection, LaunchSpec};
+use crate::contexts::playbooks::domain::{LaunchInventory, LaunchSpec};
 use piping_inventory_domain::access_control::application::OwnedStatusAuthority;
 use piping_inventory_domain::access_control::domain::{
     Action, Policy, PolicyDecision, Principal, ResourceId, ResourceType, ServicePrincipalId,
@@ -481,6 +481,9 @@ pub(crate) async fn resolve_runtime_secret_env(
     if declared.is_empty() {
         return Ok(BTreeMap::new());
     }
+    let template_id = spec.template_id.ok_or_else(|| {
+        AppError::Forbidden("A template-less launch cannot resolve runtime secrets".into())
+    })?;
 
     let mut tx = begin_snapshot_read(pool).await?;
     let authority =
@@ -489,7 +492,7 @@ pub(crate) async fn resolve_runtime_secret_env(
         .list_usage_bindings_for_consumer_in_transaction(
             &mut tx,
             JOB_TEMPLATE_RUNTIME_ENV_CONSUMER_TYPE,
-            spec.template_id,
+            template_id,
         )
         .await?;
     let mut applicable: HashSet<_> = declared.iter().map(|&(_, id, _)| id).collect();
@@ -517,9 +520,10 @@ pub(crate) async fn resolve_runtime_secret_env(
                 "secret access revoked for the run initiator (env {env_name})"
             )));
         }
-        if !template_bindings.iter().any(|binding| {
-            runtime_env_binding_matches(binding, spec.template_id, env_name, secret_id)
-        }) {
+        if !template_bindings
+            .iter()
+            .any(|binding| runtime_env_binding_matches(binding, template_id, env_name, secret_id))
+        {
             return Err(AppError::Forbidden(format!(
                 "runtime secret binding for env `{env_name}` was revoked or retargeted"
             )));
@@ -790,6 +794,166 @@ impl PlaybookLaunchAuthorizer for PlaybookLaunchGate {
         .await
     }
 
+    async fn authorize_launch_read(
+        &self,
+        context: &RequestContext,
+        resource: ResourceType,
+        id: Uuid,
+    ) -> Result<(), AppError> {
+        require_launch_action(
+            &self.access_control,
+            &Principal::user(context.require_authenticated_user_id()?),
+            Some(context),
+            Action::Read,
+            resource,
+            &id.to_string(),
+            None,
+        )
+        .await
+    }
+
+    async fn authorize_launch_target_reads(
+        &self,
+        context: &RequestContext,
+        target_ids: &[Uuid],
+    ) -> Result<(), AppError> {
+        let principal = Principal::user(context.require_authenticated_user_id()?);
+        let facets = resolve_connection_target_authorization_facets(&self.pool, target_ids).await?;
+        for id in target_ids {
+            let target = facets.get(id).ok_or_else(|| {
+                AppError::Forbidden("Selected connection target is unavailable".into())
+            })?;
+            let result = require_launch_target_read(
+                &self.access_control,
+                &principal,
+                Some(context),
+                *id,
+                target,
+            )
+            .await;
+            match result {
+                Err(AppError::Forbidden(_)) => {
+                    return Err(AppError::Forbidden(
+                        "Selected connection target is unavailable".into(),
+                    ));
+                }
+                result => result?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn authorize_outbound_runner(
+        &self,
+        principal: &Principal,
+        context: &RequestContext,
+        runner_id: Uuid,
+    ) -> Result<(), AppError> {
+        require_launch_action(
+            &self.access_control,
+            principal,
+            Some(context),
+            Action::ExecuteNative,
+            ResourceType::SiteRunner,
+            &runner_id.to_string(),
+            None,
+        )
+        .await
+    }
+
+    async fn authorize_outbound_runner_for_principal(
+        &self,
+        principal: &Principal,
+        request_context: Option<&RequestContext>,
+        runner_id: Uuid,
+    ) -> Result<(), AppError> {
+        require_launch_action(
+            &self.access_control,
+            principal,
+            request_context,
+            Action::ExecuteNative,
+            ResourceType::SiteRunner,
+            &runner_id.to_string(),
+            None,
+        )
+        .await
+    }
+
+    async fn filter_managed_launch_targets(
+        &self,
+        context: &RequestContext,
+        target_ids: &[Uuid],
+    ) -> Result<Vec<Uuid>, AppError> {
+        let policies = self
+            .access_control
+            .resolve_policies_for_request(context)
+            .await?;
+        let facets = resolve_connection_target_authorization_facets(&self.pool, target_ids).await?;
+        let mut eligible = Vec::new();
+        for id in target_ids {
+            let Some(target) = facets.get(id) else {
+                continue;
+            };
+            let resource_id = format!("connection_target:{id}");
+            let read_attributes =
+                crate::api::connection_authz_attributes::connection_target_authz_attributes(
+                    target, None,
+                );
+            if !launch_action_allowed_with_policies(
+                &policies,
+                context,
+                &Action::Read,
+                &ResourceType::ConnectionTarget,
+                &resource_id,
+                Some(&read_attributes),
+            )? {
+                continue;
+            }
+            let attributes =
+                crate::api::connection_authz_attributes::connection_target_authz_attributes(
+                    target,
+                    Some("ssh"),
+                );
+            let mut allowed = true;
+            for action in [Action::Connect, Action::DelegateCredentials] {
+                if !launch_action_allowed_with_policies(
+                    &policies,
+                    context,
+                    &action,
+                    &ResourceType::ConnectionTarget,
+                    &resource_id,
+                    Some(&attributes),
+                )? {
+                    allowed = false;
+                    break;
+                }
+            }
+            if allowed {
+                eligible.push(*id);
+            }
+        }
+        Ok(eligible)
+    }
+
+    async fn authorize_project_launch(
+        &self,
+        principal: &Principal,
+        context: Option<&RequestContext>,
+        project_id: Uuid,
+        revision_id: Uuid,
+        environment_id: Uuid,
+    ) -> Result<(), AppError> {
+        authorize_project_launch_actions(
+            &self.access_control,
+            principal,
+            context,
+            project_id,
+            revision_id,
+            environment_id,
+        )
+        .await
+    }
+
     async fn authorize_launch(
         &self,
         principal: &Principal,
@@ -806,7 +970,7 @@ impl PlaybookLaunchAuthorizer for PlaybookLaunchGate {
         )
         .await?;
         let ssh_record_contexts = match &spec.inventory {
-            InventorySelection::Native {
+            LaunchInventory::Native {
                 ssh_record_id: Some(record_id),
                 ..
             } => {
@@ -855,11 +1019,10 @@ fn service_principal_resource(id: Uuid) -> ResourceId {
 /// Authorize one prepared launch spec and return its secret snapshot.
 ///
 /// The snapshot records `ENV -> {secret_id, key}` from the spec's UUID references,
-/// never a mutable named-key alias. Delegation is explicit: every project launch
-/// requires `ExecuteNative` on the job template (controller-side execution is
-/// possible even with a managed inventory), managed targets additionally require
-/// `Connect` and `DelegateCredentials` on each connection target, and record-backed
-/// native/SCM transport requires `DelegateCredentials` on its config context.
+/// never a mutable named-key alias. A template launch requires its execution
+/// grants; a one-off launch uses the project and has no runtime env bindings.
+/// Both require `Connect` and `DelegateCredentials` on each managed target.
+/// The one-off launch also requires `Read` on each explicit target.
 pub(crate) async fn authorize_prepared_launch(
     pool: &PgPool,
     access_control: &AccessControlServiceType,
@@ -868,7 +1031,18 @@ pub(crate) async fn authorize_prepared_launch(
     request_context: Option<&RequestContext>,
     spec: &LaunchSpec,
 ) -> Result<Option<Value>, AppError> {
+    // A one-off launch has no saved template binding for a runtime secret, so
+    // the shared admission and dispatch gate refuses the reference outright.
+    if spec.template_id.is_none() && !spec.options.secret_refs.is_empty() {
+        return Err(AppError::Validation(
+            "A template-less launch cannot declare runtime secret references".into(),
+        ));
+    }
+    spec.validate_anchor()?;
     authorize_delegation(pool, access_control, principal, request_context, spec).await?;
+    let Some(template_id) = spec.template_id else {
+        return Ok(None);
+    };
 
     let mut resolved = Vec::with_capacity(spec.options.secret_refs.len());
     for (env_name, secret_id) in &spec.options.secret_refs {
@@ -886,7 +1060,7 @@ pub(crate) async fn authorize_prepared_launch(
         let binding = secrets
             .get_usage_binding(
                 JOB_TEMPLATE_RUNTIME_ENV_CONSUMER_TYPE,
-                spec.template_id,
+                template_id,
                 env_name,
             )
             .await?;
@@ -895,7 +1069,7 @@ pub(crate) async fn authorize_prepared_launch(
                 "runtime secret binding for env `{env_name}` was removed from the job template"
             )));
         };
-        if !runtime_env_binding_matches(&binding, spec.template_id, env_name, *secret_id) {
+        if !runtime_env_binding_matches(&binding, template_id, env_name, *secret_id) {
             return Err(AppError::Forbidden(format!(
                 "runtime secret binding for env `{env_name}` was revoked or retargeted"
             )));
@@ -959,10 +1133,25 @@ async fn authorize_delegation(
     request_context: Option<&RequestContext>,
     spec: &LaunchSpec,
 ) -> Result<(), AppError> {
-    authorize_template_actions(access_control, principal, request_context, spec.template_id)
-        .await?;
+    match spec.template_id {
+        Some(template_id) => {
+            authorize_template_actions(access_control, principal, request_context, template_id)
+                .await?
+        }
+        None => {
+            authorize_project_launch_actions(
+                access_control,
+                principal,
+                request_context,
+                spec.project_id,
+                spec.revision_id,
+                spec.execution_environment_id,
+            )
+            .await?
+        }
+    }
     match &spec.inventory {
-        InventorySelection::Native { ssh_record_id, .. } => {
+        LaunchInventory::Native { ssh_record_id, .. } => {
             if matches!(principal, Principal::ServicePrincipal(_)) && !spec.targets.is_empty() {
                 return Err(AppError::Forbidden(
                     "Native service-principal launches cannot carry managed run targets".into(),
@@ -982,17 +1171,25 @@ async fn authorize_delegation(
                 .await?;
             }
         }
-        InventorySelection::Managed { target_set_id } => {
-            require_launch_action(
-                access_control,
-                principal,
-                request_context,
-                Action::Read,
-                ResourceType::PlaybookTargetSet,
-                &target_set_id.to_string(),
-                None,
-            )
-            .await?;
+        LaunchInventory::Managed { target_set_id } => {
+            // A saved target set is read-checked; the one-off explicit
+            // selection has no saved set and is addressed by its own targets.
+            if let Some(target_set_id) = target_set_id {
+                require_launch_action(
+                    access_control,
+                    principal,
+                    request_context,
+                    Action::Read,
+                    ResourceType::PlaybookTargetSet,
+                    &target_set_id.to_string(),
+                    None,
+                )
+                .await?;
+            } else if spec.template_id.is_some() {
+                return Err(AppError::Validation(
+                    "A template launch requires its saved target set".to_string(),
+                ));
+            }
             if spec.targets.is_empty() {
                 return Err(AppError::Validation(
                     "Managed launch has no fixed targets".to_string(),
@@ -1014,6 +1211,16 @@ async fn authorize_delegation(
         let target_facets = facets.get(&target_id).ok_or_else(|| {
             AppError::NotFound("Launch connection target no longer exists".into())
         })?;
+        if spec.template_id.is_none() {
+            require_launch_target_read(
+                access_control,
+                principal,
+                request_context,
+                target_id,
+                target_facets,
+            )
+            .await?;
+        }
         authorize_managed_target(
             access_control,
             principal,
@@ -1027,6 +1234,49 @@ async fn authorize_delegation(
 }
 
 const TEMPLATE_LAUNCH_ACTIONS: [Action; 2] = [Action::Execute, Action::ExecuteNative];
+
+/// The one-off project launch addresses the exact project, revision and
+/// execution environment it may read, and needs native execution on the
+/// project. The live execution principal and its PAT ceiling answer every leg.
+async fn authorize_project_launch_actions(
+    access_control: &AccessControlServiceType,
+    principal: &Principal,
+    request_context: Option<&RequestContext>,
+    project_id: Uuid,
+    revision_id: Uuid,
+    environment_id: Uuid,
+) -> Result<(), AppError> {
+    for (action, resource_type, id) in [
+        (Action::Read, ResourceType::PlaybookProject, project_id),
+        (
+            Action::Read,
+            ResourceType::PlaybookProjectRevision,
+            revision_id,
+        ),
+        (
+            Action::Read,
+            ResourceType::PlaybookExecutionEnvironment,
+            environment_id,
+        ),
+        (
+            Action::ExecuteNative,
+            ResourceType::PlaybookProject,
+            project_id,
+        ),
+    ] {
+        require_launch_action(
+            access_control,
+            principal,
+            request_context,
+            action,
+            resource_type,
+            &id.to_string(),
+            None,
+        )
+        .await?;
+    }
+    Ok(())
+}
 
 async fn authorize_template_actions(
     access_control: &AccessControlServiceType,
@@ -1051,6 +1301,29 @@ async fn authorize_template_actions(
 }
 
 /// The same target actions, attributes and PAT ceiling apply to precheck and launch.
+async fn require_launch_target_read(
+    access_control: &AccessControlServiceType,
+    principal: &Principal,
+    request_context: Option<&RequestContext>,
+    target_id: Uuid,
+    facets: &ConnectionTargetAuthorizationFacets,
+) -> Result<(), AppError> {
+    require_launch_action(
+        access_control,
+        principal,
+        request_context,
+        Action::Read,
+        ResourceType::ConnectionTarget,
+        &format!("connection_target:{target_id}"),
+        Some(
+            crate::api::connection_authz_attributes::connection_target_authz_attributes(
+                facets, None,
+            ),
+        ),
+    )
+    .await
+}
+
 pub(crate) async fn authorize_managed_target(
     access_control: &AccessControlServiceType,
     principal: &Principal,
@@ -1196,6 +1469,28 @@ fn token_ceiling_denied(
         action.as_str(),
         resource_type.as_str()
     ))
+}
+
+fn launch_action_allowed_with_policies(
+    policies: &[Policy],
+    request_context: &RequestContext,
+    action: &Action,
+    resource_type: &ResourceType,
+    resource_id: &str,
+    attributes: Option<&HashMap<String, Value>>,
+) -> Result<bool, AppError> {
+    if !request_context_action_allowed(request_context, action, resource_type, resource_id) {
+        return Ok(false);
+    }
+    let metadata = AccessControlServiceType::check_access_with_resolved_policies(
+        policies,
+        request_context,
+        action.clone(),
+        resource_type.clone(),
+        Some(resource_id),
+        attributes,
+    )?;
+    Ok(metadata.decision == PolicyDecision::Allow)
 }
 
 async fn require_launch_action(
@@ -1362,7 +1657,7 @@ mod tests {
         };
         let spec = LaunchSpec {
             catalog_capability: None,
-            template_id: template,
+            template_id: Some(template),
             project_id: Uuid::now_v7(),
             revision_id: Uuid::now_v7(),
             tree_sha256: "0".repeat(64),
@@ -1371,7 +1666,7 @@ mod tests {
             image_digest: format!("sha256:{}", "0".repeat(64)),
             workdir: ".".into(),
             playbook_paths: vec!["site.yml".into()],
-            inventory: InventorySelection::Native {
+            inventory: LaunchInventory::Native {
                 sources: vec!["inventory.yml".into()],
                 ssh_record_id: None,
             },
@@ -1385,6 +1680,7 @@ mod tests {
                 timeout_seconds: 60,
             },
             targets: Vec::new(),
+            outbound_recipient: None,
         };
         let declared = [("RUNTIME_VALUE", secret, key.as_str())];
         let resolve = |spec| {

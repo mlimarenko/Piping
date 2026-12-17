@@ -1,10 +1,7 @@
 import type { ReactNode } from "react";
-import { Layers } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
 import { cn } from "@/shared/lib/utils";
-import PermissionGroupGrid, {
-  type PermissionGroup,
-  type PermissionGroupState,
-} from "@/shared/ui-shared/PermissionGroupGrid";
+import PermissionGroupGrid, { type PermissionGroup } from "@/shared/ui-shared/PermissionGroupGrid";
 import { TogglePill } from "@/shared/ui-shared/TogglePill";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 
@@ -39,12 +36,13 @@ export interface PermissionPickerProps {
   onToggleBundle?: (bundle: PermissionBundle) => void;
 
   /** Optional in-section search field above the grid. */
+  searchId?: string;
   searchValue?: string;
   onSearchChange?: (value: string) => void;
   searchPlaceholder?: string;
 
   /** Per-group bulk affordances (Read/Manage, select-section/only…). */
-  renderGroupActions?: (group: PermissionGroup, state: PermissionGroupState) => ReactNode;
+  renderGroupActions?: (group: PermissionGroup) => ReactNode;
   emptyLabel: string;
   monoItems?: boolean;
 
@@ -76,6 +74,7 @@ const PermissionPicker = ({
   bundlesLabel,
   isBundleActive,
   onToggleBundle,
+  searchId,
   searchValue,
   onSearchChange,
   searchPlaceholder,
@@ -87,7 +86,7 @@ const PermissionPicker = ({
   groupClassName,
   itemGridClassName,
 }: PermissionPickerProps) => (
-   <div className={cn("flex min-w-0 flex-col gap-4", className)}>
+  <div data-slot="permission-picker" className={cn("flex min-w-0 flex-col gap-4", className)}>
     <div className="flex flex-wrap items-center gap-2">
       <span
         className={cn(
@@ -97,16 +96,22 @@ const PermissionPicker = ({
       >
         {countLabel}
       </span>
-      <div className="ml-auto flex items-center gap-1.5">
+      <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">
         {toolbarActions}
         {hasSelection && onClearAll && (
-          <button
+          <Button
             type="button"
-            onClick={onClearAll}
-            className="min-h-8 rounded-md px-2 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            variant="ghost"
+            size="sm"
+            onClick={event => {
+              const root = event.currentTarget.closest('[data-slot="permission-picker"]');
+              root?.querySelector<HTMLButtonElement>('button:not(:disabled, [data-clear-selection])')?.focus();
+              onClearAll();
+            }}
+            data-clear-selection=""
           >
             {clearAllLabel}
-          </button>
+          </Button>
         )}
       </div>
     </div>
@@ -114,17 +119,13 @@ const PermissionPicker = ({
     {bundles && bundles.length > 0 && (
       <div className="space-y-2">
         {bundlesLabel && (
-          <div className="flex items-center gap-1.5">
-            <Layers className="h-3 w-3 text-muted-foreground" />
-            <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              {bundlesLabel}
-            </p>
-          </div>
+          <p className="text-sm font-medium">{bundlesLabel}</p>
         )}
         <div className="flex flex-wrap gap-1.5">
           {bundles.map((bundle) => (
             <TogglePill
               key={bundle.id}
+              shape="md"
               active={isBundleActive ? isBundleActive(bundle) : false}
               onClick={() => onToggleBundle?.(bundle)}
               showCheck
@@ -139,6 +140,7 @@ const PermissionPicker = ({
 
     {onSearchChange && (
       <SearchInput
+        id={searchId}
         value={searchValue ?? ""}
         onValueChange={onSearchChange}
         placeholder={searchPlaceholder}

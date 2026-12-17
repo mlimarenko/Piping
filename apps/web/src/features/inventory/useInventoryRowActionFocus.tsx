@@ -7,7 +7,7 @@ export function useInventoryRowActionFocus() {
   const restoreFocus = useCallback(() => {
     const target = invoker.current?.isConnected ? invoker.current
       : triggers.current.values().next().value
-        ?? document.querySelector<HTMLButtonElement>('[data-slot="page-actions"] button:not([disabled])');
+        ?? document.querySelector<HTMLButtonElement>('[data-page-actions] button:not([disabled])');
     target?.focus();
   }, []);
   useEffect(() => {

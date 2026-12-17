@@ -1,4 +1,4 @@
-import { fireEvent, render as rtlRender, screen } from "@testing-library/react";
+import { fireEvent, render as rtlRender, screen, waitFor } from "@testing-library/react";
 import type { ReactElement } from "react";
 import "@/shared/i18n";
 import { vi } from "vitest";
@@ -19,6 +19,9 @@ describe("ConnectionTreeEditor", () => {
   it("seeds a custom hierarchy from actual auto order", () => {
     const onChange = vi.fn();
     render(<ConnectionTreeEditor value={DEFAULT_TREE_CONFIG} onChange={onChange} autoOrder={["site", "role"]} />);
+    expect(screen.getByRole("button", { name: /auto/i })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("Tenant")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Move down" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /custom/i }));
     expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_TREE_CONFIG, mode: "custom", order: ["site", "role"] });
   });
@@ -27,6 +30,21 @@ describe("ConnectionTreeEditor", () => {
     render(<ConnectionTreeEditor value={DEFAULT_TREE_CONFIG} onChange={onChange} autoOrder={[]} />);
     fireEvent.click(screen.getByRole("button", { name: /custom/i }));
     expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_TREE_CONFIG, mode: "custom", order: [] });
+  });
+  it("names the add-level combobox and restores focus after selecting or cancelling", async () => {
+    const onChange = vi.fn();
+    render(<ConnectionTreeEditor value={{ ...DEFAULT_TREE_CONFIG, mode: "custom" }} onChange={onChange} />);
+    const select = screen.getByRole("combobox", { name: "Add level…" });
+    expect(select).toBeEnabled();
+
+    fireEvent.click(select);
+    fireEvent.click(await screen.findByRole("option", { name: "Region" }));
+    expect(onChange).toHaveBeenCalledWith({ ...DEFAULT_TREE_CONFIG, mode: "custom", order: [...DEFAULT_TREE_CONFIG.order, "region"] });
+    await waitFor(() => expect(select).toHaveFocus());
+
+    fireEvent.click(select);
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(select).toHaveFocus());
   });
   it("disables all tree controls when disabled", () => {
     const onChange = vi.fn();

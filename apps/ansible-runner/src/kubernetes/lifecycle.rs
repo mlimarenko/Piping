@@ -227,9 +227,19 @@ pub(crate) struct Kubernetes {
     pool: String,
     service_account: String,
     runtime_dir: PathBuf,
-    kubeconfig: PathBuf,
+    kubeconfig: Option<PathBuf>,
     cluster_env: BTreeMap<String, OsString>,
     contract: PoolContract,
+}
+
+fn configured_kubeconfig(value: Option<OsString>) -> anyhow::Result<Option<PathBuf>> {
+    let Some(path) = value.map(PathBuf::from) else {
+        return Ok(None);
+    };
+    if !path.is_absolute() {
+        bail!("Kubernetes configuration path must be absolute");
+    }
+    Ok(Some(path))
 }
 
 impl Kubernetes {
@@ -252,12 +262,7 @@ impl Kubernetes {
                 .context("missing PIPING_SANDBOX_KUBERNETES_POOL_CONTRACT")?,
         );
         let contract = PoolContract::load(&contract_path, &pool)?;
-        let kubeconfig = std::env::var_os("PIPING_SANDBOX_KUBECONFIG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/dev/null"));
-        if !kubeconfig.is_absolute() {
-            bail!("Kubernetes configuration path must be absolute");
-        }
+        let kubeconfig = configured_kubeconfig(std::env::var_os("PIPING_SANDBOX_KUBECONFIG"))?;
         // Only these client-go discovery variables reach kubectl. No process
         // environment, proxy setting or backend credential reaches the job Pod.
         let cluster_env = ["KUBERNETES_SERVICE_HOST", "KUBERNETES_SERVICE_PORT"]
@@ -298,12 +303,14 @@ impl Kubernetes {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.runtime_dir)
-            .env("KUBECONFIG", &self.kubeconfig)
             .envs(&self.cluster_env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(kubeconfig) = &self.kubeconfig {
+            command.env("KUBECONFIG", kubeconfig);
+        }
         command
     }
 
@@ -459,9 +466,16 @@ impl Kubernetes {
         Ok(Some(object))
     }
 
-    pub(crate) async fn start(&self, name: &str) -> anyhow::Result<()> {
+    pub(crate) async fn start(
+        &self,
+        name: &str,
+        gate: impl FnOnce() -> bool + Send,
+    ) -> anyhow::Result<()> {
         if self.owned("job", name).await?.is_none() {
             bail!("Kubernetes job no longer exists");
+        }
+        if !gate() {
+            bail!("sandbox start was not authorized");
         }
         self.call(
             vec![
@@ -892,7 +906,7 @@ mod tests {
             pool: "piping-app-sandbox".into(),
             service_account: "ansible-job".into(),
             runtime_dir: PathBuf::from("/run/piping"),
-            kubeconfig: PathBuf::from("/dev/null"),
+            kubeconfig: Some(PathBuf::from("/dev/null")),
             cluster_env: BTreeMap::new(),
             contract: PoolContract {
                 pool: "piping-app-sandbox".into(),
@@ -902,6 +916,39 @@ mod tests {
                 native_acceptance_sha256: ACCEPTANCE.into(),
             },
         }
+    }
+
+    #[test]
+    fn kubeconfig_is_only_set_when_explicitly_configured() {
+        use std::ffi::OsStr;
+
+        let mut adapter = pool_adapter(None);
+        adapter.kubeconfig = None;
+        let command = adapter.command(&["get".into(), "pods".into()]);
+        let envs: BTreeMap<_, _> = command.as_std().get_envs().collect();
+        assert!(!envs.contains_key(OsStr::new("KUBECONFIG")));
+
+        adapter.kubeconfig = Some(PathBuf::from("/run/piping/kubeconfig"));
+        let command = adapter.command(&["get".into(), "pods".into()]);
+        let envs: BTreeMap<_, _> = command.as_std().get_envs().collect();
+        assert_eq!(
+            envs.get(OsStr::new("KUBECONFIG")).copied(),
+            Some(Some(OsStr::new("/run/piping/kubeconfig")))
+        );
+    }
+
+    #[test]
+    fn configured_kubeconfig_requires_an_absolute_path() {
+        assert!(
+            configured_kubeconfig(None)
+                .expect("in-cluster identity")
+                .is_none()
+        );
+        assert!(configured_kubeconfig(Some(OsString::from("kubeconfig"))).is_err());
+        assert_eq!(
+            configured_kubeconfig(Some(OsString::from("/run/piping/kubeconfig"))).expect("pinned"),
+            Some(PathBuf::from("/run/piping/kubeconfig"))
+        );
     }
 
     fn sandbox_spec() -> SandboxSpec {

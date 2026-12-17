@@ -1,8 +1,10 @@
 import { useEffect } from "react";
-import { useNavigate, useSearchParams } from "react-router";
+import { Link, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { Loader2, AlertCircle } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
+import PageState from "@/shared/ui-shared/PageState";
+import StandalonePage from "@/shared/ui-shared/StandalonePage";
 import { authErrorMessageFromCode } from "@/features/auth/errors";
 
 const AuthRedirect = () => {
@@ -22,35 +24,26 @@ const AuthRedirect = () => {
     return () => clearTimeout(timer);
   }, [errorCode, navigate]);
 
-  const handleBackToLogin = () => {
-    const params = new URLSearchParams();
-    if (errorCode) params.set("error", errorCode);
-    const query = params.toString();
-    void navigate(query ? `/auth/login?${query}` : "/auth/login");
-  };
-
   if (error) {
+    const loginSearch = errorCode ? `?${new URLSearchParams({ error: errorCode })}` : "";
     return (
-      <main className="flex min-h-[var(--app-vh)] items-center justify-center p-4">
-        <div className="flex w-full max-w-sm flex-col items-center gap-4 rounded-xl border border-border bg-card p-6 text-center shadow-md">
-          <AlertCircle className="size-8 text-destructive" aria-hidden="true" />
-          <h1 className="text-xl font-semibold tracking-tight">{t("auth.signInFailed")}</h1>
-          <p role="alert" className="text-sm text-foreground">{error}</p>
-          <Button onClick={handleBackToLogin}>
-            {t("auth.backToLogin")}
-          </Button>
-        </div>
-      </main>
+      <StandalonePage aria-labelledby="auth-redirect-title">
+        <h1 id="auth-redirect-title" className="flex items-start gap-2 text-2xl font-semibold leading-8">
+          <AlertCircle className="mt-1.5 size-5 shrink-0 text-destructive" aria-hidden="true" />
+          {t("auth.signInFailed")}
+        </h1>
+        <p role="alert" className="text-sm text-muted-foreground">{error}</p>
+        <Button asChild className="self-start">
+          <Link to={`/auth/login${loginSearch}`}>{t("auth.backToLogin")}</Link>
+        </Button>
+      </StandalonePage>
     );
   }
 
   return (
-    <div className="flex min-h-[var(--app-vh)] items-center justify-center">
-      <div className="text-center">
-        <Loader2 className="h-6 w-6 animate-spin text-primary mx-auto mb-3" />
-        <p className="text-sm text-muted-foreground">{t("auth.processing")}</p>
-      </div>
-    </div>
+    <StandalonePage>
+      <PageState kind="loading" title={t("auth.processing")} />
+    </StandalonePage>
   );
 };
 

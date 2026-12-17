@@ -1,5 +1,6 @@
 import { ApiError, apiClient, unwrap } from "@/shared/api/client";
 import type { components, operations } from "@/shared/api/schema.gen";
+import type { SiteRunnerSelection } from "@/shared/site-runners";
 
 export type PlaybookAssignmentScopeKind = components["schemas"]["PlaybookAssignmentScopeKind"];
 export type PlaybookAssignment = components["schemas"]["PlaybookAssignment"];
@@ -25,6 +26,9 @@ export type TargetSetFacetKind = components["schemas"]["TargetSetFacetKind"];
 export type TargetSetFacetPage = components["schemas"]["TargetSetFacetPage"];
 export type PlaybookTargetPreviewItem = components["schemas"]["PlaybookTargetPreviewItem"];
 export type PlaybookRunGroupCreated = components["schemas"]["PlaybookRunGroupCreated"];
+export type ManagedLaunchInput = components["schemas"]["ManagedLaunchInput"];
+export type RepeatManagedLaunchDraft = components["schemas"]["RepeatManagedLaunchDraft"];
+export type ManagedLaunchPreview = components["schemas"]["ManagedLaunchPreview"];
 export type PlaybookRunGroup = components["schemas"]["PlaybookRunGroup"];
 export type PlaybookRun = components["schemas"]["PlaybookRun"];
 export type PlaybookRunStatus = components["schemas"]["PlaybookRunStatus"];
@@ -49,8 +53,14 @@ export type PlaybookTargetAssignment = components["schemas"]["PlaybookTargetAssi
 export type JobTemplateVarsSchema = components["schemas"]["JobTemplateVarsSchema"];
 export type VarsSchemaSource = components["schemas"]["VarsSchemaSource"];
 
-export async function getJobTemplateVarsSchema(id: string): Promise<JobTemplateVarsSchema> {
-  return unwrap(await apiClient.GET("/api/v1/playbooks/job-templates/{id}/vars-schema", { params: { path: { id } } }));
+export async function getJobTemplateVarsSchema(
+  id: string,
+  { expectedRevisionId, signal }: { expectedRevisionId?: string; signal?: AbortSignal } = {},
+): Promise<JobTemplateVarsSchema> {
+  return unwrap(await apiClient.GET("/api/v1/playbooks/job-templates/{id}/vars-schema", {
+    params: { path: { id }, ...(expectedRevisionId && { query: { expected_revision_id: expectedRevisionId } }) },
+    signal,
+  }));
 }
 export type PlaybookExecutionEnvironment = components["schemas"]["PlaybookExecutionEnvironment"];
 export type ListExecutionEnvironmentsResponse = components["schemas"]["ListExecutionEnvironmentsResponse"];
@@ -70,6 +80,18 @@ export type ChangeProjectRevisionRequest = components["schemas"]["ChangeProjectR
 export type ForkProjectRequest = components["schemas"]["ForkProjectRequest"];
 export type SyncProjectRequest = components["schemas"]["SyncProjectRequest"];
 export type JobTemplate = components["schemas"]["JobTemplate"];
+
+export type PlaybookCatalogPage = components["schemas"]["PlaybookCatalogPage"];
+export type PlaybookCatalogItem = components["schemas"]["PlaybookCatalogItem"];
+export type ProjectRevisionIdentity = components["schemas"]["CatalogItemRevision"];
+export type CatalogSubset = components["schemas"]["CatalogSubset"];
+
+export async function listPlaybookCatalog(
+  query: NonNullable<operations["list_playbook_catalog"]["parameters"]["query"]>,
+  signal?: AbortSignal,
+): Promise<PlaybookCatalogPage> {
+  return unwrap(await apiClient.GET("/api/v1/playbooks/catalog", { params: { query }, signal }));
+}
 
 export async function getBuiltinInventoryJob(): Promise<components["schemas"]["BuiltinJobLookup"]> {
   return unwrap(await apiClient.GET("/api/v1/playbooks/catalog/{slug}", {
@@ -152,23 +174,6 @@ export async function deletePlaybookAssignment(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/playbooks/assignments/{id}", {
     params: { path: { id } },
   });
-}
-
-export type PlaybookServicePrincipalListItem = components["schemas"]["PlaybookServicePrincipalSummary"];
-export type ListPlaybookServicePrincipalsResponse = components["schemas"]["ListServicePrincipalsResponse"];
-
-export async function listPlaybookServicePrincipals(
-  params: NonNullable<operations["list_service_principals"]["parameters"]["query"]> = {},
-): Promise<ListPlaybookServicePrincipalsResponse> {
-  return unwrap(await apiClient.GET("/api/v1/playbooks/service-principals", {
-    params: {
-      query: {
-        search: params.search,
-        limit: params.limit ?? 100,
-        offset: params.offset ?? 0,
-      },
-    },
-  }));
 }
 
 export async function listPlaybookTargetSets(
@@ -263,6 +268,16 @@ export async function launchJobTemplate(
       body,
     }),
   );
+}
+
+export async function previewManagedLaunch(body: ManagedLaunchInput): Promise<ManagedLaunchPreview> {
+  return unwrap(await apiClient.POST("/api/v1/playbooks/managed-launches/preview", { body }));
+}
+
+export async function confirmManagedLaunch(launch: ManagedLaunchInput, digest: string): Promise<PlaybookRunGroupCreated> {
+  return unwrap(await apiClient.POST("/api/v1/playbooks/managed-launches", {
+    body: { launch, expected_launch_digest: digest },
+  }));
 }
 
 export async function getTargetPlaybookAssignments(
@@ -361,15 +376,26 @@ export async function listPlaybookRunArtifacts(
   );
 }
 
+/** Persisted site-runner reference: identity plus the selected generation. */
+export type ScheduleOutboundRunner = SiteRunnerSelection;
+
+/** The schedule persistence payload extends the generated schema until regen. */
+export type CreateSchedulePayload = CreateScheduleRequest & {
+  outbound_runner?: ScheduleOutboundRunner | null;
+};
+export type UpdateSchedulePayload = UpdateScheduleRequest & {
+  outbound_runner?: ScheduleOutboundRunner | null;
+};
+
 export async function createPlaybookSchedule(
-  body: CreateScheduleRequest,
+  body: CreateSchedulePayload,
 ): Promise<PlaybookSchedule> {
   return unwrap(await apiClient.POST("/api/v1/playbooks/schedules", { body }));
 }
 
 export async function updatePlaybookSchedule(
   id: string,
-  body: UpdateScheduleRequest,
+  body: UpdateSchedulePayload,
 ): Promise<PlaybookSchedule> {
   return unwrap(
     await apiClient.PATCH("/api/v1/playbooks/schedules/{id}", {
@@ -416,12 +442,22 @@ export async function createExecutionEnvironment(
   );
 }
 
+export async function getDefaultExecutionEnvironment(
+  signal?: AbortSignal,
+): Promise<PlaybookExecutionEnvironment> {
+  return unwrap(
+    await apiClient.GET("/api/v1/playbooks/execution-environments/default", { signal }),
+  );
+}
+
 export async function getExecutionEnvironment(
   id: string,
+  signal?: AbortSignal,
 ): Promise<PlaybookExecutionEnvironment> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/execution-environments/{id}", {
       params: { path: { id } },
+      signal,
     }),
   );
 }
@@ -450,10 +486,22 @@ export async function createProject(
   return unwrap(await apiClient.POST("/api/v1/playbooks/projects", { body }));
 }
 
-export async function getProject(id: string): Promise<Project> {
+export async function getProject(id: string, signal?: AbortSignal): Promise<Project> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/projects/{id}", {
       params: { path: { id } },
+      ...(signal && { signal }),
+    }),
+  );
+}
+
+export type ProjectSourceAuthority = components["schemas"]["ProjectSourceAuthorityResponse"];
+
+export async function getProjectSourceAuthority(id: string, signal?: AbortSignal): Promise<ProjectSourceAuthority> {
+  return unwrap(
+    await apiClient.GET("/api/v1/playbooks/projects/{id}/source-authority", {
+      params: { path: { id } },
+      ...(signal && { signal }),
     }),
   );
 }
@@ -466,10 +514,11 @@ export async function deleteProject(id: string): Promise<void> {
   await apiClient.DELETE("/api/v1/playbooks/projects/{id}", { params: { path: { id } } });
 }
 
-export async function getProjectRevision(id: string, revisionId: string): Promise<ProjectRevision> {
+export async function getProjectRevision(id: string, revisionId: string, signal?: AbortSignal): Promise<ProjectRevision> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/projects/{id}/revisions/{revision_id}", {
       params: { path: { id, revision_id: revisionId } },
+      ...(signal && { signal }),
     }),
   );
 }
@@ -507,10 +556,11 @@ export async function createJobTemplate(
   return unwrap(await apiClient.POST("/api/v1/playbooks/job-templates", { body }));
 }
 
-export async function getJobTemplate(id: string): Promise<JobTemplate> {
+export async function getJobTemplate(id: string, signal?: AbortSignal): Promise<JobTemplate> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/job-templates/{id}", {
       params: { path: { id } },
+      ...(signal && { signal }),
     }),
   );
 }
@@ -552,6 +602,7 @@ export async function listPlaybookRuns(
 export async function listPlaybookRunGroups(
   params: {
     template_id?: string | null;
+    schedule_id?: string;
     status?: string | null;
     limit?: number;
     offset?: number;
@@ -564,6 +615,7 @@ export async function listPlaybookRunGroups(
       params: {
         query: {
           template_id: params.template_id ?? undefined,
+          schedule_id: params.schedule_id,
           status: params.status ?? undefined,
           limit: params.limit ?? 100,
           offset: params.offset ?? 0,
@@ -575,9 +627,10 @@ export async function listPlaybookRunGroups(
   );
 }
 
-export async function getPlaybookRun(runId: string): Promise<PlaybookRun> {
+export async function getPlaybookRun(runId: string, signal?: AbortSignal): Promise<PlaybookRun> {
   return unwrap(
     await apiClient.GET("/api/v1/playbooks/runs/{run_id}", {
+      signal,
       params: { path: { run_id: runId } },
     }),
   );
@@ -592,6 +645,13 @@ export async function getPlaybookRunGroup(
       params: { path: { id }, query: { limit } },
     }),
   );
+}
+
+export async function getRepeatManagedLaunchDraft(id: string, signal: AbortSignal): Promise<RepeatManagedLaunchDraft> {
+  return unwrap(await apiClient.GET("/api/v1/playbooks/run-groups/{id}/repeat-draft", {
+    params: { path: { id } },
+    signal,
+  }));
 }
 
 /** Inclusive durable replay. The console model also validates the byte page at runtime. */

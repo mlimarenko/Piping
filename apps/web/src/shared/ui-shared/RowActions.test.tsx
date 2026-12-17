@@ -28,7 +28,7 @@ describe("RowActions", () => {
         <DropdownMenuItem onSelect={edit}>Edit</DropdownMenuItem>
         <DropdownMenuItem disabled onSelect={denied}>Restricted action</DropdownMenuItem>
         <DropdownMenuSeparator />
-        <DropdownMenuItem variant="destructive" onSelect={remove}>Delete</DropdownMenuItem>
+        <DropdownMenuItem data-variant="destructive" onSelect={remove}>Delete</DropdownMenuItem>
       </RowActions>,
     );
     const trigger = screen.getByRole("button", { name: "Actions for router-01" });

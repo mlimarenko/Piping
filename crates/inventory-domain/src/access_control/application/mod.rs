@@ -10,6 +10,7 @@ pub mod password_policy;
 mod policy_cache;
 pub mod policy_evaluation_service;
 pub mod ports;
+pub mod recovery_approval;
 pub mod settings_service;
 pub mod user_api_token_service;
 

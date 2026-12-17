@@ -145,7 +145,7 @@ describe("DeviceDashboardPage", () => {
     expect(await screen.findByRole("heading", { name: "North gate recorder" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /198\.51\.100\.24/ }));
     expect(screen.getByText(/198\.51\.100\.24/)).toBeInTheDocument();
-    expect(screen.getByText("dvrip_sofia")).toBeInTheDocument();
+    expect(screen.getByText("DVRIP / Sofia (XMeye)")).toBeInTheDocument();
     expect(connectionsApiMock.getConnectionTarget).toHaveBeenCalledWith("target-1");
   });
 
@@ -183,6 +183,29 @@ describe("DeviceDashboardPage", () => {
     expect(screen.queryByText("PRIVATE TARGET DETAIL")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(connectionsApiMock.getConnectionTarget).toHaveBeenCalledTimes(2);
+  });
+
+  it("explains a missing device family instead of asking the device", async () => {
+    connectionsApiMock.getConnectionTarget.mockResolvedValue({
+      id: "target-1",
+      name: "gitlab-runner-1-hk-msk",
+      targetKind: "device",
+      primaryIp: "158.255.4.187",
+      family: null,
+    });
+
+    renderPage();
+
+    // The platform defines no family, so the console cannot address the device
+    // and a retry would repeat the same answer. The page hands the operator to
+    // the host card, where the platform and connection setup live.
+    expect(await screen.findByText("Management is not configured")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry|повтор/i })).not.toBeInTheDocument();
+    expect(deviceApiMock.getDeviceCapabilities).not.toHaveBeenCalled();
+    expect(screen.getByRole("link", { name: "Open host card" })).toHaveAttribute(
+      "href",
+      "/connections?host=target-1",
+    );
   });
 
   it("explains itself when the device cannot be read at all", async () => {

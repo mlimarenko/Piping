@@ -1248,7 +1248,7 @@ async fn selection_preview_entry_tracks_collection_execute() -> TestResult {
     let (global_name, _) = seed_principal(
         &admin,
         "pip475-preview-global",
-        json!(["EXECUTE"]),
+        json!(["EXECUTE", "CREATE"]),
         json!(["INVENTORY"]),
         json!(["*"]),
     )
@@ -1260,6 +1260,8 @@ async fn selection_preview_entry_tracks_collection_execute() -> TestResult {
     );
     let global = Api::new(&harness.app, &global_cookie);
     let body = session_body(&global).await?;
+    assert!(has(&global_login, "ui_capabilities", "CREATE", "INVENTORY"));
+    assert!(has(&body, "ui_capabilities", "CREATE", "INVENTORY"));
     assert!(
         has(&body, "capabilities", "EXECUTE", "INVENTORY"),
         "a global execute stays an any-object capability: {body}"
@@ -1279,7 +1281,7 @@ async fn selection_preview_entry_tracks_collection_execute() -> TestResult {
     let (scoped_name, _) = seed_principal(
         &admin,
         "pip475-preview-scoped",
-        json!(["EXECUTE"]),
+        json!(["EXECUTE", "CREATE"]),
         json!(["INVENTORY"]),
         json!([format!("inventory:{}", Uuid::now_v7())]),
     )
@@ -1291,6 +1293,8 @@ async fn selection_preview_entry_tracks_collection_execute() -> TestResult {
     );
     let scoped = Api::new(&harness.app, &scoped_cookie);
     let scoped_body = session_body(&scoped).await?;
+    assert!(has(&scoped_body, "capabilities", "CREATE", "INVENTORY"));
+    assert!(!has(&scoped_body, "ui_capabilities", "CREATE", "INVENTORY"));
     assert!(
         has(&scoped_body, "capabilities", "EXECUTE", "INVENTORY"),
         "the scoped grant stays an any-object capability: {scoped_body}"

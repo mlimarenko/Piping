@@ -41,6 +41,7 @@ export interface UseSettingResult<T> {
   resetValue: () => Promise<boolean>;
   isLoading: boolean;
   isFetching: boolean;
+  isError: boolean;
   /** An effective setting response is available, including an explicit unset. */
   isConfirmed: boolean;
   source: EffectiveSettingDto["source"] | "default";
@@ -52,6 +53,7 @@ export interface UseSettingOptions<T> {
   enabled?: boolean;
   normalize?: Normalizer<T>;
   bootstrapCache?: boolean;
+  staleTime?: number;
 }
 
 function effectiveQueryKey(key: string) {
@@ -192,6 +194,7 @@ export function useSetting<T>(
     enabled,
     queryFn: () => fetchEffectiveSetting(key),
     retry: false,
+    ...(options?.staleTime !== undefined && { staleTime: options.staleTime }),
   });
 
   const enqueueWrite = useCallback((task: () => Promise<unknown>) => {
@@ -359,6 +362,7 @@ export function useSetting<T>(
     resetValue,
     isLoading: query.isLoading,
     isFetching: query.isFetching,
+    isError: query.isError,
     isConfirmed: query.data !== undefined,
     source: query.data?.source ?? "default",
     hasUserOverride: query.data?.source === "user",

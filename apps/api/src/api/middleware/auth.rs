@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
+use crate::api::rest::routes::admin_access_control::bindings_policies::ROLE_ASSIGNMENTS_ROUTE;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::application::AuthService;
 use piping_inventory_domain::cache::redis::cache as redis_cache;
@@ -79,7 +80,7 @@ fn extract_cookie_value(headers: &axum::http::HeaderMap, name: &str) -> Option<S
     None
 }
 
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
+pub(crate) fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -92,7 +93,7 @@ fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<String> {
     Some(token.to_string())
 }
 
-/// Resolve the original websocket credentials again, including expiry and revocation.
+/// Resolve the observer's original credentials again, including expiry and revocation.
 /// The headers are retained only in memory and must never be logged.
 pub(crate) async fn reauthenticate_observer(
     state: &AppState,
@@ -202,6 +203,28 @@ fn is_auth_skipped_endpoint(method: &Method, path: &str) -> bool {
         || (method == Method::POST && path == "/api/v1/rum/report")
         || is_monitoring_token_endpoint(path)
         || is_playbook_job_token_endpoint(method, path)
+        || is_outbound_runner_control_endpoint(method, path)
+}
+
+/// Outbound runner control endpoints authenticate themselves: enrollment with
+/// the administrator-issued grant and heartbeat with the runner credential.
+///
+/// The bypass is derived from the shared contract and limited to `POST` on the
+/// exact `enroll`/`heartbeat` suffix. Administrator grant, rotation and
+/// revocation paths never match it, so they keep central session/bearer
+/// authentication and the ordinary RBAC guards.
+fn is_outbound_runner_control_endpoint(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && piping_contracts::outbound_runner::ControlAction::from_path(path).is_some()
+}
+
+/// Preview requests validate the PAT without updating its last-used timestamp.
+fn is_read_only_sync_preview_endpoint(method: &Method, path: &str) -> bool {
+    (path == "/api/v1/sync/binding-preparation"
+        && (*method == Method::GET || *method == Method::HEAD))
+        || (*method == Method::POST
+            && path.starts_with("/api/v1/sync/mapping-configurations/")
+            && path.ends_with("/prospective-create-preview"))
 }
 
 /// Dispatch a bearer token to the flow its prefix selects.
@@ -240,10 +263,23 @@ async fn authenticate_personal_api_token(
     token: String,
 ) -> Response {
     let token_service = state.services.user_api_tokens.clone();
-    match token_service
-        .validate_bearer_token(token.as_str(), chrono::Utc::now())
-        .await
-    {
+    let now = chrono::Utc::now();
+    let is_role_assignment =
+        request.method() == Method::POST && request.uri().path() == ROLE_ASSIGNMENTS_ROUTE;
+    let validation = if is_role_assignment {
+        token_service
+            .validate_role_assignment_bearer(token.as_str(), now)
+            .await
+    } else if is_read_only_sync_preview_endpoint(request.method(), request.uri().path()) {
+        token_service
+            .validate_bearer_token_read_only(token.as_str(), now)
+            .await
+    } else {
+        token_service
+            .validate_bearer_token(token.as_str(), now)
+            .await
+    };
+    match validation {
         Ok(validated) => {
             metrics::record_api_token_auth_success();
             let token_id = validated.token_id.to_string();
@@ -518,9 +554,38 @@ pub(crate) fn inventory_job_token_scope_contexts(
 mod tests {
     use super::{
         BearerTokenKind, Method, classify_bearer_token, is_auth_skipped_endpoint,
-        is_monitoring_token_endpoint, is_playbook_inventory_rest_endpoint,
-        is_playbook_job_token_endpoint,
+        is_monitoring_token_endpoint, is_outbound_runner_control_endpoint,
+        is_playbook_inventory_rest_endpoint, is_playbook_job_token_endpoint,
+        is_read_only_sync_preview_endpoint,
     };
+
+    #[test]
+    fn read_only_sync_previews_do_not_update_pat_last_used() {
+        let binding = "/api/v1/sync/binding-preparation";
+        assert!(is_read_only_sync_preview_endpoint(&Method::GET, binding));
+        assert!(is_read_only_sync_preview_endpoint(&Method::HEAD, binding));
+        assert!(!is_read_only_sync_preview_endpoint(&Method::POST, binding));
+        assert!(!is_read_only_sync_preview_endpoint(
+            &Method::GET,
+            "/api/v1/sync/binding-preparation/extra"
+        ));
+        assert!(is_read_only_sync_preview_endpoint(
+            &Method::POST,
+            "/api/v1/sync/mapping-configurations/0190a000-0000-7000-8000-000000000001:1/prospective-create-preview"
+        ));
+        assert!(!is_read_only_sync_preview_endpoint(
+            &Method::GET,
+            "/api/v1/sync/mapping-configurations/0190a000-0000-7000-8000-000000000001:1/prospective-create-preview"
+        ));
+        assert!(!is_read_only_sync_preview_endpoint(
+            &Method::POST,
+            "/api/v1/sync/mapping-configurations/0190a000-0000-7000-8000-000000000001:1/selection-preview"
+        ));
+        assert!(!is_read_only_sync_preview_endpoint(
+            &Method::POST,
+            "/api/v1/sync/mapping-configurations/0190a000-0000-7000-8000-000000000001:1/prospective-create-preview/extra"
+        ));
+    }
 
     #[test]
     fn discovery_report_is_a_job_token_callback_only_for_post() {
@@ -709,5 +774,29 @@ mod tests {
             &Method::POST,
             "/api/v1/playbooks/runs/019c2f1b-f106-7f91-9697-826530777788/inventory-facts"
         ));
+    }
+
+    #[test]
+    fn outbound_runner_control_bypass_is_post_only_and_names_only_control_actions() {
+        let id = "019c2f1b-f106-7f91-9697-826530777788";
+        for action in ["enroll", "heartbeat", "claim", "redeem", "progress"] {
+            let path = format!("/api/v1/playbooks/outbound-runners/{id}/{action}");
+            assert!(is_outbound_runner_control_endpoint(&Method::POST, &path));
+            // The same path under another method must keep central auth; the
+            // bypass is what lets a self-authenticating POST reach the handler.
+            for method in [Method::GET, Method::PUT, Method::PATCH, Method::DELETE] {
+                assert!(!is_outbound_runner_control_endpoint(&method, &path));
+            }
+        }
+        // Administrator grant, rotation and revocation never bypass.
+        for path in [
+            "/api/v1/admin/playbook-runners".to_string(),
+            format!("/api/v1/admin/playbook-runners/{id}/rotate"),
+            format!("/api/v1/admin/playbook-runners/{id}/revoke"),
+            format!("/api/v1/playbooks/outbound-runners/{id}/enroll/extra"),
+            format!("/api/v1/playbooks/outbound-runners/not-a-uuid/enroll"),
+        ] {
+            assert!(!is_outbound_runner_control_endpoint(&Method::POST, &path));
+        }
     }
 }

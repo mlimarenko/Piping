@@ -16,7 +16,13 @@ import { delay, http, HttpResponse } from "msw";
 import { z } from "zod";
 import { parse as parseYaml } from "yaml";
 import { effectiveParameters, jobVarsSchema, parameterErrors, parseParameterValues, projectFileVarsSchema } from "@/features/playbooks/varsSchema";
+import { isInstallationEnvironment } from "@/features/playbooks/managedLaunchEnvironment";
+import { SELECTOR_FACETS, SELECTOR_FACET_KEYS, type SelectorFacet } from "@/features/playbooks/selectorModel";
+import { isRunnableMappingConfiguration } from "@/features/inventory/sync-mapping-api";
+import { inventoryOrderingContext } from "@/features/inventory/orderingContexts";
+import { inventoryTableConfigFor } from "@/features/inventory/tableConfig";
 import type { components } from "@/shared/api/schema.gen";
+import { ASSISTANT_INSTANCE_SECRET_TARGET as assistantTarget } from "@/shared/settings/api";
 import { INVENTORY_ORDERING_SETTING, normalizeInventoryOrdering } from "@/shared/settings/inventoryOrdering";
 import type { OrderingKey } from "@/shared/api/ordering";
 import { parseEntityIcon } from "@/shared/entity-icon-utils";
@@ -30,10 +36,40 @@ import { UUID_PATTERN } from "@/features/audit/lib/auditLabels";
 import openapiYaml from "../../../api/contracts/piping.openapi.yaml?raw";
 import { cctvClipBytes, cctvFrameBytes } from "./cctv-media";
 import { demoLanguageFromLocation } from "./language";
+import { SYNTHETIC_RUN_CHUNKS, SYNTHETIC_RUN_GROUP_ID } from "./native-run-fixture";
 import { DEMO_APPLICATION_CONTENT_TYPE } from "./dataflows";
+import {
+  DEMO_CABLE_AMS_UPLINK as CABLE_AMS_UPLINK,
+  DEMO_DEVICE_EDGE_ROUTER as DEVICE_EDGE_ROUTER,
+  DEMO_DEVICE_PATCH_PANEL as DEVICE_PATCH_PANEL,
+  DEMO_DEVICE_PDU as DEVICE_PDU,
+  DEMO_DEVICE_TYPE_GENERIC as DEVICE_TYPE,
+  DEMO_DEVICE_WEB_PROD as DEVICE_WEB_PROD,
+  DEMO_PREFIX_V4_AMS as PREFIX_V4_AMS,
+  DEMO_PREFIX_V4_AMS_LOWER as PREFIX_V4_AMS_LOWER,
+  DEMO_PREFIX_V4_AMS_UPPER as PREFIX_V4_AMS_UPPER,
+  DEMO_PREFIX_V4_FRA as PREFIX_V4_FRA,
+  DEMO_PREFIX_V6_AMS as PREFIX_V6_AMS,
+  DEMO_RACK_AMS as RACK_AMS,
+  DEMO_ROLE_CAMERA as ROLE_CAMERA,
+  DEMO_ROLE_JUMP as ROLE_JUMP,
+  DEMO_ROLE_LAB as ROLE_LAB,
+  DEMO_ROLE_ROUTER as ROLE_ROUTER,
+  DEMO_ROLE_SERVER as ROLE_SERVER,
+  DEMO_SITE_AMS as SITE_AMS,
+  DEMO_SITE_FRA as SITE_FRA,
+  DEMO_SITE_LAB as SITE_LAB,
+  DEMO_TENANT_CORE as TENANT_CORE,
+  DEMO_TENANT_CORP as TENANT_CORP,
+} from "./inventory-identities";
 import { provisioningHandlers } from "./zabbix-provisioning";
 import {
+  collectionModel,
+  demoInventoryTargets,
+  demoSourceCatalogue,
   demoSourcePrincipal,
+  demoTokenScopes,
+  demoWebhookEvents,
   findById,
   insert,
   isCollection,
@@ -52,7 +88,9 @@ const seedRevision: components["schemas"]["ProjectRevision"] = {
   revision_id: "00000000-0000-4000-8000-000000000199", created_at: iso(60),
   tree_sha256: "0".repeat(64),
   entries: [{ path: "site.yml", content: { kind: "file", executable: false,
-    bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } }],
+    bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } },
+  { path: "inventory.ini", content: { kind: "file", executable: false,
+    bytes: Array.from(new TextEncoder().encode("[all]\nlocalhost ansible_connection=local\n")) } }],
 };
 demoRevisions.set(seedRevision.revision_id, seedRevision);
 
@@ -62,7 +100,9 @@ const seedGitRevision: components["schemas"]["ProjectRevision"] = {
   tree_sha256: "0".repeat(64),
   source_commit_oid: "7c9e0b1a2d3f4e5a6b7c8d9e0f1a2b3c4d5e6f70",
   entries: [{ path: "site.yml", content: { kind: "file", executable: false,
-    bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } }],
+    bytes: Array.from(new TextEncoder().encode("---\n- name: Synthetic demo\n  hosts: all\n  tasks: []\n")) } },
+  { path: "inventory.ini", content: { kind: "file", executable: false,
+    bytes: Array.from(new TextEncoder().encode("[all]\nlocalhost ansible_connection=local\n")) } }],
 };
 demoRevisions.set(seedGitRevision.revision_id, seedGitRevision);
 function validEntry(value: unknown): value is components["schemas"]["ProjectEntry"] {
@@ -76,6 +116,28 @@ function validEntry(value: unknown): value is components["schemas"]["ProjectEntr
 }
 
 const uuid = z.uuid();
+const bookmarkSchema = z.object({
+  object_type: z.string().min(1), object_id: uuid, entity_key: z.string().min(1), label: z.string().min(1),
+});
+const bookmarkKey = (type: string, id: string) => `${type}:${id}`;
+const demoSyncJob = z.object({
+  id: z.string(), provider_id: z.string(), mapping_version: z.string(), status: z.string(),
+  started_at: z.string(), finished_at: z.string(), stats: z.unknown(),
+});
+
+function syncJobReport(record: DemoRecord): components["schemas"]["SyncJobReportResponse"] {
+  const { id, status, started_at, finished_at, stats } = demoSyncJob.parse(record);
+  return { id, status, started_at, finished_at, stats };
+}
+
+function syncJobResponse(record: DemoRecord): components["schemas"]["SyncJobResponse"] {
+  return demoSyncJob.parse(record);
+}
+
+function syncJobListItem(record: DemoRecord): components["schemas"]["SyncJobListItem"] {
+  const { id, mapping_version, status, started_at, finished_at } = demoSyncJob.parse(record);
+  return { id, mapping_version, status, started_at, finished_at };
+}
 const sourceSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("editable") }),
   z.object({ kind: z.literal("git"), url: z.string().min(1), reference: z.string().min(1), auth: z.discriminatedUnion("kind", [
@@ -94,9 +156,26 @@ const jobSchema = z.object({ name: z.string().min(1), enabled: z.boolean().defau
 });
 const targetSchema = z.object({ hostname: z.string().min(1), source_id: uuid.nullish(), target_id: uuid.nullish() });
 const overridesSchema = z.object({ extra_vars: z.record(z.string(), z.unknown()).optional() });
+const managedLaunchInputSchema = z.object({
+  source: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("template"), template_id: uuid, revision_id: uuid }),
+    z.object({ kind: z.literal("project"), project_id: uuid, revision_id: uuid, playbook_path: z.string().min(1), execution_environment_id: uuid }),
+  ]),
+  target_ids: z.array(uuid).min(1),
+  overrides: overridesSchema.nullish(),
+  service_principal_id: uuid.nullish(),
+});
+const confirmManagedLaunchSchema = z.object({ launch: managedLaunchInputSchema, expected_launch_digest: z.string().min(1) });
+// Synthetic image identity shared by every demo launch. It is a label, not a
+// resolved OCI manifest digest.
+const SYNTHETIC_IMAGE_DIGEST = "synthetic-demo";
+const SYNTHETIC_LAUNCH_NOTICE = "Simulation only; no Ansible or SSH execution occurred.";
 const scheduleSchema = z.object({ name: z.string().min(1), template_id: uuid, cron_expression: z.string().min(1), timezone: z.string().nullish(), enabled: z.boolean().nullish(), next_run_at: z.string().nullish(), metadata: z.unknown().optional(), concurrency_policy: z.enum(["skip_if_running", "queue_pending", "replace_pending"]).nullish(), misfire_policy: z.literal("fire_once").nullish(), targets: z.discriminatedUnion("kind", [z.object({ kind: z.literal("fixed"), targets: z.array(targetSchema) }), z.object({ kind: z.literal("dynamic"), selector: z.unknown() })]), overrides: overridesSchema.optional() });
 const assignmentSchema = z.object({ job_template_id: uuid, target_set_id: uuid, scope_kind: z.enum(["global", "connection_target", "role", "site", "region", "tenant", "cluster", "platform"]), scope_id: uuid.nullish(), name: z.string().nullish(), priority: z.number().int().nullish(), enabled: z.boolean().nullish(), visible: z.boolean().nullish(), executable: z.boolean().nullish(), quick_action_enabled: z.boolean().nullish(), default_input: z.unknown().optional(), default_metadata: z.unknown().optional(), metadata: z.unknown().optional(), default_target_limit: z.number().int().nullish(), default_timeout_seconds: z.number().int().nullish() });
 const projectSchema = z.object({ name: z.string().min(1), description: z.string().nullish(), source: sourceSchema });
+const projectCreateSchema = projectSchema.extend({
+  initial_entries: z.array(z.custom<components["schemas"]["ProjectEntry"]>(validEntry)).nullish(),
+});
 const memberSchema = z.object({ source_id: uuid.nullish(), source_kind: z.string(), target_id: uuid, target_kind: z.string(), sort_order: z.number().int().nullish() });
 const targetSetSchema = z.object({ name: z.string().min(1), mode: z.enum(["static", "dynamic"]), selector: z.unknown().optional(), members: z.array(memberSchema).nullish() });
 const syntheticTargetId = "00000000-0000-4000-8001-000000000001";
@@ -115,12 +194,57 @@ function newRevision(projectId: string, entries: components["schemas"]["ProjectE
 
 function demoList(key: string, request: Request): Response {
   const query = new URL(request.url).searchParams;
+  const scheduleId = key === "playbooks/run-groups" ? query.get("schedule_id") : null;
+  if (scheduleId !== null && !uuid.safeParse(scheduleId).success) return demoError(400, "Invalid schedule filter");
   const search = (query.get("search") ?? "").trim().toLowerCase();
   const filtered = rows(key).filter((row) => ["template_id", "job_template_id", "target_set_id", "scope_kind", "enabled", "quick_action_enabled"].every((field) => !query.has(field) || String(row[field]) === query.get(field)))
+    .filter(row => scheduleId === null || row.schedule_id === scheduleId)
     .filter((row) => !search || (typeof row.name === "string" && row.name.toLowerCase().includes(search)));
   const number = (field: string, fallback: number) => { const value = Number(query.get(field)); return query.has(field) && Number.isSafeInteger(value) && value >= 0 ? value : fallback; };
   const limit = number("limit", 100), offset = number("offset", 0);
   return HttpResponse.json({ items: filtered.slice(offset, offset + limit), total: filtered.length, limit, offset });
+}
+
+function playbookCatalogList(request: Request): Response {
+  const params = new URL(request.url).searchParams;
+  const search = (params.get("search") ?? "").trim().toLowerCase();
+  const limit = Math.max(1, Math.min(1000, Number(params.get("limit")) || 50));
+  const offset = Math.max(0, Number(params.get("offset")) || 0);
+  type Entry = components["schemas"]["PlaybookCatalogItem"];
+  const entries: Entry[] = params.get("source") === "own"
+    ? rows("playbooks/job-templates").flatMap((row): Entry[] => {
+        const job = jobSchema.safeParse(row);
+        if (!job.success) return [];
+        const project = findById("playbooks/projects", job.data.project_id);
+        const source = sourceSchema.safeParse(project?.source);
+        if (!source.success) return [];
+        const revisionId = job.data.revision.kind === "fixed" ? job.data.revision.revision_id : project?.current_revision_id;
+        const revision = typeof revisionId === "string" ? demoRevisions.get(revisionId) : undefined;
+        const configuration: Entry["configuration"] = !job.data.enabled ? { status: "disabled" } :
+          !revision ? { status: "unavailable", reason: "revision_unavailable" } : { status: "configured" };
+        return [{
+          id: row.id,
+          name: job.data.name,
+          source: source.data.kind,
+          project_id: job.data.project_id,
+          template_id: row.id,
+          revision: revision ? { id: revision.revision_id, source_commit_oid: revision.source_commit_oid } : null,
+          configuration,
+        }];
+      })
+    : [{
+        id: "00000000-0000-4000-8000-000000000219",
+        slug: "demo-certificate-inspection",
+        name: "Synthetic certificate inspection",
+        description: "Demonstrates a built-in example. No certificate or host is contacted.",
+        project_id: seedRevision.project_id,
+        source: "example",
+        configuration: { status: "requires_setup" },
+      }];
+  const matched = entries.filter(entry => entry.name.toLowerCase().includes(search) || entry.description?.toLowerCase().includes(search))
+    .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  return HttpResponse.json({ items: matched.slice(offset, offset + limit), total: matched.length, limit, offset, builtin_unavailable: null },
+    { headers: { "Cache-Control": "no-store" } });
 }
 
 /**
@@ -172,15 +296,147 @@ function launchDemo(id: string, body: Record<string, unknown>): Response {
   template.options.extra_vars = extraVars;
   const environment = findById("playbooks/execution-environments", template.execution_environment_id);
   if (!environment || typeof environment.image !== "string") return demoError(400, "Execution environment not found");
+  const targets = selected.map((member) => ({ hostname: member.name, target_id: member.target_id, source_id: member.source_id }));
+  const spec: components["schemas"]["LaunchSpec"] = { template_id: id, project_id: template.project_id, revision_id: revision.revision_id, tree_sha256: revision.tree_sha256, execution_environment_id: template.execution_environment_id, image: environment.image, image_digest: SYNTHETIC_IMAGE_DIGEST, inventory: template.inventory, options: template.options, playbook_paths: template.playbook_paths, workdir: template.workdir, targets };
+  return HttpResponse.json(
+    persistSyntheticLaunch(spec, targets, { synthetic: true, notice: SYNTHETIC_LAUNCH_NOTICE, input: parsed.data.metadata ?? null }),
+    { status: 201 },
+  );
+}
+
+/** Store one succeeded synthetic run group and its per-target children. */
+function persistSyntheticLaunch(
+  spec: components["schemas"]["LaunchSpec"],
+  targets: components["schemas"]["ResolvedTarget"][],
+  metadata: unknown,
+): components["schemas"]["PlaybookRunGroupCreated"] {
   const groupId = crypto.randomUUID();
   const timestamp = now();
-  const targets = selected.map((member) => ({ hostname: member.name, target_id: member.target_id, source_id: member.source_id }));
-  const spec: components["schemas"]["LaunchSpec"] = { template_id: id, project_id: template.project_id, revision_id: revision.revision_id, tree_sha256: revision.tree_sha256, execution_environment_id: template.execution_environment_id, image: environment.image, image_digest: "synthetic-demo", inventory: template.inventory, options: template.options, playbook_paths: template.playbook_paths, workdir: template.workdir, targets };
-  const group: components["schemas"]["PlaybookRunGroup"] = { id: groupId, template_id: id, launch_spec: spec, status: "succeeded", trigger_kind: "manual", total_runs: targets.length, succeeded_runs: targets.length, failed_runs: 0, canceled_runs: 0, timeout_runs: 0, unreported_runs: 0, dispatch_attempt: 1, metadata: { synthetic: true, notice: "Simulation only; no Ansible or SSH execution occurred.", input: parsed.data.metadata ?? null }, created_at: timestamp, updated_at: timestamp, started_at: timestamp, finished_at: timestamp };
-  const runs: components["schemas"]["PlaybookRun"][] = targets.map((target) => ({ id: crypto.randomUUID(), run_group_id: groupId, hostname: target.hostname, target_id: target.target_id, target_name: target.hostname, source_id: target.source_id, target_address_bound: false, status: "succeeded", attempt: 1, timeout_seconds: template.options.timeout_seconds, credential_account_kind: "none", credential_merge_policy: "none", credential_resolution: {}, metadata: { synthetic: true, notice: "No execution occurred." }, queued_at: timestamp, started_at: timestamp, finished_at: timestamp }));
+  const group: components["schemas"]["PlaybookRunGroup"] = {
+    id: groupId,
+    template_id: spec.template_id ?? null,
+    // A one-off explicit project launch keeps its project anchor instead of a template.
+    ...(spec.template_id ? {} : { project_id: spec.project_id }),
+    launch_spec: spec, status: "succeeded", trigger_kind: "manual", requested_by_user_id: SESSION_USER.user_id,
+    total_runs: targets.length, succeeded_runs: targets.length, failed_runs: 0, canceled_runs: 0, timeout_runs: 0, unreported_runs: 0,
+    dispatch_id: crypto.randomUUID(), dispatch_attempt: 1, metadata, created_at: timestamp, updated_at: timestamp, started_at: timestamp, finished_at: timestamp,
+  };
+  const runs: components["schemas"]["PlaybookRun"][] = targets.map((target) => ({ id: crypto.randomUUID(), run_group_id: groupId, hostname: target.hostname, target_id: target.target_id, target_name: target.hostname, source_id: target.source_id, target_address_bound: false, status: "succeeded", attempt: 1, timeout_seconds: spec.options.timeout_seconds, credential_account_kind: "none", credential_merge_policy: "none", credential_resolution: {}, metadata: { synthetic: true, notice: "No execution occurred." }, queued_at: timestamp, started_at: timestamp, finished_at: timestamp }));
   rows("playbooks/run-groups").unshift(group);
   rows("playbooks/runs").unshift(...runs);
-  return HttpResponse.json({ run_group: group, runs }, { status: 201 });
+  return { run_group: group, runs };
+}
+
+/**
+ * Resolve the explicit managed selection a prepared launch shows, without
+ * touching Runs. Saved templates are constrained by their target set; a one-off
+ * project launch is anchored to the project revision and the selected connection
+ * targets. The returned digest is the canonical resolved selection, not a
+ * cryptographic claim: confirm only has to echo what preview produced, and is
+ * re-resolved here so a stale source or selection fails.
+ */
+function resolveManagedLaunch(
+  launch: components["schemas"]["ManagedLaunchInput"],
+): { preview: components["schemas"]["ManagedLaunchPreview"]; spec: components["schemas"]["LaunchSpec"] } | Response {
+  if (new Set(launch.target_ids).size !== launch.target_ids.length) return demoError(400, "Duplicate synthetic launch targets");
+  const overrides = launch.overrides?.extra_vars ?? {};
+  let projectId: string;
+  let templateId: string | null = null;
+  let revision: components["schemas"]["ProjectRevision"];
+  let playbookPaths: string[];
+  let workdir: string;
+  let inventory: components["schemas"]["LaunchInventory"];
+  let environmentId: string;
+  let image: string;
+  let options: components["schemas"]["LaunchOptions"];
+  let targets: components["schemas"]["ResolvedTarget"][];
+
+  if (launch.source.kind === "template") {
+    const parsedJob = jobSchema.safeParse(findById("playbooks/job-templates", launch.source.template_id));
+    if (!parsedJob.success) return demoError(404, "Job template not found");
+    const template = parsedJob.data;
+    if (!template.enabled) return demoError(403, "The synthetic job is disabled");
+    const project = findById("playbooks/projects", template.project_id);
+    if (!project) return demoError(404, "Project not found");
+    const current = template.revision.kind === "fixed" ? template.revision.revision_id : project.current_revision_id;
+    const selectedRevision = current === launch.source.revision_id ? demoRevisions.get(launch.source.revision_id) : undefined;
+    if (!selectedRevision || selectedRevision.project_id !== project.id) return demoError(409, "Selected revision changed");
+    if (template.inventory.kind !== "managed") return demoError(400, "Native inventory is not a managed selection");
+    const targetSet = findById("playbooks/target-sets", template.inventory.target_set_id);
+    if (!targetSet || targetSet.mode !== "static") return demoError(400, "Synthetic managed target set is unavailable");
+    const members = targetMembers.get(template.inventory.target_set_id) ?? [];
+    const selected = launch.target_ids.map((target) => members.find((member) => member.target_id === target));
+    if (selected.some((member) => !member)) return demoError(400, "Selected targets are outside the saved target set");
+    let schema: unknown;
+    let extraVars;
+    try {
+      schema = template.vars_schema.kind === "project_file" ? projectFileVarsSchema(selectedRevision.entries, template.vars_schema.path) : jobVarsSchema(template.vars_schema);
+      extraVars = effectiveParameters(schema, parseParameterValues(JSON.stringify(template.options.extra_vars)), parseParameterValues(JSON.stringify(overrides)));
+    } catch { return demoError(400, "Invalid synthetic parameters"); }
+    if (Object.keys(parameterErrors(schema, extraVars)).length) return demoError(400, "Synthetic parameters do not match the schema");
+    const environment = findById("playbooks/execution-environments", template.execution_environment_id);
+    if (!environment || typeof environment.image !== "string") return demoError(404, "Execution environment not found");
+    projectId = project.id;
+    templateId = launch.source.template_id;
+    revision = selectedRevision;
+    playbookPaths = template.playbook_paths;
+    workdir = template.workdir;
+    inventory = { kind: "managed", target_set_id: template.inventory.target_set_id };
+    environmentId = template.execution_environment_id;
+    image = environment.image;
+    options = { ...template.options, extra_vars: extraVars };
+    targets = (selected as components["schemas"]["PlaybookTargetPreviewItem"][]).map((member) => ({ hostname: member.name, target_id: member.target_id, source_id: member.source_id }));
+  } else {
+    const source = launch.source;
+    const project = findById("playbooks/projects", source.project_id);
+    if (!project) return demoError(404, "Project not found");
+    if (!sourceSchema.safeParse(project.source).success) return demoError(400, "Project source is not launchable");
+    const selectedRevision = project.current_revision_id === source.revision_id ? demoRevisions.get(source.revision_id) : undefined;
+    if (!selectedRevision || selectedRevision.project_id !== project.id) return demoError(409, "Selected revision changed");
+    const entry = selectedRevision.entries.find((item) => item.path === source.playbook_path);
+    if (entry?.content.kind !== "file") return demoError(400, "Playbook entrypoint is not in the selected revision");
+    const environment = findById("playbooks/execution-environments", source.execution_environment_id);
+    if (!environment || typeof environment.image !== "string") return demoError(404, "Execution environment not found");
+    const resolved: components["schemas"]["ResolvedTarget"][] = [];
+    for (const targetId of launch.target_ids) {
+      const host = HOSTS.find((candidate) => candidate.id === targetId);
+      if (!host) return demoError(400, "Selected targets are not available connection targets");
+      resolved.push({ hostname: host.name, target_id: host.id, source_id: host.id });
+    }
+    projectId = project.id;
+    revision = selectedRevision;
+    playbookPaths = [source.playbook_path];
+    workdir = ".";
+    inventory = { kind: "managed", target_set_id: null };
+    environmentId = source.execution_environment_id;
+    image = environment.image;
+    options = { argv: [], env: {}, extra_vars: overrides, secret_refs: {}, timeout_seconds: 60 };
+    targets = resolved;
+  }
+
+  const selection: Omit<components["schemas"]["ManagedLaunchPreview"], "launch_digest"> = {
+    revision_id: revision.revision_id,
+    tree_sha256: revision.tree_sha256,
+    execution_environment_id: environmentId,
+    image_digest: SYNTHETIC_IMAGE_DIGEST,
+    playbook_paths: playbookPaths,
+    targets,
+  };
+  const spec: components["schemas"]["LaunchSpec"] = {
+    ...(templateId ? { template_id: templateId } : {}),
+    project_id: projectId,
+    revision_id: revision.revision_id,
+    tree_sha256: revision.tree_sha256,
+    execution_environment_id: environmentId,
+    image,
+    image_digest: SYNTHETIC_IMAGE_DIGEST,
+    inventory,
+    options,
+    playbook_paths: playbookPaths,
+    workdir,
+    targets,
+  };
+  return { preview: { launch_digest: `synthetic-launch:${JSON.stringify({ launch, selection })}`, ...selection }, spec };
 }
 
 async function automationRequest({ request }: { request: Request }): Promise<Response> {
@@ -208,13 +464,41 @@ async function automationRequest({ request }: { request: Request }): Promise<Res
     if (!parsed.success || !findById("playbooks/execution-environments", parsed.data.execution_environment_id)) return demoError(400, "Invalid synthetic sync request");
     if (!existing.source || typeof existing.source !== "object" || !("kind" in existing.source) || existing.source.kind !== "git") return demoError(400, "Only Git projects can be synced");
     if ((parsed.data.base_revision_id ?? null) !== (existing.current_revision_id ?? null)) return demoError(409, "Base revision changed");
-    const entries: components["schemas"]["ProjectEntry"][] = [{ path: "SYNTHETIC-DEMO.txt", content: { kind: "file", executable: false, bytes: Array.from(new TextEncoder().encode("Synthetic demo only: no Git repository was contacted.\n")) } }];
+    const encoder = new TextEncoder();
+    const entries: components["schemas"]["ProjectEntry"][] = [
+      { path: "SYNTHETIC-DEMO.txt", content: { kind: "file", executable: false, bytes: Array.from(encoder.encode("Synthetic demo only: no Git repository was contacted.\n")) } },
+      { path: "site.yml", content: { kind: "file", executable: false, bytes: Array.from(encoder.encode("---\n- name: Synthetic Git playbook\n  hosts: all\n  tasks: []\n")) } },
+      { path: "inventory.yml", content: { kind: "file", executable: false, bytes: Array.from(encoder.encode("all:\n  hosts: {}\n")) } },
+    ];
     const revision = newRevision(id, entries);
     // Like the demo tree digest, this OID is a placeholder, not a real Git identity.
     revision.source_commit_oid = "0".repeat(40);
     return HttpResponse.json(revision, { status: 201 });
   }
-  if (collection === "catalog" && method === "GET") return HttpResponse.json({ slug: id, available: false, unavailable_reason: "template_not_seeded" });
+  if (collection === "catalog" && method === "GET") return id
+    ? HttpResponse.json({ slug: id, available: false, unavailable_reason: "template_not_seeded" })
+    : playbookCatalogList(request);
+  if (collection === "managed-launches" && method === "POST") {
+    if (id === "preview") {
+      const parsed = managedLaunchInputSchema.safeParse(body);
+      if (!parsed.success) return demoError(400, "Invalid synthetic managed launch");
+      const resolved = resolveManagedLaunch(parsed.data);
+      return resolved instanceof Response ? resolved : HttpResponse.json(resolved.preview, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (id) return demoError(501, "Unsupported synthetic demo automation operation");
+    const parsed = confirmManagedLaunchSchema.safeParse(body);
+    if (!parsed.success) return demoError(400, "Invalid synthetic managed launch confirmation");
+    // Confirmation re-resolves the source and selection: a moved revision, a
+    // removed membership or a changed request no longer matches the preview.
+    const resolved = resolveManagedLaunch(parsed.data.launch);
+    if (resolved instanceof Response || resolved.preview.launch_digest !== parsed.data.expected_launch_digest) {
+      return demoError(409, "Launch selection no longer matches the preview");
+    }
+    return HttpResponse.json(
+      persistSyntheticLaunch(resolved.spec, resolved.preview.targets, { synthetic: true, notice: SYNTHETIC_LAUNCH_NOTICE }),
+      { status: 201 },
+    );
+  }
   if (collection === "target-sets" && id && action === "preview" && method === "GET") {
     if (!existing) return demoError(404, "Target set not found");
     if (existing.mode === "dynamic") return demoError(501, "Dynamic target resolution is not simulated in the demo");
@@ -228,22 +512,42 @@ async function automationRequest({ request }: { request: Request }): Promise<Res
     const job = jobSchema.safeParse(findById("playbooks/job-templates", id));
     if (!job.success) return demoError(404, "Job not found");
     const source = job.data.vars_schema;
-    if (source.kind !== "project_file") return HttpResponse.json({ source, schema: source.kind === "none" ? null : source.schema, revision: source.kind === "none" ? null : "synthetic-demo" });
-    const project = findById("playbooks/projects", job.data.project_id);
-    const revisionId = job.data.revision.kind === "fixed" ? job.data.revision.revision_id : project?.current_revision_id;
-    const revision = typeof revisionId === "string" ? demoRevisions.get(revisionId) : undefined;
-    if (!revision) return demoError(409, "Project revision not found");
-    try { return HttpResponse.json({ source, schema: projectFileVarsSchema(revision.entries, source.path), revision: "synthetic-demo" }); } catch { return demoError(400, "Schema file could not be read"); }
+    const expected = new URL(request.url).searchParams.get("expected_revision_id");
+    let revision: components["schemas"]["ProjectRevision"] | undefined;
+    if (expected !== null || source.kind === "project_file") {
+      const project = findById("playbooks/projects", job.data.project_id);
+      if (!project) return demoError(404, "Project not found");
+      const selected = job.data.revision.kind === "fixed" ? job.data.revision.revision_id : project.current_revision_id;
+      if (expected !== null && expected !== selected) return demoError(409, "Project revision changed");
+      revision = typeof selected === "string" ? demoRevisions.get(selected) : undefined;
+      if (revision?.project_id !== project.id) return demoError(404, "Project revision not found");
+    }
+    try {
+      const schema = source.kind === "project_file" ? projectFileVarsSchema(revision!.entries, source.path)
+        : source.kind === "inline" ? source.schema : null;
+      return HttpResponse.json({
+        source, schema, revision: source.kind === "none" ? null : "synthetic-demo",
+        project_revision_id: revision?.revision_id ?? null, source_commit_oid: revision?.source_commit_oid ?? null,
+      }, { headers: { "Cache-Control": "no-store" } });
+    } catch { return demoError(400, "Schema file could not be read"); }
   }
   if (collection === "targets" && id && action === "assignments" && method === "GET") {
     const host = HOSTS.find((item) => item.id === id);
     if (id !== syntheticTargetId && !host) return demoError(404, "Synthetic target not found");
-    const target = host ? { target_id: host.id, source_id: host.id, source_kind: host.target_kind, target_kind: host.target_kind, name: host.name, address: host.address, address_bound: true, role_id: host.role_id, site_id: host.site_id, tenant_id: host.tenant_id, region_id: host.region_id, cluster_id: host.cluster_id, platform_id: host.platform_id } : syntheticTarget;
+    const target = host ? demoPreviewTarget(host) : syntheticTarget;
     const scopes: Record<string, string | null | undefined> = { connection_target: id, role: host?.role_id, site: host?.site_id, region: host?.region_id, tenant: host?.tenant_id, cluster: host?.cluster_id, platform: host?.platform_id };
     const items = rows("playbooks/assignments").filter((a) => a.enabled && a.visible && (a.scope_kind === "global" || (typeof a.scope_kind === "string" && a.scope_id != null && scopes[a.scope_kind] === a.scope_id)) && typeof a.target_set_id === "string" && targetMembers.get(a.target_set_id)?.some((member) => member.target_id === id)).flatMap((assignment) => { const job_template = typeof assignment.job_template_id === "string" ? findById("playbooks/job-templates", assignment.job_template_id) : undefined; return job_template ? [{ assignment, job_template }] : []; });
     return HttpResponse.json({ target, items });
   }
   if (action) return demoError(501, "Unsupported synthetic demo automation operation");
+  // The installation's default execution environment is the seeded packaged
+  // runner row, addressed by its own route rather than a list position.
+  if (collection === "execution-environments" && id === "default" && method === "GET") {
+    const environment = rows(key).find(isInstallationEnvironment);
+    return environment
+      ? HttpResponse.json(environment, { headers: { "Cache-Control": "no-store" } })
+      : demoError(404, "Default execution environment not found");
+  }
   // Service principals exist only as this read-only list: no detail, create,
   // update, revoke or credential operation is simulated.
   if (collection === "service-principals") {
@@ -260,49 +564,93 @@ async function automationRequest({ request }: { request: Request }): Promise<Res
     remove(key, id); if (collection === "target-sets") targetMembers.delete(id); return new HttpResponse(null, { status: 204 });
   }
   if ((!id && method !== "POST") || (id && method !== "PATCH" && !(collection === "target-sets" && method === "PUT"))) return demoError(501, "Unsupported synthetic demo automation operation");
-  const schema = collection === "projects" ? projectSchema : collection === "job-templates" ? jobSchema : collection === "schedules" ? scheduleSchema : collection === "assignments" ? assignmentSchema : targetSetSchema;
+  const schema = collection === "projects" ? (id ? projectSchema : projectCreateSchema) : collection === "job-templates" ? jobSchema : collection === "schedules" ? scheduleSchema : collection === "assignments" ? assignmentSchema : targetSetSchema;
   const nullable = new Set(collection === "projects" ? ["description"] : collection === "assignments" ? ["name", "scope_id", "default_target_limit", "default_timeout_seconds"] : collection === "schedules" ? ["next_run_at"] : []);
   const merged = id ? { ...existing, ...Object.fromEntries(Object.entries(body).filter(([field, value]) => value !== null || nullable.has(field))) } : body;
   const parsed = schema.safeParse(merged);
   if (!parsed.success) return demoError(400, "Invalid synthetic demo request");
   const data = parsed.data;
+  const initialEntries = "initial_entries" in data && Array.isArray(data.initial_entries) && data.initial_entries.every(validEntry)
+    ? data.initial_entries : null;
+  if (initialEntries && (!("source" in data) || data.source.kind !== "editable")) return demoError(400, "Initial entries require an editable project");
   if (collection === "target-sets" && "mode" in data && data.mode === "dynamic") return demoError(501, "Dynamic target resolution is not simulated in the demo");
   if (collection === "job-templates" && "project_id" in data && !findById("playbooks/projects", data.project_id)) return demoError(400, "Project not found");
   if ((collection === "assignments" && "job_template_id" in data && !findById("playbooks/job-templates", data.job_template_id)) || (collection === "schedules" && "template_id" in data && !findById("playbooks/job-templates", data.template_id))) return demoError(400, "Job template not found");
   const defaults = collection === "projects" ? { current_revision_id: null } : collection === "schedules" ? { enabled: true, timezone: "UTC", concurrency_policy: "skip_if_running", misfire_policy: "fire_once", metadata: {}, owner_user_id: "00000000-0000-4000-8000-000000000202" } : collection === "assignments" ? { enabled: true, visible: true, executable: true, quick_action_enabled: false, priority: 0, default_input: {}, default_metadata: {}, metadata: {} } : collection === "target-sets" ? { entity_kind: "connection_target", selector: {} } : {};
-  const payload: Record<string, unknown> = { ...(id ? {} : defaults), ...Object.fromEntries(Object.entries(data).filter(([field, value]) => value != null || nullable.has(field))) };
+  const payload: Record<string, unknown> = { ...(id ? {} : defaults), ...Object.fromEntries(Object.entries(data).filter(([field, value]) => field !== "initial_entries" && (value != null || nullable.has(field)))) };
+  if (collection === "target-sets" && "mode" in data) payload.resolved_count = data.members?.length ?? 0;
   if (collection === "projects" && !id && "source" in data && data.source.kind === "git") payload.description = `Synthetic demo: no Git repository is contacted. ${data.description ?? ""}`.trim();
   const record = id ? update(key, id, payload) : insert(key, payload);
-  if (collection === "projects" && !id && "source" in data && data.source.kind === "editable") newRevision(record.id, []);
+  if (collection === "projects" && !id && "source" in data && data.source.kind === "editable") newRevision(record.id, initialEntries ?? []);
   if (collection === "target-sets" && "mode" in data) {
-    if (data.mode === "dynamic") targetMembers.set(record.id, []);
-    else targetMembers.set(record.id, (data.members ?? []).map((member) => ({ ...member, source_id: member.source_id ?? member.target_id, name: HOSTS.find((host) => host.id === member.target_id)?.name ?? `Synthetic target ${member.target_id}`, address_bound: false })));
-    if (!id) { const items = targetMembers.get(record.id) ?? []; return HttpResponse.json({ target_set: record, items, total: items.length, limit: 50, truncated: false }, { status: 201 }); }
+    const items = (data.members ?? []).map((member) => ({ ...member, source_id: member.source_id ?? member.target_id, name: HOSTS.find((host) => host.id === member.target_id)?.name ?? `Synthetic target ${member.target_id}`, address_bound: false }));
+    targetMembers.set(record.id, items);
+    if (!id) return HttpResponse.json({ target_set: record, items, total: items.length, limit: 50, truncated: false }, { status: 201 });
   }
   return HttpResponse.json(findById(key, record.id), { status: id ? 200 : 201 });
 }
 
 /** Parse limit/offset/search from a request URL for store list queries. */
-function listOpts(url: URL): { limit?: number; offset?: number; search?: string } {
+function listOpts(url: URL, searchParam = "search"): { limit?: number; offset?: number; search?: string } {
   const num = (k: string): number | undefined => {
     const v = url.searchParams.get(k);
     if (v === null) return undefined;
     const n = Number(v);
     return Number.isFinite(n) ? n : undefined;
   };
-  const search = url.searchParams.get("search") ?? undefined;
+  const search = url.searchParams.get(searchParam) ?? undefined;
   return { limit: num("limit"), offset: num("offset"), search: search || undefined };
 }
 
-/** Shape a list response for a store key using the canonical inventory envelope. */
+const relationFilters: Record<string, string[]> = {
+  "config-contexts": ["is_active"],
+  webhooks: ["enabled", "secret_set", "event_types", "last_status"],
+  "inventory/contact-assignments": ["object_id", "content_type", "contact_id", "role_id", "priority"],
+  "inventory/saved-filters": ["object_type", "visibility"],
+  "inventory/interfaces": ["device_id"],
+  "inventory/vm-interfaces": ["virtual_machine_id"],
+  "inventory/ip-addresses": ["assigned_object_id", "device_id", "virtual_machine_id"],
+  "monitoring/profile-assignments": ["profile_id"],
+};
+
+function relationFilterValue(key: string, record: DemoRecord, field: string): unknown {
+  if (key === "inventory/saved-filters" && field === "object_type") return record.object_types;
+  if (key !== "inventory/ip-addresses") return record[field];
+  const ref = record.assigned_object;
+  if (!ref || typeof ref !== "object" || !("object_id" in ref) || typeof ref.object_id !== "string") return;
+  if (field === "assigned_object_id") return ref.object_id;
+  const vm = field === "virtual_machine_id";
+  if (!("object_type" in ref) || ref.object_type !== (vm ? "virtualization.vminterface" : "dcim.interface")) return;
+  return findById(vm ? "inventory/vm-interfaces" : "inventory/interfaces", ref.object_id)?.[field];
+}
+
 function listResponse(key: string, url: URL): Response {
-  const contactFilters = key === "inventory/contact-assignments"
-    ? ["object_id", "content_type", "contact_id", "role_id", "priority"].flatMap(field => {
-      const values = url.searchParams.get(field)?.split(",").filter(Boolean);
-      return values?.length ? [{ field, values }] : [];
-    }) : [];
-  const profileFilter = key === "monitoring/profile-assignments" ? url.searchParams.get("profile_id") : null;
-  const envelope = listEnvelope(key, { ...listOpts(url), filter: record => (!profileFilter || record.profile_id === profileFilter) && contactFilters.every(({ field, values }) => typeof record[field] === "string" && values.includes(record[field])) });
+  const model = collectionModel(key);
+  const context = inventoryOrderingContext(model ?? null);
+  const fields = model && context
+    ? inventoryTableConfigFor(model).filterColumns.map(column => column.param)
+    : relationFilters[key] ?? [];
+  const filters = fields.flatMap(field => {
+    const values = url.searchParams.get(field)?.split(",").filter(Boolean);
+    return values?.length ? [{ field, values }] : [];
+  });
+  const requested = url.searchParams.get("ordering");
+  const ordering = context ? demoInventoryOrdering(context, requested) : [];
+  const field = defaultOrderingField(context);
+  if (!ordering || (requested !== null && ordering.some(entry => entry.field !== field || entry.category_value_ids?.length))) {
+    return demoError(400, "Invalid ordering");
+  }
+  const sort = ordering.find(entry => entry.field === field);
+  const text = (value: unknown) => typeof value === "string" ? value : null;
+  const envelope = listEnvelope(key, {
+    ...listOpts(url, key === "config-contexts" ? "name" : "search"),
+    compare: sort ? (a, b) => compareNullableText(text(a[sort.field]), text(b[sort.field]), sort.direction) : undefined,
+    filter: record => filters.every(({ field, values }) => {
+      const value = relationFilterValue(key, record, field);
+      if (Array.isArray(value)) return value.some(item => typeof item === "string" && values.includes(item));
+      return (typeof value === "boolean" || typeof value === "string" || typeof value === "number") && values.includes(String(value));
+    }),
+  });
   return HttpResponse.json({ ...envelope, items: envelope.items.map(item => shapeRecord(key, item)) });
 }
 
@@ -607,17 +955,11 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   return {};
 }
 
-function demoPrefixTreeResponse(request: Request): Response {
-  const url = new URL(request.url);
-  const search = (url.searchParams.get("search") ?? "").trim().toLowerCase();
-  const family = url.searchParams.get("family");
-  const status = url.searchParams.get("status");
-  const rootPrefix = url.searchParams.get("root_prefix");
-  const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 300), 1), 500);
-  const nodes = [
+function demoPrefixNodes(rootPrefix: string | null) {
+  return [
     {
-      id: "px-0000-0000-0000-000000000001",
-      node_id: "prefix:px-0000-0000-0000-000000000001",
+      id: PREFIX_V4_AMS,
+      node_id: `prefix:${PREFIX_V4_AMS}`,
       prefix: "192.0.2.0/24",
       parent_id: null,
       parent_prefix: null,
@@ -640,12 +982,12 @@ function demoPrefixTreeResponse(request: Request): Response {
       breadcrumbs: ["192.0.2.0/24"],
     },
     {
-      id: "px-0000-0000-0000-000000000011",
-      node_id: "prefix:px-0000-0000-0000-000000000011",
+      id: PREFIX_V4_AMS_LOWER,
+      node_id: `prefix:${PREFIX_V4_AMS_LOWER}`,
       prefix: "192.0.2.0/25",
-      parent_id: "px-0000-0000-0000-000000000001",
+      parent_id: PREFIX_V4_AMS,
       parent_prefix: "192.0.2.0/24",
-      root_id: "px-0000-0000-0000-000000000001",
+      root_id: PREFIX_V4_AMS,
       root_prefix: "192.0.2.0/24",
       depth: 1,
       child_count: 0,
@@ -664,12 +1006,12 @@ function demoPrefixTreeResponse(request: Request): Response {
       breadcrumbs: ["192.0.2.0/24", "192.0.2.0/25"],
     },
     {
-      id: "px-0000-0000-0000-000000000012",
-      node_id: "prefix:px-0000-0000-0000-000000000012",
+      id: PREFIX_V4_AMS_UPPER,
+      node_id: `prefix:${PREFIX_V4_AMS_UPPER}`,
       prefix: "192.0.2.128/25",
-      parent_id: "px-0000-0000-0000-000000000001",
+      parent_id: PREFIX_V4_AMS,
       parent_prefix: "192.0.2.0/24",
-      root_id: "px-0000-0000-0000-000000000001",
+      root_id: PREFIX_V4_AMS,
       root_prefix: "192.0.2.0/24",
       depth: 1,
       child_count: 0,
@@ -688,8 +1030,8 @@ function demoPrefixTreeResponse(request: Request): Response {
       breadcrumbs: ["192.0.2.0/24", "192.0.2.128/25"],
     },
     {
-      id: "px-0000-0000-0000-000000000002",
-      node_id: "prefix:px-0000-0000-0000-000000000002",
+      id: PREFIX_V4_FRA,
+      node_id: `prefix:${PREFIX_V4_FRA}`,
       prefix: "198.51.100.0/24",
       parent_id: null,
       parent_prefix: null,
@@ -712,8 +1054,8 @@ function demoPrefixTreeResponse(request: Request): Response {
       breadcrumbs: ["198.51.100.0/24"],
     },
     {
-      id: "px-0000-0000-0000-000000000006",
-      node_id: "prefix:px-0000-0000-0000-000000000006",
+      id: PREFIX_V6_AMS,
+      node_id: `prefix:${PREFIX_V6_AMS}`,
       prefix: "2001:db8:20::/64",
       parent_id: null,
       parent_prefix: null,
@@ -736,7 +1078,16 @@ function demoPrefixTreeResponse(request: Request): Response {
       breadcrumbs: ["2001:db8:20::/64"],
     },
   ];
-  const filtered = nodes.filter((node) => {
+}
+
+function demoPrefixTreeResponse(request: Request): Response {
+  const url = new URL(request.url);
+  const search = (url.searchParams.get("search") ?? "").trim().toLowerCase();
+  const family = url.searchParams.get("family");
+  const status = url.searchParams.get("status");
+  const rootPrefix = url.searchParams.get("root_prefix");
+  const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 300), 1), 500);
+  const filtered = demoPrefixNodes(rootPrefix).filter((node) => {
     if (family && String(node.family) !== family) return false;
     if (status && !status.split(",").includes(node.status)) return false;
     if (rootPrefix && !node.prefix.startsWith(rootPrefix.split("/")[0] ?? rootPrefix)) return false;
@@ -763,79 +1114,73 @@ function demoPrefixTreeResponse(request: Request): Response {
   });
 }
 
-function demoPrefixPlanningPreview(request: Request): Response {
-  const url = new URL(request.url);
-  const prefixLength = Number(url.searchParams.get("prefix_length") ?? 26);
+function demoPrefixPlanningPreview(request: Request, id: string): Response {
+  const parent = demoPrefixNodes(null).find(node => node.id === id);
+  if (!parent) return demoError(404, "Prefix not found");
+  const prefixLength = Number(new URL(request.url).searchParams.get("prefix_length"));
+  const [address, length] = parent.prefix.split("/");
+  const invalid = !Number.isInteger(prefixLength) || prefixLength <= Number(length) || prefixLength > 32;
+  // Both halves of the demo container are allocated. All other IPv4 nodes are leaves.
+  const status = parent.family === 6 ? "unsupported" : invalid ? "invalid" : parent.child_count ? "exhausted" : "available";
   return HttpResponse.json({
-    parent_id: "px-0000-0000-0000-000000000001",
-    parent_prefix: "192.0.2.0/24",
+    parent_id: id,
+    parent_prefix: parent.prefix,
     requested_prefix_length: prefixLength,
-    status: prefixLength > 32 ? "invalid" : "available",
-    candidate_prefix: prefixLength > 32 ? null : "192.0.2.64/26",
-    reason: prefixLength > 32 ? "invalid_prefix_length" : null,
+    status,
+    candidate_prefix: status === "available" ? `${address}/${prefixLength}` : null,
+    reason: { unsupported: "ipv6_prefix_planning_not_calculated", invalid: "invalid_prefix_length", exhausted: "no_available_prefix", available: null }[status],
     conflicts: [],
-    searched_candidates: 2,
+    searched_candidates: status === "available" ? 1 : status === "exhausted" ? 2 ** (prefixLength - Number(length)) : 0,
   });
 }
 
+const CABLING_LOCATION = {
+  site: { entity: "Sites", id: SITE_AMS.id, label: SITE_AMS.name },
+  rack: { entity: "Racks", id: RACK_AMS.id, label: RACK_AMS.name },
+  location: null,
+} as const;
+
+const CABLING_CABLE_LINK = { entity: "Cables", id: CABLE_AMS_UPLINK.id, label: CABLE_AMS_UPLINK.label } as const;
+
+const cablingDeviceLink = (device: { id: string; name: string }) =>
+  ({ entity: "Devices", id: device.id, label: device.name }) as const;
+
 const CABLING_DEMO_ENDPOINTS = [
   {
-    endpoint: { kind: "interface", id: "cb-iface-0000-0000-0000-000000000001", label: "edge-router-01 · ge-0/0/1" },
-    parent: { entity: "Devices", id: "00000000-0000-4000-8001-000000000005", label: "edge-router-01" },
-    location: {
-      site: { entity: "Sites", id: "site-ams-0000-0000-0000-000000000001", label: "Amsterdam Edge" },
-      rack: { entity: "Racks", id: "rack-ams-0000-0000-0000-000000000001", label: "AMS-R1" },
-      location: null,
-    },
+    endpoint: { kind: "interface", id: "00000000-0000-4000-8000-000000006901", label: `${DEVICE_EDGE_ROUTER.name} · ge-0/0/1` },
+    parent: cablingDeviceLink(DEVICE_EDGE_ROUTER),
+    location: CABLING_LOCATION,
     link_state: "cabled",
     trace_state: "complete",
-    cable: { id: "cable-0000-0000-0000-000000000001", label: "CAB-AMS-001", status: "connected", color: "2f80ed" },
-    related_links: [
-      { entity: "Devices", id: "00000000-0000-4000-8001-000000000005", label: "edge-router-01" },
-      { entity: "Cables", id: "cable-0000-0000-0000-000000000001", label: "CAB-AMS-001" },
-    ],
+    cable: CABLE_AMS_UPLINK,
+    related_links: [cablingDeviceLink(DEVICE_EDGE_ROUTER), CABLING_CABLE_LINK],
   },
   {
-    endpoint: { kind: "interface", id: "cb-iface-0000-0000-0000-000000000002", label: "web-prod-01 · eth0" },
-    parent: { entity: "Devices", id: "00000000-0000-4000-8001-000000000001", label: "web-prod-01" },
-    location: {
-      site: { entity: "Sites", id: "site-ams-0000-0000-0000-000000000001", label: "Amsterdam Edge" },
-      rack: { entity: "Racks", id: "rack-ams-0000-0000-0000-000000000001", label: "AMS-R1" },
-      location: null,
-    },
+    endpoint: { kind: "interface", id: "00000000-0000-4000-8000-000000006902", label: `${DEVICE_WEB_PROD.name} · eth0` },
+    parent: cablingDeviceLink(DEVICE_WEB_PROD),
+    location: CABLING_LOCATION,
     link_state: "cabled",
     trace_state: "complete",
-    cable: { id: "cable-0000-0000-0000-000000000001", label: "CAB-AMS-001", status: "connected", color: "2f80ed" },
-    related_links: [
-      { entity: "Devices", id: "00000000-0000-4000-8001-000000000001", label: "web-prod-01" },
-      { entity: "Cables", id: "cable-0000-0000-0000-000000000001", label: "CAB-AMS-001" },
-    ],
+    cable: CABLE_AMS_UPLINK,
+    related_links: [cablingDeviceLink(DEVICE_WEB_PROD), CABLING_CABLE_LINK],
   },
   {
-    endpoint: { kind: "front-port", id: "cb-front-0000-0000-0000-000000000001", label: "patch-panel-01 · F01" },
-    parent: { entity: "Devices", id: "device-patch-0000-0000-0000-0000000001", label: "patch-panel-01" },
-    location: {
-      site: { entity: "Sites", id: "site-ams-0000-0000-0000-000000000001", label: "Amsterdam Edge" },
-      rack: { entity: "Racks", id: "rack-ams-0000-0000-0000-000000000001", label: "AMS-R1" },
-      location: null,
-    },
+    endpoint: { kind: "front-port", id: "00000000-0000-4000-8000-000000006903", label: `${DEVICE_PATCH_PANEL.name} · F01` },
+    parent: cablingDeviceLink(DEVICE_PATCH_PANEL),
+    location: CABLING_LOCATION,
     link_state: "marked-connected",
     trace_state: "incomplete",
     cable: null,
-    related_links: [{ entity: "Devices", id: "device-patch-0000-0000-0000-0000000001", label: "patch-panel-01" }],
+    related_links: [cablingDeviceLink(DEVICE_PATCH_PANEL)],
   },
   {
-    endpoint: { kind: "power-outlet", id: "cb-pout-0000-0000-0000-000000000001", label: "pdu-a · outlet 08" },
-    parent: { entity: "Devices", id: "device-pdu-0000-0000-0000-00000000001", label: "pdu-a" },
-    location: {
-      site: { entity: "Sites", id: "site-ams-0000-0000-0000-000000000001", label: "Amsterdam Edge" },
-      rack: { entity: "Racks", id: "rack-ams-0000-0000-0000-000000000001", label: "AMS-R1" },
-      location: null,
-    },
+    endpoint: { kind: "power-outlet", id: "00000000-0000-4000-8000-000000006904", label: `${DEVICE_PDU.name} · outlet 08` },
+    parent: cablingDeviceLink(DEVICE_PDU),
+    location: CABLING_LOCATION,
     link_state: "available",
     trace_state: "unsupported",
     cable: null,
-    related_links: [{ entity: "Devices", id: "device-pdu-0000-0000-0000-00000000001", label: "pdu-a" }],
+    related_links: [cablingDeviceLink(DEVICE_PDU)],
   },
 ] as const;
 
@@ -889,46 +1234,6 @@ function demoCablingTrace(request: Request): Response {
     generated_at: iso(0),
   });
 }
-
-// ── Sites / tenants / roles ──────────────────────────────────────────────────
-const SITE_AMS = {
-  id: "site-ams-0000-0000-0000-000000000001",
-  name: "Amsterdam Edge",
-};
-const SITE_FRA = {
-  id: "site-fra-0000-0000-0000-000000000002",
-  name: "Frankfurt DC",
-};
-const TENANT_CORE = { id: "ten-core-0000-0000-0000-000000000001", name: "Core Infrastructure" };
-const TENANT_CORP = { id: "ten-corp-0000-0000-0000-000000000002", name: "Corporate IT" };
-
-const ROLE_SERVER = {
-  id: "role-srv-0000-0000-0000-000000000001",
-  name: "Linux Server",
-  custom_fields: { piping_icon: { name: "server" } },
-};
-const ROLE_JUMP = {
-  id: "role-jump-0000-0000-0000-00000000002",
-  name: "Jump Host",
-  custom_fields: { piping_icon: { name: "monitor" } },
-};
-const ROLE_LAB = {
-  id: "role-lab-0000-0000-0000-000000000003",
-  name: "Lab Workstation",
-  custom_fields: { piping_icon: { name: "laptop" } },
-};
-const ROLE_ROUTER = {
-  id: "role-rtr-0000-0000-0000-000000000004",
-  name: "Router",
-  custom_fields: { piping_icon: { name: "router" } },
-};
-const ROLE_CAMERA = {
-  id: "role-cam-0000-0000-0000-000000000005",
-  name: "CCTV Recorder",
-  custom_fields: { piping_icon: { name: "cctv" } },
-};
-
-const DEVICE_TYPE = { id: "dt-server-0000-0000-0000-00000000001", name: "Generic Server" };
 
 // ── Connection targets (Connections workspace + target tree) ─────────────────
 // target_kind identifies the backing inventory source: device or virtual_machine.
@@ -1034,7 +1339,7 @@ const H_ROUTER = device("00000000-0000-4000-8001-000000000005", "edge-router-01"
 
 const H_FRA_WEB = device("00000000-0000-4000-8001-000000000011", "fra-web-01", "198.51.100.11", SITE_FRA, TENANT_CORE, ROLE_SERVER);
 const H_FRA_DB = device("00000000-0000-4000-8001-000000000012", "fra-db-01", "198.51.100.21", SITE_FRA, TENANT_CORE, ROLE_SERVER);
-const H_FRA_LAB = vm("00000000-0000-4000-8001-000000000013", "vnc-lab-01", "198.51.100.51", { id: "site-lab-0000-0000-0000-000000000003", name: "Remote Lab" }, TENANT_CORP, ROLE_LAB);
+const H_FRA_LAB = vm("00000000-0000-4000-8001-000000000013", "vnc-lab-01", "198.51.100.51", SITE_LAB, TENANT_CORP, ROLE_LAB);
 const H_FRA_JUMP = device("00000000-0000-4000-8001-000000000014", "fra-rdp-jump", "198.51.100.41", SITE_FRA, TENANT_CORP, ROLE_JUMP);
 
 // Two CCTV devices from different families, because the capability matrix is
@@ -1057,6 +1362,91 @@ const HOSTS: DemoHost[] = [
   H_FRA_WEB, H_FRA_DB, H_FRA_LAB, H_FRA_JUMP, H_CAM_ONVIF,
 ];
 
+const selectorList = z.array(z.string()).optional();
+const demoTargetSelector = z.strictObject({
+  target_kind: selectorList, source_kind: selectorList, address_bound: z.boolean().optional(),
+  sort: z.literal("name").optional(), sort_direction: z.enum(["asc", "desc"]).optional(),
+  include_target_ids: selectorList, exclude_target_ids: selectorList,
+  ...Object.fromEntries(SELECTOR_FACETS.map(facet => [SELECTOR_FACET_KEYS[facet], selectorList])),
+});
+
+function demoFacetValues(host: DemoHost, facet: SelectorFacet): Array<{ id: string; name: string }> {
+  if (facet === "status") return [{ id: host.status, name: host.status }];
+  if (facet === "tag") {
+    const tags = findById(host.target_kind === "device" ? "inventory/devices" : "inventory/virtual_machines", host.id)?.tags;
+    return Array.isArray(tags) ? tags.flatMap((id: unknown) => {
+      if (typeof id !== "string") return [];
+      const name = findById("inventory/tags", id)?.name;
+      return typeof name === "string" ? [{ id, name }] : [];
+    }) : [];
+  }
+  const id = host[`${facet}_id`], name = host[`${facet}_name`];
+  return id && name ? [{ id, name }] : [];
+}
+
+function demoSelectorHosts(raw: unknown) {
+  const parsed = demoTargetSelector.safeParse(raw);
+  if (!parsed.success) return null;
+  const selector = parsed.data;
+  const filters: Record<string, unknown> = selector;
+  const matches = (selection: unknown, values: string[]) =>
+    !Array.isArray(selection) || !selection.length || values.some(value => selection.includes(value));
+  const hosts = HOSTS.filter(host =>
+    !selector.exclude_target_ids?.includes(host.id) &&
+    (!selector.address_bound || Boolean(host.address)) &&
+    (selector.include_target_ids?.includes(host.id) ||
+      (matches(selector.target_kind, ["connection_target"]) &&
+       matches(selector.source_kind, [host.target_kind]) &&
+       SELECTOR_FACETS.every(facet => matches(filters[SELECTOR_FACET_KEYS[facet]], demoFacetValues(host, facet).map(value => value.id))))),
+  );
+  return hosts.sort((a, b) => selector.sort_direction === "desc" ? b.name.localeCompare(a.name) : a.name.localeCompare(b.name));
+}
+
+function demoPreviewTarget(host: DemoHost): components["schemas"]["PlaybookTargetPreviewItem"] {
+  const { id, target_kind, name, address, status, role_id, role_name, site_id, site_name, tenant_id, tenant_name,
+    region_id, region_name, cluster_id, cluster_name, platform_id, platform_name, device_type_id, device_type_name } = host;
+  return { target_id: id, source_id: id, source_kind: target_kind, target_kind, name, address, status, address_bound: Boolean(address),
+    role_id, role_name, site_id, site_name, tenant_id, tenant_name, region_id, region_name, cluster_id, cluster_name,
+    platform_id, platform_name, device_type_id, device_type_name };
+}
+
+function demoDraftTargetPreview(body: unknown) {
+  const parsed = z.object({
+    selector: z.unknown().default({}), limit: z.int().positive().max(100).default(50), check_connections: z.boolean().optional(),
+  }).safeParse(body);
+  if (!parsed.success) return demoError(400, "Invalid demo target preview");
+  if (parsed.data.check_connections) return demoError(501, "The demo does not connect to hosts");
+  const hosts = demoSelectorHosts(parsed.data.selector);
+  if (!hosts) return demoError(400, "Selector not supported by the demo");
+  const { limit } = parsed.data;
+  return HttpResponse.json({
+    items: hosts.slice(0, limit).map(demoPreviewTarget), limit, total: hosts.length, truncated: hosts.length > limit,
+  } satisfies components["schemas"]["PlaybookTargetSelectorPreview"]);
+}
+
+function demoTargetFacets(url: URL) {
+  const kind = z.enum(SELECTOR_FACETS).safeParse(url.searchParams.get("kind"));
+  const { limit, offset, search } = listOpts(url);
+  const term = search?.trim().toLowerCase() ?? "";
+  const pageSize = limit ?? 50, skip = offset ?? 0;
+  let raw: unknown;
+  try { raw = JSON.parse(url.searchParams.get("selector") ?? "{}"); }
+  catch { return demoError(400, "Invalid demo target selector"); }
+  const hosts = demoSelectorHosts(raw);
+  if (!kind.success || !hosts || !Number.isSafeInteger(skip) || skip < 0 ||
+      !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 100) return demoError(400, "Invalid demo target facets");
+  const counts = new Map<string, components["schemas"]["TargetSetFacet"]>();
+  for (const host of hosts) {
+    for (const item of demoFacetValues(host, kind.data)) {
+      if (item.name.toLowerCase().includes(term)) counts.set(item.id, { ...item, count: (counts.get(item.id)?.count ?? 0) + 1 });
+    }
+  }
+  const items = [...counts.values()].sort((a, b) => a.name.localeCompare(b.name));
+  return HttpResponse.json({
+    items: items.slice(skip, skip + pageSize), offset: skip, limit: pageSize, total: items.length,
+  } satisfies components["schemas"]["TargetSetFacetPage"]);
+}
+
 // Canonical ordering keys exposed by the connections list-fields projection.
 // The same keys drive `GET /connections/targets?ordering=...`, so a saved or
 // URL ordering is resolved against one definition instead of a second sort map.
@@ -1078,13 +1468,44 @@ const CONNECTION_ORDERING_CATEGORIES: Record<string, string> = {
   site: "Sites", region: "Regions", role: "Device Roles", deviceType: "Device Types",
   tenant: "Tenants", platform: "Platforms", cluster: "Clusters",
 };
+// Mirror the native `ListColumn::label_key` contract for the same fields.
+const CONNECTION_ORDERING_LABEL_KEYS: Record<string, string> = {
+  name: "name",
+  primaryIp: "inventory.resources.fields.primaryIp",
+  status: "status",
+  targetKind: "inventoryOrdering.fields.targetKind",
+  site: "inventory.resources.fields.site",
+  region: "inventory.resources.fields.region",
+  role: "inventory.resources.fields.role",
+  deviceType: "inventory.resources.fields.deviceType",
+  tenant: "inventory.resources.fields.tenant",
+  platform: "inventory.resources.fields.platform",
+  cluster: "inventory.resources.fields.cluster",
+};
 const CONNECTION_GROUP_DIMENSIONS = new Set([
   "region", "site", "tenant", "role", "cluster", "deviceType", "platform", "status",
 ]);
 
-function demoInventoryOrdering(context: string, defaultField: string): OrderingKey[] {
+function defaultOrderingField(context: string | undefined) {
+  if (context === "dcim.devicetype") return "model";
+  if (context === "ipam.prefix") return "prefix";
+  if (context === "ipam.ipaddress") return "address";
+  return "name";
+}
+
+function demoInventoryOrdering(context: string, raw: string | null): OrderingKey[] | null {
+  if (raw !== null) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return null;
+      const ordering = normalizeInventoryOrdering({ contexts: { [context]: parsed } }).contexts[context];
+      return ordering?.length === parsed.length ? ordering : null;
+    } catch {
+      return null;
+    }
+  }
   const preference = normalizeInventoryOrdering(effectiveSetting(INVENTORY_ORDERING_SETTING).value);
-  return preference.contexts[context] ?? [{ field: defaultField, direction: "asc" }];
+  return preference.contexts[context] ?? [{ field: defaultOrderingField(context), direction: "asc" }];
 }
 
 // Prefix tree group dimensions before the user ordering, mirroring the server
@@ -1161,21 +1582,8 @@ function demoConnectionTargetsResponse(request: Request): Response {
     ["platform_id", "platform_id"], ["device_type_id", "device_type_id"],
   ];
   const rawOrdering = params.get("ordering");
-  let userOrdering: OrderingKey[];
-  if (rawOrdering === null) {
-    userOrdering = demoInventoryOrdering("connections", "name");
-  } else {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawOrdering);
-    } catch {
-      return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
-    }
-    if (!Array.isArray(parsed)) {
-      return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
-    }
-    userOrdering = normalizeInventoryOrdering({ contexts: { connections: parsed } }).contexts.connections ?? [];
-  }
+  const userOrdering = demoInventoryOrdering("connections", rawOrdering);
+  if (!userOrdering) return demoError(400, "Invalid ordering");
   const rawGroupOrder = params.get("group_order");
   // Supplying group_order (even empty) resolves the visible ordering projection:
   // stale keys the demo fixture no longer exposes are dropped. An explicit
@@ -1268,8 +1676,8 @@ if (new URLSearchParams(globalThis.location?.search).get("dense-map") === "1") {
     return (index < 250 ? device : vm)(`dense-map-${index}`, `ams-${index < 250 ? "device" : "vm"}-${String(index).padStart(3, "0")}`, `192.0.${Math.floor(index / 250) + 2}.${index % 250 + 1}`, SITE_AMS, TENANT_CORE, ROLE_SERVER);
   }));
   const additionalSites = [
-    { id: "dense-site-campus", name: "Amsterdam Campus", latitude: "52.3676", longitude: "4.9041" },
-    { id: "dense-site-origin", name: "Equator Station", latitude: "0", longitude: "0" },
+    { id: "00000000-0000-4000-8000-000000004901", name: "Amsterdam Campus", latitude: "52.3676", longitude: "4.9041" },
+    { id: "00000000-0000-4000-8000-000000004902", name: "Equator Station", latitude: "0", longitude: "0" },
   ];
   for (const site of additionalSites) {
     insert("inventory/sites", { ...site, slug: site.id });
@@ -1676,6 +2084,11 @@ const DEMO_BRANDING: {
 };
 const userPreferences = new Map<string, unknown>();
 const instanceSettings = new Map<string, unknown>();
+const assistantKeyState: components["schemas"]["SecretFieldStateResponse"] = {
+  consumer_type: assistantTarget.consumerType, consumer_id: assistantTarget.consumerId,
+  owner_scope_type: assistantTarget.ownerScopeType, owner_scope_id: assistantTarget.ownerScopeId,
+  field_key: assistantTarget.fieldKey, enabled: true, has_value: true,
+};
 
 // SSO settings are synthetic and reset on reload. The demo signs in locally,
 // so OIDC starts disabled and enabling it does not add a login provider.
@@ -2392,8 +2805,45 @@ function demoLatestMetricItems() {
   ];
 }
 
+function renderedDemoLocalContext(value: unknown): unknown {
+  const rendered = structuredClone(value ?? {});
+  if (!rendered || typeof rendered !== "object" || Array.isArray(rendered)) return rendered;
+  const piping = (rendered as Record<string, unknown>).piping;
+  if (!piping || typeof piping !== "object" || Array.isArray(piping)) return rendered;
+  const connections = (piping as Record<string, unknown>).connections;
+  if (!connections || typeof connections !== "object" || Array.isArray(connections)) return rendered;
+  for (const [protocol, fields] of Object.entries({ ssh: ["password", "private_key"], rdp: ["username", "password"], vnc: ["password"] })) {
+    const config = (connections as Record<string, unknown>)[protocol];
+    for (const entry of Array.isArray(config) ? config : [config]) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const credentials = (entry as Record<string, unknown>).credentials;
+      if (!credentials || typeof credentials !== "object" || Array.isArray(credentials)) continue;
+      for (const field of fields) delete (credentials as Record<string, unknown>)[field];
+    }
+  }
+  return rendered;
+}
+
+let demoContentTypes: components["schemas"]["ContentTypeResponse"][];
+
 export const handlers = [
   ...provisioningHandlers,
+  ...(["devices", "virtual_machines"] as const).map(collection =>
+    http.get(`/api/v1/inventory/${collection}/:id/config-context`, ({ params }) => {
+      const entity = findById(`inventory/${collection}`, String(params.id));
+      if (!entity) return demoError(404, "Resource not found");
+      const contexts = rows("config-contexts").filter(context => context.is_active === true);
+      if (rows("config-context-bindings").length
+        || contexts.some(context => !context.data || typeof context.data !== "object" || Object.keys(context.data).length > 0)) {
+        return demoError(501, "Rendering configured contexts is not supported in the demo");
+      }
+      const sources = contexts.map(context => ({
+        context_id: context.id, context_name: String(context.name), weight: Number(context.weight),
+      })).sort((a, b) => a.weight - b.weight || a.context_name.localeCompare(b.context_name) || a.context_id.localeCompare(b.context_id));
+      const local = entity.local_context_data ?? null;
+      return HttpResponse.json({ rendered: renderedDemoLocalContext(local), local_context_data: local, sources } satisfies components["schemas"]["RenderedConfigContextResponse"]);
+    }),
+  ),
   http.get("/api/v1/rum/config", () =>
     HttpResponse.json({ enabled: true, default_enabled: true })),
   http.post("/api/v1/rum/report", () => new HttpResponse(null, { status: 204 })),
@@ -2427,7 +2877,7 @@ export const handlers = [
         session_shell: false,
       },
       config: {
-        api_key_configured: true,
+        api_key_configured: assistantKeyState.has_value,
         archive_retention_days: 30,
         base_url_configured: true,
         instance_enabled: true,
@@ -2440,6 +2890,22 @@ export const handlers = [
   ),
 
   // Canonical settings.
+  http.get("/api/v1/secret-fields", ({ request }) => {
+    const query = new URL(request.url).searchParams;
+    if (query.get("consumer_type") !== assistantKeyState.consumer_type) return;
+    return HttpResponse.json(query.get("consumer_id") === assistantKeyState.consumer_id ? [assistantKeyState] : []);
+  }),
+  http.put("/api/v1/secret-fields", async ({ request }) => {
+    const body = await request.json() as Partial<components["schemas"]["ApplySecretFieldIntentPayload"]> | null;
+    if (body?.consumer_type !== assistantKeyState.consumer_type) return;
+    if (body.consumer_id !== assistantKeyState.consumer_id || body.field_key !== assistantKeyState.field_key ||
+        body.owner_scope_type !== assistantKeyState.owner_scope_type || body.owner_scope_id !== assistantKeyState.owner_scope_id ||
+        !(body.intent === "clear" || (body.intent === "set" && typeof body.value === "string" && body.value.trim()))) {
+      return HttpResponse.json({ code: "VALIDATION_ERROR", message: "Invalid assistant key update" }, { status: 400 });
+    }
+    assistantKeyState.has_value = body.intent === "set";
+    return HttpResponse.json(assistantKeyState);
+  }),
   http.get("/api/v1/settings/effective", ({ request }) => {
     const url = new URL(request.url);
     const keys = (url.searchParams.get("keys") ?? "")
@@ -2523,24 +2989,14 @@ export const handlers = [
     const query = new URL(request.url).searchParams;
     const context = query.get("context") ?? "connections";
     const categories = CONNECTION_ORDERING_CATEGORIES;
-    const defaultField = context === "dcim.devicetype" ? "model" : context === "ipam.prefix" ? "prefix" : context === "ipam.ipaddress" ? "address" : "name";
-    const keys = context === "connections" ? Object.keys(CONNECTION_ORDERING_FIELDS) : [defaultField];
-    const fields = keys.map(field => ({ field, label_key: context === "connections" ? `connections.targets.${field}` : field, label: null, value_type: "text", category_entity: context === "connections" ? categories[field] ?? null : null, sortable: true, filterable: context !== "connections", searchable: context !== "connections", filter_operators: context !== "connections" ? ["eq", "neq", "contains"] : [] }));
-    const ordering = demoInventoryOrdering(context, defaultField);
+    const keys = context === "connections" ? Object.keys(CONNECTION_ORDERING_FIELDS) : [defaultOrderingField(context)];
+    const fields = keys.map(field => ({ field, label_key: context === "connections" ? CONNECTION_ORDERING_LABEL_KEYS[field] ?? field : field, label: null, value_type: "text", category_entity: context === "connections" ? categories[field] ?? null : null, sortable: true, filterable: context !== "connections", searchable: context !== "connections", filter_operators: context !== "connections" ? ["eq", "neq", "contains"] : [] }));
     const projection = query.get("projection");
     const requested = query.get("ordering");
+    const ordering = demoInventoryOrdering(context, requested);
+    if (!ordering) return demoError(400, "Invalid ordering");
     if (projection === "ordering" && context === "connections") {
-      let candidates = ordering;
-      if (requested !== null) {
-        try {
-          const parsed: unknown = JSON.parse(requested);
-          if (!Array.isArray(parsed)) return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
-          candidates = normalizeInventoryOrdering({ contexts: { [context]: parsed } }).contexts[context] ?? [];
-        } catch {
-          return HttpResponse.json({ message: "Invalid ordering" }, { status: 400 });
-        }
-      }
-      const selected = candidates.filter(item => fields.some(field => field.field === item.field
+      const selected = ordering.filter(item => fields.some(field => field.field === item.field
         && (!item.category_value_ids?.length || field.category_entity !== null)));
       return HttpResponse.json({ context, fields: fields.filter(field => selected.some(item => item.field === field.field)), ordering: selected });
     }
@@ -3314,8 +3770,8 @@ export const handlers = [
 
   // Scope fields consume the native bare-array metadata contract. These demo
   // template classes have no Tag memberships; the other declared classes do.
-  http.get("/api/v1/inventory/content-types", () =>
-    HttpResponse.json([
+  ...(() => {
+    demoContentTypes = [
       { id: DEMO_APPLICATION_CONTENT_TYPE, app_label: "inventory", model: "application", token: "inventory.application", label: "Application", supported_for_custom_fields: true },
       { id: "ct-application-role", app_label: "inventory", model: "applicationrole", token: "inventory.applicationrole", label: "Application Role", supported_for_custom_fields: false },
       { id: "ct-dataflow-group", app_label: "inventory", model: "dataflowgroup", token: "inventory.dataflowgroup", label: "Flow Group", supported_for_custom_fields: true },
@@ -3324,8 +3780,8 @@ export const handlers = [
       { id: "ct-wireless-lan-group", app_label: "wireless", model: "wirelesslangroup", token: "wireless.wirelesslangroup", label: "Wireless LAN Group", supported_for_custom_fields: true },
       { id: "ct-wireless-lan", app_label: "wireless", model: "wirelesslan", token: "wireless.wirelesslan", label: "Wireless LAN", supported_for_custom_fields: true },
       { id: "ct-wireless-link", app_label: "wireless", model: "wirelesslink", token: "wireless.wirelesslink", label: "Wireless Link", supported_for_custom_fields: true },
-      { id: "ct-device", app_label: "dcim", model: "device", token: "dcim.device", label: "Device", supported_for_custom_fields: true },
-      { id: "ct-vm", app_label: "virtualization", model: "virtualmachine", token: "virtualization.virtualmachine", label: "Virtual Machine", supported_for_custom_fields: true },
+      { id: "00000000-0000-4000-8000-000000006190", app_label: "dcim", model: "device", token: "dcim.device", label: "Device", supported_for_custom_fields: true },
+      { id: "00000000-0000-4000-8000-000000006191", app_label: "virtualization", model: "virtualmachine", token: "virtualization.virtualmachine", label: "Virtual Machine", supported_for_custom_fields: true },
       { id: "ct-site", app_label: "dcim", model: "site", token: "dcim.site", label: "Site", supported_for_custom_fields: true },
       { id: "00000000-0000-4000-8000-000000006182", app_label: "dcim", model: "sitetype", token: "dcim.sitetype", label: "Site Type", supported_for_custom_fields: true },
       { id: "00000000-0000-4000-8000-000000006183", app_label: "dcim", model: "devicerole", token: "dcim.devicerole", label: "Device Role", supported_for_custom_fields: true },
@@ -3354,8 +3810,26 @@ export const handlers = [
       tags: type.model !== "applicationrole" && !type.model.endsWith("template"),
       custom_fields: type.supported_for_custom_fields,
       change_dates: !type.model.endsWith("template") || type.model.startsWith("cooling"),
-    } })) satisfies components["schemas"]["ContentTypeResponse"][]),
-  ),
+    } })) satisfies components["schemas"]["ContentTypeResponse"][];
+    return [http.get("/api/v1/inventory/content-types", ({ request }) =>
+      HttpResponse.json(demoContentTypes.filter(type => {
+      const query = new URL(request.url).searchParams;
+      return (!query.has("app_label") || query.get("app_label") === type.app_label)
+        && (!query.has("model") || query.get("model") === type.model);
+      })),
+    )];
+  })(),
+  http.put("/api/v1/inventory/bookmarks", async ({ request }) => {
+    const parsed = bookmarkSchema.safeParse(await readBody(request));
+    if (!parsed.success) return demoError(400, "Invalid bookmark");
+    const item = parsed.data;
+    return HttpResponse.json(update("inventory/bookmarks", bookmarkKey(item.object_type, item.object_id), item));
+  }),
+  http.delete("/api/v1/inventory/bookmarks/:type/:id", ({ params }) => {
+    if (typeof params.type !== "string" || typeof params.id !== "string") return demoError(400, "Invalid bookmark");
+    remove("inventory/bookmarks", bookmarkKey(params.type, params.id));
+    return new HttpResponse(null, { status: 204 });
+  }),
   http.post("/api/v1/inventory/dataflows/endpoint-resolution", async ({ request }) =>
     demoDataflowEndpointResolution(await readBody(request)),
   ),
@@ -3420,8 +3894,8 @@ export const handlers = [
   http.get("/api/v1/inventory/prefixes/tree", ({ request }) =>
     demoPrefixTreeResponse(request),
   ),
-  http.get("/api/v1/inventory/prefixes/:id/next-available-prefix/preview", ({ request }) =>
-    demoPrefixPlanningPreview(request),
+  http.get("/api/v1/inventory/prefixes/:id/next-available-prefix/preview", ({ request, params }) =>
+    demoPrefixPlanningPreview(request, String(params.id)),
   ),
   http.get("/api/v1/inventory/cabling/endpoints", ({ request }) =>
     demoCablingEndpoints(request),
@@ -3450,10 +3924,34 @@ export const handlers = [
     }),
   ),
 
+  http.get("/api/v1/playbooks/site-runners", () => HttpResponse.json({ items: [] })),
   http.get("/api/v1/playbooks/run-groups/:id", ({ params }) => {
     const group = findById("playbooks/run-groups", String(params.id));
     return group ? HttpResponse.json({ run_group: group, runs: rows("playbooks/runs").filter((run) => run.run_group_id === group.id) }) : new HttpResponse(null, { status: 404 });
   }),
+  http.get("/api/v1/playbooks/run-groups/:id/console", ({ params, request }) => {
+    const group = findById("playbooks/run-groups", String(params.id));
+    if (!group || typeof group.dispatch_id !== "string" || typeof group.dispatch_attempt !== "number") return new HttpResponse(null, { status: 404 });
+    const query = new URL(request.url).searchParams;
+    if (query.has("dispatch_id") && query.get("dispatch_id") !== group.dispatch_id) return new HttpResponse(null, { status: 409 });
+    const cursor = Number(query.get("from_sequence") ?? 0);
+    const { limit } = demoPage(query, 64);
+    const source = group.id === SYNTHETIC_RUN_GROUP_ID ? SYNTHETIC_RUN_CHUNKS : [];
+    if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > source.length) return new HttpResponse(null, { status: 400 });
+    const next = Math.min(cursor + limit, source.length);
+    return HttpResponse.json({
+      dispatch_id: group.dispatch_id, dispatch_attempt: group.dispatch_attempt,
+      chunks: source.slice(cursor, next).map(({ sequence, bytes }) => ({ sequence, stream: "stdout", bytes: Array.from(bytes) })),
+      next_sequence: next, complete: next === source.length,
+    } satisfies components["schemas"]["ConsolePageSchema"]);
+  }),
+  // Simulated launches have no runner events or collected files.
+  ...(["run-groups/:id/events", "runs/:id/events", "runs/:id/artifacts"] as const).map(path =>
+    http.get(`/api/v1/playbooks/${path}`, ({ params, request }) => {
+      const owner = path.startsWith("run-groups/") ? "playbooks/run-groups" : "playbooks/runs";
+      if (!findById(owner, String(params.id))) return new HttpResponse(null, { status: 404 });
+      return HttpResponse.json({ items: [], total: 0, ...demoPage(new URL(request.url).searchParams) });
+    })),
 
   http.get("/api/v1/playbooks/projects/:id/revisions/:revisionId", ({ params }) => {
     const revision = demoRevisions.get(String(params.revisionId));
@@ -3481,12 +3979,16 @@ export const handlers = [
         entries.set(change.to, { ...entry, path: change.to });
       } else return new HttpResponse(null, { status: 400 });
     }
-    const revision: components["schemas"]["ProjectRevision"] = { project_id: project.id, revision_id: crypto.randomUUID(), created_at: new Date().toISOString(), tree_sha256: "0".repeat(64), entries: [...entries.values()] };
-    demoRevisions.set(revision.revision_id, revision);
-    update("playbooks/projects", project.id, { current_revision_id: revision.revision_id });
-    return HttpResponse.json(revision, { status: 201 });
+    return HttpResponse.json(newRevision(project.id, [...entries.values()]), { status: 201 });
   }),
 
+  http.post("/api/v1/playbooks/target-sets/preview", async ({ request }) => {
+    let body: unknown;
+    try { body = await request.json(); }
+    catch { return demoError(400, "Invalid demo target preview"); }
+    return demoDraftTargetPreview(body);
+  }),
+  http.get("/api/v1/playbooks/target-sets/facets", ({ request }) => demoTargetFacets(new URL(request.url))),
   http.all("/api/v1/playbooks", automationRequest),
   http.all("/api/v1/playbooks/*", automationRequest),
 
@@ -3514,11 +4016,28 @@ export const handlers = [
       ? HttpResponse.json(principal)
       : HttpResponse.json({ code: "NOT_FOUND", message: "Source service principal not found" }, { status: 404 });
   }),
+  http.get("/api/v1/providers/:id/source-catalogue", ({ params, request }) => {
+    const id = String(params.id);
+    const direction = z.enum(["pull", "push", "bidirectional"]).safeParse(new URL(request.url).searchParams.get("direction") ?? "pull");
+    if (!direction.success) return demoError(400, "Invalid source catalogue direction");
+    if (!findById("providers", id)) return demoError(404, "Provider not found");
+    const catalogue = demoSourceCatalogue(id, direction.data);
+    return catalogue ? HttpResponse.json(catalogue) : demoError(501, "Source declaration not simulated for this provider");
+  }),
   http.patch("/api/v1/providers/:id/service-principal", ({ params }) =>
     demoSourcePrincipal(String(params.id))
       ? HttpResponse.json({ code: "FORBIDDEN", message: "Demo source identity is read-only" }, { status: 403 })
       : HttpResponse.json({ code: "NOT_FOUND", message: "Source service principal not found" }, { status: 404 }),
   ),
+  http.get("/api/v1/sync/targets/local-inventory/resources", ({ request }) => {
+    const providerId = new URL(request.url).searchParams.get("provider_id");
+    const provider = providerId ? findById("providers", providerId) : undefined;
+    if (providerId && !provider) return demoError(404, "Provider not found");
+    return HttpResponse.json({
+      resources: demoInventoryTargets,
+      provider_enabled: provider ? provider.is_enabled === true : undefined,
+    } satisfies components["schemas"]["LocalInventoryResourcesResponse"]);
+  }),
   http.get("/api/v1/sync/mapping-configurations", ({ request }) => {
     const url = new URL(request.url);
     const providerId = url.searchParams.get("provider_id");
@@ -3541,9 +4060,31 @@ export const handlers = [
       ? HttpResponse.json({ schedule, occurrences: [] })
       : HttpResponse.json({ code: "NOT_FOUND", message: "Pull schedule not found" }, { status: 404 });
   }),
-  http.get("/api/v1/sync/jobs/latest", () =>
-    HttpResponse.json({ code: "NOT_FOUND", message: "No sync job" }, { status: 404 }),
-  ),
+  http.post("/api/v1/sync/jobs", async ({ request }) => {
+    const body = await request.json().catch(() => null);
+    const parsed = z.object({ provider_id: uuid, mapping_version: z.string().min(1) }).safeParse(body);
+    if (!parsed.success) return HttpResponse.json({ code: "VALIDATION_ERROR", message: "Invalid sync job" }, { status: 400 });
+    const providerId = parsed.data.provider_id.toLowerCase();
+    const provider = findById("providers", providerId);
+    const mapping = findById("sync/mapping-configurations", parsed.data.mapping_version);
+    if (!provider || !mapping || provider.is_enabled !== true || mapping.provider_id !== providerId
+      || !isRunnableMappingConfiguration(mapping)) {
+      return HttpResponse.json({ code: "VALIDATION_ERROR", message: "Provider or mapping is not runnable" }, { status: 400 });
+    }
+    const now = new Date().toISOString();
+    const job: components["schemas"]["SyncJobResponse"] = {
+      id: crypto.randomUUID(), provider_id: providerId, mapping_version: parsed.data.mapping_version,
+      status: "completed", started_at: now, finished_at: now, stats: {},
+    };
+    insert("sync/jobs", job);
+    return HttpResponse.json(job);
+  }),
+  http.get("/api/v1/sync/jobs/latest", ({ request }) => {
+    const providerId = uuid.safeParse(new URL(request.url).searchParams.get("provider_id"));
+    if (!providerId.success) return HttpResponse.json({ code: "VALIDATION_ERROR", message: "Invalid provider" }, { status: 400 });
+    const job = rows("sync/jobs").find((item) => item.provider_id === providerId.data.toLowerCase());
+    return job ? HttpResponse.json(syncJobReport(job)) : HttpResponse.json({ code: "NOT_FOUND", message: "No sync job" }, { status: 404 });
+  }),
   http.get("/api/v1/sync/jobs", ({ request }) => {
     const query = new URL(request.url).searchParams;
     const providerId = uuid.safeParse(query.get("provider_id"));
@@ -3556,7 +4097,12 @@ export const handlers = [
     if (!findById("providers", providerId.data.toLowerCase())) {
       return HttpResponse.json({ code: "NOT_FOUND", message: "Provider not found" }, { status: 404 });
     }
-    return HttpResponse.json({ items: [], total: 0, limit, offset });
+    const page = listEnvelope("sync/jobs", { limit, offset, filter: (job) => job.provider_id === providerId.data.toLowerCase() });
+    return HttpResponse.json({ ...page, items: page.items.map(syncJobListItem) } satisfies components["schemas"]["SyncJobListResponse"]);
+  }),
+  http.get("/api/v1/sync/jobs/:id", ({ params }) => {
+    const job = findById("sync/jobs", String(params.id).toLowerCase());
+    return job ? HttpResponse.json(syncJobResponse(job)) : HttpResponse.json({ code: "NOT_FOUND", message: "Sync job not found" }, { status: 404 });
   }),
 
   // ── Generic stateful CRUD over the in-memory store ─────────────────────────
@@ -3564,6 +4110,10 @@ export const handlers = [
   // and BEFORE the catch-all. Navigating any covered area shows seeded data and
   // create/edit/delete mutate the store (reflected on the next refetch). A page
   // reload re-imports the store module → re-seeds → demo resets to a clean state.
+  http.get("/api/v1/webhooks/event-catalog", () =>
+    HttpResponse.json({ items: demoWebhookEvents } satisfies components["schemas"]["WebhookEventCatalogResponse"])),
+  http.get("/api/v1/user/settings/api-tokens/scope-catalog", () =>
+    HttpResponse.json({ items: demoTokenScopes } satisfies components["schemas"]["UserApiTokenScopeCatalogResponse"])),
   ...crudHandlers(),
 
   // Catch-all: any other GET still returns a valid envelope (stateful where the
@@ -3760,12 +4310,33 @@ async function crudCreate(key: string, request: Request, fallbackKey?: string): 
   const targetKey = inCrudArea(key) ? key : fallbackKey && inCrudArea(fallbackKey) ? fallbackKey : null;
   if (!targetKey) return new HttpResponse(null, { status: 204 });
   const body = await readBody(request);
+  if (targetKey === "inventory/contact-assignments" && typeof body.object_type === "string"
+    && !demoContentTypes.some(type => type.token === body.object_type)) return demoError(400, "Unsupported content type");
   return HttpResponse.json(shapeRecord(targetKey, insert(targetKey, normalizeCreate(targetKey, body))), { status: 201 });
 }
 
 async function crudUpdate(key: string, id: string | undefined, request: Request): Promise<Response> {
   if (!id || NON_CRUD_POST_SEGMENTS.has(id)) return new HttpResponse(null, { status: 204 });
   if (!inCrudArea(key)) return new HttpResponse(null, { status: 204 });
+  if (key === "inventory/devices" || key === "inventory/virtual_machines") {
+    const host = findById(key, id);
+    if (!host) return demoError(404, "Resource not found");
+    if (request.method === "PATCH") {
+      const body = await readBody(request);
+      const addition = typeof body.append_comments === "string" ? body.append_comments.trim() : "";
+      if (Object.keys(body).length !== 1 || !addition || [...addition].length > 4000) return demoError(400, "Invalid comment addition");
+      const current = typeof host.comments === "string" ? host.comments : "";
+      const comments = `${current}${current && !current.endsWith("\n") ? "\n" : ""}${addition}`;
+      update(key, id, { comments });
+      return HttpResponse.json({ id, comments });
+    }
+    try {
+      const body: unknown = await request.clone().json();
+      if (!body || typeof body !== "object" || Array.isArray(body)) return demoError(400, "Invalid request body");
+    } catch {
+      return demoError(400, "Invalid request body");
+    }
+  }
   const body = await readBody(request);
   return HttpResponse.json(shapeRecord(key, update(key, id, key === "monitoring/profile-assignments" || key === "monitoring/profiles" || key === "inventory/contact-assignments" ? normalizeCreate(key, body) : body)));
 }
@@ -3798,8 +4369,11 @@ const NON_CRUD_POST_SEGMENTS = new Set([
  * areas need nothing beyond the raw body + generated id.
  */
 function normalizeCreate(key: string, body: Record<string, unknown>): Record<string, unknown> {
+  if (key === "inventory/saved-filters") return {
+    description: "", slug: "", is_default: false, ...body, owner_user_id: SESSION_USER.user_id, validation_issues: [],
+  };
   if (key === "inventory/contact-assignments" && typeof body.object_type === "string") return {
-    ...body, content_type: body.object_type === "inventory.application" ? DEMO_APPLICATION_CONTENT_TYPE : null,
+    ...body, content_type: demoContentTypes.find(type => type.token === body.object_type)?.id ?? null,
   };
   if (key === "inventory/wireless_lans" || key === "inventory/wireless_links") {
     return { status: key === "inventory/wireless_lans" ? "active" : "connected", ...body };

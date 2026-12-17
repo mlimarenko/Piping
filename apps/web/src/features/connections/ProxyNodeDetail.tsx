@@ -8,11 +8,11 @@ import { AccessDenied } from "@/shared/auth/permissions";
 import { ApiError } from "@/shared/api/client";
 import { useApiMutation } from "@/shared/api/hooks";
 import { Button } from "@/shared/ui-primitives/button";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
-import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
 import PageState from "@/shared/ui-shared/PageState";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import { notify } from "@/shared/lib/notifications";
@@ -59,7 +59,7 @@ export default function ProxyNodeDetail() {
       <Button asChild variant="ghost"><Link to={PROXY_NODES_ROUTE}><ArrowLeft className="size-4" />{t("proxyNodes.backToList")}</Link></Button>
       {(can("UPDATE", "PROXY_NODE", "entry") || can("DELETE", "PROXY_NODE", "entry")) && <RowActions label={`${t("actions")}: ${node.name}`} ref={actionTrigger}>
         {can("UPDATE", "PROXY_NODE", "entry") && <DropdownMenuItem asChild><Link to={proxyNodeEditHref(node.id)}><Pencil aria-hidden="true" />{t("edit")}</Link></DropdownMenuItem>}
-        {can("DELETE", "PROXY_NODE", "entry") && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteOpen(true)} disabled={mutation.isPending}><Trash2 aria-hidden="true" />{t("delete")}</DropdownMenuItem>}
+        {can("DELETE", "PROXY_NODE", "entry") && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteOpen(true)} disabled={mutation.isPending}><Trash2 aria-hidden="true" />{t("delete")}</DropdownMenuItem>}
       </RowActions>}
     </>} />
     {error && <p role="alert" className="text-destructive">{error}</p>}
@@ -79,7 +79,7 @@ export default function ProxyNodeDetail() {
       <AlertDialogHeader><AlertDialogTitle>{t("proxyNodes.deleteTitle")}</AlertDialogTitle><AlertDialogDescription>
         <Trans i18nKey="proxyNodes.deleteDescription" values={{ name: node.name }} components={{ 1: <strong /> }} />
       </AlertDialogDescription></AlertDialogHeader>
-      <AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction disabled={!can("DELETE", "PROXY_NODE", "entry") || mutation.isPending} onClick={() => { if (can("DELETE", "PROXY_NODE", "entry")) mutation.mutate(node.id); }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction></AlertDialogFooter>
+      <DialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction disabled={!can("DELETE", "PROXY_NODE", "entry") || mutation.isPending} onClick={() => { if (can("DELETE", "PROXY_NODE", "entry")) mutation.mutate(node.id); }} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction></DialogFooter>
     </AlertDialogContent></AlertDialog>
   </div>;
 }

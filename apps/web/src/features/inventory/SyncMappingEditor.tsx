@@ -25,11 +25,11 @@ import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import PageState from "@/shared/ui-shared/PageState";
-import { Switch } from "@/shared/ui-primitives/switch";
 import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
-import { cn } from "@/shared/lib/utils";
+import PageState from "@/shared/ui-shared/PageState";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import type { MappingConfiguration, MappingTarget, EntityMapping, FieldMapping } from "@/shared/api/types";
+import type { components } from "@/shared/api/schema.gen";
 import { listProviders } from "@/features/inventory/sync-api";
 import {
   describeSourceValue,
@@ -38,23 +38,32 @@ import {
   updateMappingConfiguration,
   effectiveFieldRoots,
   getSourceCatalogue,
+  hasLiteralTransformTypeMismatch,
+  isEditableMappingVersion,
   isRunnableMappingConfiguration,
   listLocalInventoryResources,
   localInventoryResourcesQueryKey,
   mappingConfigurationQueryKey,
+  providerDirectionCapability,
+  sourceCatalogueQueryKey,
   sourceFieldRoot,
   type SourceCatalogueField,
 } from "@/features/inventory/sync-mapping-api";
 
 import { canonicalSyncMappingRef, SYNC_MAPPINGS_ROUTE, syncMappingHref, syncMappingNavigation } from "./syncMappingRoutes";
-import { isSyncId, syncSourceDetailHref, SYNC_PROVIDER_PARAM } from "./syncSections";
+import { isSyncId, syncInFlightRunHref, syncProviderQuery, syncSourceDetailHref, SYNC_PROVIDER_PARAM } from "./syncSections";
+import SyncSourceReference from "./SyncSourceReference";
 
 import FieldTreeRail from "@/features/inventory/components/sync-mapping/FieldTreeRail";
+import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import ExpressionBuilder from "@/features/inventory/components/sync-mapping/ExpressionBuilder";
 import PreviewDiff from "@/features/inventory/components/sync-mapping/PreviewDiff";
 import ConflictDialog from "@/features/inventory/components/sync-mapping/ConflictDialog";
 import AddEntityDialog from "@/features/inventory/components/sync-mapping/AddEntityDialog";
 import BoundSelectionPreview from "@/features/inventory/components/sync-mapping/BoundSelectionPreview";
+import ProspectiveQemuPreview from "@/features/inventory/components/sync-mapping/ProspectiveQemuPreview";
+import ResourceSelection from "@/features/inventory/components/sync-mapping/ResourceSelection";
+import { predicateEditsAllowed, predicateFields } from "./selectionPredicates";
 
 type EditorMode = "create" | "edit" | "readonly";
 
@@ -88,6 +97,7 @@ function makeDraftConfiguration(providerId: string, name: string): MappingConfig
     status: "active",
     direction: "pull",
     conflict_mode: "source_wins",
+    absence_policy: "retain_and_report",
     entity_mappings: [],
     created_at: now,
     in_flight_job_count: 0,
@@ -185,7 +195,6 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
   // save/persist action when they hold UPDATE on inventory; navigation/preview stay.
   const { can, scopeKey } = usePermissions();
   const canWrite = can(mode === "create" ? "CREATE" : "UPDATE", "INVENTORY");
-  const isReadonly = mode === "readonly" || !canWrite;
 
   const { selectedField, setSelectedField, selectedEntityId, setSelectedEntityId, activeTab, setActiveTab } = selection;
   const [initialDraft] = useState<MappingConfiguration | null>(() =>
@@ -197,6 +206,8 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
        : null,
   );
   const [draft, setDraft] = useState<MappingConfiguration | null>(initialDraft);
+  const [draftSource, setDraftSource] = useState<MappingConfiguration | null>(null);
+  const [selectionInputPending, setSelectionInputPending] = useState(false);
   const saveInFlight = useRef(false);
   const [authoringGeneration, setAuthoringGeneration] = useState(0);
   const authoringGenerationRef = useRef(0);
@@ -207,11 +218,6 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     authoringGenerationRef.current = nextGeneration;
     setAuthoringGeneration(nextGeneration);
   };
-  const changeDraft = useCallback((update: SetStateAction<MappingConfiguration | null>) => {
-    if (saveInFlight.current || authoringGeneration !== authoringGenerationRef.current) return false;
-    setDraft(update);
-    return true;
-  }, [authoringGeneration]);
   const [conflictDialogOpen, setConflictDialogOpen] = useState(false);
   const [conflictData, setConflictData] = useState<{
     newVersion: number;
@@ -220,11 +226,17 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     newId?: string;
   } | null>(null);
   const [addEntityOpen, setAddEntityOpen] = useState(false);
+  const fieldEditor = useRef<HTMLElement>(null);
+  const addFocus = useCollectionPreviewFocus(fieldEditor);
+  const openAddEntity = () => {
+    if (document.activeElement instanceof HTMLElement) addFocus.capture(document.activeElement);
+    setAddEntityOpen(true);
+  };
 
   // ── Fetch existing config ─────────────────────────────────
 
   const providersQuery = useQuery({
-    queryKey: ["sync", "providers", "mapping-editor"],
+    queryKey: ["sync", "providers", "mapping-editor", scopeKey],
     queryFn: () => listProviders({ limit: 100, offset: 0, order: "asc" }),
     enabled: mode === "create",
   });
@@ -235,26 +247,47 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     enabled: !!id && mode !== "create",
     staleTime: 0,
     refetchOnMount: "always",
+    // Raw JSON number tokens must not be copied into ordinary objects by
+    // TanStack's deep structural sharing during a refetch.
+    structuralSharing: false,
   });
+  const historical = mode !== "create" && !!configQuery.data && !isEditableMappingVersion(configQuery.data);
+  const isReadonly = mode === "readonly" || !canWrite || historical;
 
-  const defaultProviderId = routeProviderId ?? providersQuery.data?.items[0]?.id ?? "";
+  const changeDraft = useCallback((update: SetStateAction<MappingConfiguration | null>) => {
+    if (isReadonly || saveInFlight.current || authoringGeneration !== authoringGenerationRef.current) return false;
+    const saved = configQuery.data;
+    if (configQuery.isSuccess && saved && saved.id === id) setDraftSource(first => first ?? saved);
+    setDraft(update);
+    return true;
+  }, [authoringGeneration, configQuery.data, configQuery.isSuccess, id, isReadonly]);
+
+  const providers = providersQuery.isSuccess ? providersQuery.data.items : [];
+  const defaultProviderId = routeProviderId ?? providers[0]?.id ?? "";
 
   // Target choices: the typed local inventory (the only supported runnable
   // target) plus any provider as an explicit remote target. Never implicit.
   const targetOptions = [
     { value: "local_inventory", label: t("sync.mapping.targetLocalInventory", "Local inventory") },
-    ...(providersQuery.data?.items ?? []).map((provider) => ({
-      value: `provider:${provider.id}`,
-      label: `${t("sync.mapping.targetProvider", "Provider")}: ${provider.name}`,
-    })),
+    ...providers
+      .filter((provider) => providerDirectionCapability(provider.providerId) === "write")
+      .map((provider) => ({
+        value: `provider:${provider.id}`,
+        label: `${t("sync.mapping.targetProvider", "Provider")}: ${provider.name}`,
+      })),
   ];
 
+  // A draft belongs to the configuration it was started from; another saved
+  // mapping must not inherit its edits, invalid literal text or error state.
+  const draftForId = draft && (mode === "create" || draft.id === id) ? draft : null;
   // Initialize draft from server data when loaded
   const draftWithDefaults =
-    mode === "create" && draft
-      ? { ...draft, provider_id: draft.provider_id || defaultProviderId }
-      : draft;
-  const config = isReadonly ? configQuery.data ?? null : draftWithDefaults ?? configQuery.data ?? null;
+    mode === "create" && draftForId
+      ? { ...draftForId, provider_id: draftForId.provider_id || defaultProviderId }
+      : draftForId;
+  const config = mode !== "create" && configQuery.data?.id !== id
+    ? null
+    : isReadonly ? configQuery.data ?? null : draftWithDefaults ?? configQuery.data ?? null;
 
   // Two separate owners, resolved by their own keys:
   //  · source metadata and the effective field grant come from the provider's
@@ -262,22 +295,38 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
   //  · target fields come from the native catalogue entry of the current
   //    entity mapping's target model, never from the source entity.
   const catalogueMapping = config?.entity_mappings.find((em) => em.id === selectedEntityId);
-  const selectedSourceEntity = catalogueMapping?.source_entity;
+  const selectedSourceEntity = (catalogueMapping
+    ?? config?.entity_mappings.find((em) => em.id === selectedField?.entityId))?.source_entity;
   const selectedTargetEntity = catalogueMapping?.target_entity;
   const providerId = config?.provider_id ?? "";
   const mappingDirection = config?.direction ?? "pull";
   const isLocalTarget = config?.target?.kind === "local_inventory";
+  // The addressed provider type owns the direction capability. The same query
+  // backs SyncSourceReference, so reading it here adds no second request.
+  const sourceProviderQuery = useQuery({
+    ...syncProviderQuery(providerId, scopeKey),
+    enabled: mode !== "create" && isSyncId(providerId),
+  });
+  const targetProviderId = config?.target.kind === "provider" ? config.target.provider_id : "";
+  const targetProviderQuery = useQuery({
+    ...syncProviderQuery(targetProviderId, scopeKey),
+    enabled: mode !== "create" && isSyncId(targetProviderId),
+  });
 
   const sourceCatalogueQuery = useQuery({
-    queryKey: ["sync", "source-catalogue", providerId, mappingDirection, scopeKey],
+    queryKey: sourceCatalogueQueryKey(providerId, mappingDirection, scopeKey),
     queryFn: () => getSourceCatalogue(providerId, mappingDirection),
     enabled: isLocalTarget && Boolean(providerId) && Boolean(selectedSourceEntity),
+    staleTime: 30_000,
+    refetchOnMount: "always",
   });
   // A retained cache entry after a failed refetch is not a current grant.
   const sourceCatalogueCurrent =
     !sourceCatalogueQuery.isPending &&
     !sourceCatalogueQuery.isFetching &&
-    !sourceCatalogueQuery.isError;
+    !sourceCatalogueQuery.isError &&
+    !sourceCatalogueQuery.isStale &&
+    sourceCatalogueQuery.isFetchedAfterMount;
   const catalogue = sourceCatalogueQuery.data ?? null;
   const sourceResource = sourceCatalogueCurrent
     ? catalogue?.resources.find((resource) => resource.entity === selectedSourceEntity) ?? null
@@ -296,8 +345,8 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     .map((field) => field.name);
 
   const draftCreateEntities =
-    !isReadonly && draft && isLocalTarget && (mappingDirection === "pull" || mappingDirection === "bidirectional")
-      ? draft.entity_mappings.filter((entity) => entity.enabled)
+    !isReadonly && draftForId && isLocalTarget && (mappingDirection === "pull" || mappingDirection === "bidirectional")
+      ? draftForId.entity_mappings.filter((entity) => entity.enabled)
       : [];
   const canReadNativeCatalogue = can("READ", "INVENTORY", "entry");
   const nativeTargetQuery = useQuery({
@@ -350,7 +399,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
   // ── Save mutation ─────────────────────────────────────────
 
   const saveMutation = useApiMutation({
-    mutationFn: async (payload: MappingConfiguration) => {
+    mutationFn: async ({ payload, original }: { payload: MappingConfiguration; original?: MappingConfiguration | null }) => {
       if (mode === "create") {
         return createMappingConfiguration({
           logical_id: payload.logical_id,
@@ -359,51 +408,23 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
           target: payload.target,
           direction: payload.direction,
           conflict_mode: payload.conflict_mode,
+          absence_policy: payload.absence_policy,
           entity_mappings: payload.entity_mappings,
+          ...(payload.selection !== undefined && { selection: payload.selection }),
         });
       }
-      return updateMappingConfiguration(id!, {
+      // Compare with the version the draft came from, not a later cache response.
+      // Omitted fields keep their original JSON numbers on the server.
+      if (!id || original?.id !== id || payload.id !== id) throw new Error(t("sync.mapping.loadConfigError"));
+      return updateMappingConfiguration(id, {
         name: payload.name,
         direction: payload.direction,
         conflict_mode: payload.conflict_mode,
-        entity_mappings: payload.entity_mappings,
-      });
+        ...(payload.entity_mappings !== original.entity_mappings && { entity_mappings: payload.entity_mappings }),
+        ...(payload.selection_numbers_exact !== false && payload.selection !== undefined && payload.selection !== original.selection
+          && { selection: payload.selection }),
+      }, original);
     },
-    onSuccess: (saved) => {
-      qc.setQueryData(mappingConfigurationQueryKey(saved.id, scopeKey), saved);
-      setDraft(null);
-      void qc.invalidateQueries({ queryKey: ["sync", "mapping-configurations"] });
-      notify("success",
-        t("sync.mapping.savedAsVersion", "Saved as v{{version}}", {
-          version: saved.version,
-        }),
-      );
-      void navigate(editorNavigation(saved.id));
-    },
-    onError: (err: ApiError) => {
-      // Structured error payloads arrive on `ApiError.details`; there is no
-      // `body`. A version conflict is only actionable when the backend actually
-      // named the newer version — anything else is reported as a failed save
-      // rather than inventing a version number.
-      const conflict = (err.status === 409 ? err.details : null) as {
-        latest_version?: number;
-        latest_id?: string;
-        saved_by?: string;
-        saved_at?: string;
-      } | null;
-      if (conflict && typeof conflict.latest_version === "number") {
-        setConflictData({
-          newVersion: conflict.latest_version,
-          newId: conflict.latest_id,
-          savedBy: conflict.saved_by,
-          savedAt: conflict.saved_at,
-        });
-        setConflictDialogOpen(true);
-        return;
-      }
-      notify("error", t("sync.mapping.saveFailed", "Save failed"));
-    },
-    onSettled: () => { saveInFlight.current = false; },
   });
 
   // ── Draft mutation helpers ────────────────────────────────
@@ -447,9 +468,23 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     [changeDraft, configQuery.data],
   );
 
+  const updateResourceSelection = useCallback(
+    (resource: string, value: components["schemas"]["ObjectSelection"]) => {
+      changeDraft((prev) => {
+        const base = prev ?? configQuery.data;
+        if (!base) return prev;
+        return {
+          ...base,
+          selection: { ...base.selection, filters: { ...base.selection?.filters, [resource]: value } },
+        };
+      });
+    },
+    [changeDraft, configQuery.data],
+  );
+
   const addEntityMapping = useCallback((em: EntityMapping) => {
     if (saveInFlight.current) return false;
-    const base = draft ?? configQuery.data ?? makeDraftConfiguration(
+    const base = draftForId ?? configQuery.data ?? makeDraftConfiguration(
       defaultProviderId,
       t("sync.mapping.defaultConfigName", "New mapping configuration"),
     );
@@ -468,7 +503,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     setSelectedField(null);
     setSelectedEntityId(em.id);
     return true;
-  }, [changeDraft, configQuery.data, defaultProviderId, draft, t, setSelectedField, setSelectedEntityId]);
+  }, [changeDraft, configQuery.data, defaultProviderId, draftForId, t, setSelectedField, setSelectedEntityId]);
 
   const selectField = useCallback((field: SelectedField) => {
     setSelectedEntityId(null);
@@ -483,7 +518,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
   const addFieldMapping = useCallback(
     (entityId: string, field: FieldMapping) => {
       if (saveInFlight.current) return false;
-      const base = draft ?? configQuery.data ?? null;
+      const base = draftForId ?? configQuery.data ?? null;
       if (!base) return false;
 
       const entity = base.entity_mappings.find((em) => em.id === entityId);
@@ -519,7 +554,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
       );
       return true;
     },
-    [changeDraft, configQuery.data, draft, t, setSelectedEntityId, setSelectedField, setActiveTab],
+    [changeDraft, configQuery.data, draftForId, t, setSelectedEntityId, setSelectedField, setActiveTab],
   );
 
   // ── Loading ───────────────────────────────────────────────
@@ -560,15 +595,33 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
 
   const editingLocked = isReadonly || saveMutation.isPending;
   const currentConfig = config ?? configQuery.data ?? null;
-  const dirty = !isReadonly && !!draft && JSON.stringify(draft) !== JSON.stringify(
+  const original = draftSource ?? configQuery.data;
+  const currentCatalogue = sourceCatalogueCurrent ? catalogue : null;
+  const predicatesAllowed = predicateEditsAllowed(original?.selection, currentConfig?.selection, currentCatalogue);
+  const refreshCatalogue = () => { void sourceCatalogueQuery.refetch(); };
+  const selectionPrecisionUnavailable = currentConfig?.selection_numbers_exact === false;
+  const savedSelectionCurrent = configQuery.isSuccess && !configQuery.isFetching
+    && configQuery.data?.id === id && original?.id === id && currentConfig?.selection === original?.selection;
+  const selectionProblems = currentConfig ? [
+    ...(currentConfig.direction !== "pull" ? [t("sync.mapping.selection.requiresPull")] : []),
+    ...(currentConfig.target.kind !== "local_inventory" ? [t("sync.mapping.selection.requiresLocal")] : []),
+    ...(currentConfig.conflict_mode !== "source_wins" ? [t("sync.mapping.selection.requiresSource")] : []),
+    ...(currentConfig.absence_policy !== "retain_and_report" ? [t(
+      currentConfig.absence_policy === "delete_source_owned"
+        ? "sync.mapping.selection.requiresRetain"
+        : "sync.mapping.selection.unknownPolicy",
+    )] : []),
+  ] : [];
+  const dirty = !isReadonly && (selectionInputPending || (!!draftForId && JSON.stringify(draftForId) !== JSON.stringify(
     mode === "create" ? initialDraft : configQuery.data,
-  );
+  )));
   const savedConfig = configQuery.isSuccess && configQuery.fetchStatus === "idle" ? configQuery.data : undefined;
-  const boundPreviewId =
+  // A newer draft takes over editing, but not preview of the still-active version.
+  const previewVersion =
     mode !== "create" && canonicalId && savedConfig?.id === canonicalId &&
-    savedConfig.is_latest && !savedConfig.retired_at && savedConfig.has_selection &&
+    typeof savedConfig.is_latest === "boolean" && savedConfig.selection != null &&
     isRunnableMappingConfiguration(savedConfig) && can("EXECUTE", "INVENTORY", "entry")
-      ? savedConfig.id
+      ? savedConfig
       : undefined;
   const selectedEntityMapping = currentConfig?.entity_mappings.find(
     (em) => em.id === selectedField?.entityId,
@@ -576,31 +629,81 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
   const selectedEntityOnly = selectedEntityId
     ? currentConfig?.entity_mappings.find((em) => em.id === selectedEntityId) ?? null
     : null;
+  const selectedResource = (selectedEntityOnly ?? selectedEntityMapping)?.source_entity;
   const selectedFieldMapping = selectedEntityMapping?.field_mappings.find(
     (fm) => fm.id === selectedField?.fieldId,
   );
-  const providers = providersQuery.data?.items ?? [];
   const entityCount = currentConfig?.entity_mappings.length ?? 0;
   const fieldCount =
     currentConfig?.entity_mappings.reduce(
       (sum, entity) => sum + entity.field_mappings.length,
       0,
     ) ?? 0;
+  const sourceProviderType = mode === "create"
+    ? providers.find((provider) => provider.id === currentConfig?.provider_id)?.providerId
+    : sourceProviderQuery.isSuccess ? sourceProviderQuery.data?.providerId : undefined;
+  const currentTarget = currentConfig?.target;
+  const targetProviderType = mode === "create"
+    ? currentTarget?.kind === "provider"
+      ? providers.find((provider) => provider.id === currentTarget.provider_id)?.providerId
+      : undefined
+    : targetProviderQuery.isSuccess ? targetProviderQuery.data?.providerId : undefined;
+  const sourceWriteCapability = providerDirectionCapability(sourceProviderType);
+  const directionRequiresWrite = (currentConfig?.direction ?? "pull") !== "pull";
+  const directionUnsupported = directionRequiresWrite && sourceWriteCapability !== "write";
+  const targetUnsupported = currentTarget?.kind === "provider"
+    && providerDirectionCapability(targetProviderType) !== "write";
   const saveDisabled =
     saveMutation.isPending ||
+    selectionInputPending ||
+    !predicatesAllowed ||
+    (selectionPrecisionUnavailable && !savedSelectionCurrent) ||
+    (currentConfig?.selection != null && selectionProblems.length > 0) ||
     !currentConfig ||
     !currentConfig.name.trim() ||
-    !currentConfig.provider_id;
+    !currentConfig.provider_id ||
+    directionUnsupported ||
+    targetUnsupported ||
+    hasLiteralTransformTypeMismatch(currentConfig.entity_mappings);
 
   const identityFields = [
-    { label: t("sync.mapping.providerLabel", "Provider"), value: currentConfig?.provider_id ?? "" },
-    { label: t("sync.mapping.targetLabel", "Target"), value: currentConfig?.target.kind === "provider" ? `${t("sync.mapping.targetProvider", "Provider")}: ${currentConfig.target.provider_id}` : t("sync.mapping.targetLocalInventory", "Local inventory") },
+    {
+      label: t("sync.mapping.providerLabel"),
+      value: currentConfig?.provider_id && <SyncSourceReference providerId={currentConfig.provider_id} />,
+    },
+    {
+      label: t("sync.mapping.targetLabel"),
+      value: currentConfig?.target.kind === "provider"
+        ? <SyncSourceReference providerId={currentConfig.target.provider_id} copyLabel={t("sync.mapping.targetLabel")} />
+        : t("sync.mapping.targetLocalInventory"),
+    },
   ];
-  const directionOptions = [
+  const allDirectionOptions = [
     { value: "pull", label: t("sync.mapping.directionPull", "Pull") },
     { value: "push", label: t("sync.mapping.directionPush", "Push") },
     { value: "bidirectional", label: t("sync.mapping.directionBidirectional", "Bidirectional") },
   ] satisfies Array<{ value: MappingConfiguration["direction"]; label: string }>;
+  const directionLabel = (value: MappingConfiguration["direction"]) =>
+    allDirectionOptions.find((option) => option.value === value)?.label ?? value;
+  const sourceCapabilityResolved = mode === "create"
+    ? providersQuery.isFetched
+    : !providerId || !isSyncId(providerId) || sourceProviderQuery.isFetched;
+  // Keep an unsupported saved choice visible rather than silently rewriting it;
+  // it stays disabled so the only offered correction is Pull.
+  const allowedDirectionOptions = sourceWriteCapability === "write"
+    ? allDirectionOptions
+    : allDirectionOptions.filter((option) => option.value === "pull");
+  const currentDirectionOption = allDirectionOptions.find(
+    (option) => option.value === (currentConfig?.direction ?? "pull"),
+  );
+  const directionOptions = directionUnsupported && currentDirectionOption
+    ? [...allowedDirectionOptions, { ...currentDirectionOption, disabled: true }]
+    : allowedDirectionOptions;
+  const directionUnsupportedReason = directionUnsupported && sourceCapabilityResolved
+    ? t(sourceWriteCapability === "readOnly"
+        ? "sync.mapping.directionReadOnly"
+        : "sync.mapping.directionTypeUnavailable")
+    : undefined;
   const conflictOptions = [
     { value: "source_wins", label: t("sync.mapping.conflictSourceWins", "Source") },
     { value: "target_wins", label: t("sync.mapping.conflictTargetWins", "Piping") },
@@ -621,20 +724,58 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
     saveInFlight.current = true;
     invalidateAuthoring();
     setAddEntityOpen(false);
-    saveMutation.mutate(currentConfig);
+    // Per-call callbacks belong to this mounted observer, unlike mutation-level
+    // callbacks that also run after the editor's route or actor has changed.
+    saveMutation.mutate({ payload: currentConfig, original }, {
+      onSuccess: (saved) => {
+        qc.setQueryData(mappingConfigurationQueryKey(saved.id, scopeKey), saved);
+        setDraftSource(null);
+        setDraft(null);
+        void qc.invalidateQueries({ queryKey: ["sync", "mapping-configurations"] });
+        notify("success", t("sync.mapping.savedAsVersion", "Saved as v{{version}}", { version: saved.version }));
+        void navigate(editorNavigation(saved.id));
+      },
+      onError: (err: ApiError) => {
+        const conflict = (err.status === 409 ? err.details : null) as {
+          latest_version?: number;
+          latest_id?: string;
+          saved_by?: string;
+          saved_at?: string;
+        } | null;
+        if (conflict && typeof conflict.latest_version === "number") {
+          setConflictData({
+            newVersion: conflict.latest_version,
+            newId: conflict.latest_id,
+            savedBy: conflict.saved_by,
+            savedAt: conflict.saved_at,
+          });
+          setConflictDialogOpen(true);
+          return;
+        }
+        if (err instanceof Error && err.name === "MappingTransformPrecisionError") {
+          notify("error", t("sync.mapping.transformPrecisionUnavailable"));
+          return;
+        }
+        notify("error", t("sync.mapping.saveFailed", "Save failed"));
+      },
+      onSettled: () => { saveInFlight.current = false; },
+    });
   };
+
+  const inFlightRunHref = currentConfig
+    ? syncInFlightRunHref(currentConfig.provider_id, currentConfig.in_flight_job_id, location)
+    : null;
 
   const body = (
     <div className="flex min-w-0 flex-col gap-4">
       {/* Read-only banner */}
-      {isReadonly && currentConfig?.is_latest === false && (
+      {historical && currentConfig && (
         <SurfaceCard className="px-4 py-2 flex items-center gap-2 border-status-warning/30 bg-status-warning/5">
           <AlertTriangle className="h-3.5 w-3.5 text-status-warning shrink-0" />
           <span className="text-xs text-status-warning">
             {t(
               "sync.mapping.viewingArchived",
-              "Viewing v{{version}} — archived. Editing creates a new version.",
-              { version: currentConfig?.version },
+              { version: currentConfig.version },
             )}
           </span>
         </SurfaceCard>
@@ -644,29 +785,19 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
       {currentConfig && currentConfig.in_flight_job_count > 0 && (
         <SurfaceCard className="px-4 py-2 flex items-center gap-2 border-status-info/20 bg-status-info/5">
           <Info className="h-3.5 w-3.5 text-status-info shrink-0" />
-          <span className="text-xs text-muted-foreground">
-            {isReadonly
-              ? t(
-                  "sync.mapping.inFlightJobsReadonly",
-                  "{{count}} sync jobs are running on v{{version}}; in-flight jobs continue.",
-                  {
-                    count: currentConfig.in_flight_job_count,
-                    version: currentConfig.version,
-                  },
-                )
-              : t(
-                  "sync.mapping.inFlightJobs",
-                  "{{count}} sync jobs are running on v{{version}}. Saving creates a new version; in-flight jobs continue.",
-                  {
-                    count: currentConfig.in_flight_job_count,
-                    version: currentConfig.version,
-                  },
-                )}
-          </span>
-          {isSyncId(currentConfig.provider_id) && (
+          <div className="text-xs text-muted-foreground">
+            <span>{t("sync.mapping.inFlightJobs", {
+              count: currentConfig.in_flight_job_count,
+              version: currentConfig.version,
+            })}</span>
+            {!isReadonly && <>{" "}<span>{t("sync.mapping.inFlightSaveHint", {
+              version: currentConfig.version,
+            })}</span></>}
+          </div>
+          {inFlightRunHref && (
             <Button variant="link" asChild className="h-auto p-0 text-xs">
-              <Link to={syncSourceDetailHref(currentConfig.provider_id, "runs", location)}>
-                {t("sync.mapping.sourceRunsAction", "Source runs")}
+              <Link to={inFlightRunHref}>
+                {t("sync.mapping.inFlightRunAction", "View run")}
               </Link>
             </Button>
           )}
@@ -676,7 +807,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
       {!isReadonly && <FormSection title={t("sync.mapping.stepConfig", "Configuration")}>
         {mode !== "create" && <div className="pb-4"><DefinitionGrid fields={identityFields} /></div>}
         <fieldset disabled={editingLocked} className="min-w-0">
-          <FormGrid className="min-w-0 gap-3 lg:grid-cols-[minmax(14rem,2fr)_minmax(12rem,1.3fr)_minmax(10rem,1fr)_minmax(10rem,1fr)]">
+          <FormGrid className="min-w-0 gap-3 @lg:grid-cols-2 @[52rem]:grid-cols-[2fr_1.3fr_1fr_1fr]">
           <FormField
             htmlFor="sync-mapping-config-name"
             label={t("sync.mapping.configNameLabel", "Configuration name")}
@@ -688,7 +819,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
               className="h-9 text-sm"
               value={currentConfig?.name ?? ""}
               disabled={editingLocked}
-              placeholder={t("sync.mapping.configNamePlaceholder", "NetBox to inventory")}
+              placeholder={t("sync.mapping.configNamePlaceholder")}
               onChange={(event) => updateDraft({ name: event.target.value })}
             />
           </FormField>
@@ -718,9 +849,11 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
           <FormSelect<MappingConfiguration["direction"]>
             id="sync-mapping-direction"
             label={t("sync.mapping.directionLabel", "Direction")}
+            error={directionUnsupportedReason}
 
               value={currentConfig?.direction ?? "pull"}
               disabled={editingLocked}
+              aria-invalid={directionUnsupportedReason ? true : undefined}
               onValueChange={(value) =>
                 updateDraft({ direction: value })
               }
@@ -759,12 +892,28 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
         )}
       </FormSection>}
 
-      {boundPreviewId && !saveMutation.isPending && (dirty
+      {selectionProblems.length > 0 && <div role="status" className="text-sm text-status-warning">
+        <p>{t("sync.mapping.selection.unavailable")}</p>
+        <ul className="list-disc pl-5">{selectionProblems.map((reason) => <li key={reason}>{reason}</li>)}</ul>
+        {currentConfig?.selection != null && <p>{t("sync.mapping.selection.saveBlocked")}</p>}
+      </div>}
+      {selectionPrecisionUnavailable && <p role="status" className="text-sm text-status-warning">{t("sync.mapping.selection.precisionUnavailable")}</p>}
+      {targetUnsupported && !isReadonly && <p role="alert" className="text-sm text-status-warning">{t("sync.mapping.targetWriteUnsupported")}</p>}
+      {!predicatesAllowed && <div className="space-y-1">
+        <p role="status" className="text-sm text-status-warning">{t("sync.mapping.selection.changedConditionUnavailable")}</p>
+        <Button type="button" variant="outline" size="sm" disabled={sourceCatalogueQuery.isFetching} onClick={refreshCatalogue}>{t("sync.mapping.selection.refreshCatalogue")}</Button>
+      </div>}
+
+      {previewVersion && !saveMutation.isPending && (dirty
         ? <p role="status" className="text-sm text-muted-foreground">{t(
             "sync.mapping.boundPreview.saveFirst",
             "Save or discard your changes to preview bound VMs for a saved version.",
           )}</p>
-        : <BoundSelectionPreview key={boundPreviewId} mappingId={boundPreviewId} />)}
+        : <>
+            <BoundSelectionPreview key={previewVersion.id} mappingId={previewVersion.id} />
+            {can("READ", "INVENTORY", "entry") && can("CREATE", "INVENTORY", "entry") &&
+              <ProspectiveQemuPreview config={previewVersion} />}
+          </>)}
 
       <FormSection title={t("sync.mapping.stepFields", "Fields")} description={`${t("sync.mapping.entityCount", "{{count}} entities", { count: entityCount })} · ${t("sync.mapping.fieldCount", "{{count}} fields", { count: fieldCount })}`}>
       <div aria-live="polite">
@@ -775,7 +924,17 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
           </p>
         ))}
       </div>
-      {/* Main layout: left rail + right pane */}
+      {entityCount === 0 ? (
+        <div className="flex flex-wrap items-center gap-3">
+          <p className="text-sm text-muted-foreground">{t("sync.mapping.noEntitiesYet")}</p>
+          {!editingLocked && (
+            <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={openAddEntity}>
+              <Plus className="size-4" />
+              {t("sync.mapping.addEntity")}
+            </Button>
+          )}
+        </div>
+      ) : (
       <div className="flex min-h-[32rem] flex-col gap-4 md:flex-row">
         {/* The field tree is a bounded workbench surface, not the page scroll owner. */}
         <aside className="flex w-full shrink-0 flex-col md:max-h-[40rem] md:w-[280px] md:border-r md:border-border">
@@ -785,13 +944,25 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
             selectedEntityId={selectedEntityId}
             onSelectField={selectField}
             onSelectEntity={selectEntity}
-            onAddEntity={() => setAddEntityOpen(true)}
+            onAddEntity={openAddEntity}
             onAddField={selectEntity}
             readonly={editingLocked}
           />
         </aside>
 
-        <section className="flex min-h-[28rem] min-w-0 flex-1 flex-col">
+        <section ref={fieldEditor} tabIndex={-1} className="flex min-h-[28rem] min-w-0 flex-1 flex-col">
+          {currentConfig && selectedResource && <ResourceSelection
+              key={`${authoringGeneration}:${selectedResource}`}
+              resource={selectedResource}
+              value={currentConfig.selection?.filters?.[selectedResource]}
+              readonly={editingLocked || selectionProblems.length > 0 || selectionPrecisionUnavailable}
+              numericValuesExact={!selectionPrecisionUnavailable}
+              fields={predicateFields(currentCatalogue, selectedResource)}
+              catalogueFetching={sourceCatalogueQuery.isFetching}
+              onRefreshCatalogue={predicatesAllowed ? refreshCatalogue : undefined}
+              onPendingChange={setSelectionInputPending}
+              onChange={(value) => updateResourceSelection(selectedResource, value)}
+            />}
           {currentConfig && selectedField && selectedEntityMapping && selectedFieldMapping ? (
             <Tabs
               value={activeTab}
@@ -801,7 +972,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
               className="flex min-w-0 flex-col"
             >
               {/* Sticky tab strip */}
-              <div className="px-4 pt-3 pb-0 shrink-0 sticky top-0 z-10 bg-card border-b border-border">
+              <div className="shrink-0 sticky top-0 z-10 bg-card">
                 <SectionTabs
                   aria-label={t("sync.mapping.editorTitle", "Mapping Editor")}
                   items={[
@@ -813,7 +984,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
               </div>
 
               <div className="min-w-0">
-                <TabsContent value="expression" className="p-4 mt-0">
+                <TabsContent value="expression" className="mt-0 p-[min(1rem,16px)]">
                   <ExpressionBuilder
                     entityMapping={selectedEntityMapping}
                     fieldMapping={selectedFieldMapping}
@@ -828,7 +999,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
                   />
                 </TabsContent>
 
-                <TabsContent value="preview" className="p-4 mt-0">
+                <TabsContent value="preview" className="mt-0 p-[min(1rem,16px)]">
                   <PreviewDiff
                     config={currentConfig}
                     entityMapping={selectedEntityMapping}
@@ -836,7 +1007,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
                   />
                 </TabsContent>
 
-                <TabsContent value="settings" className="p-4 mt-0">
+                <TabsContent value="settings" className="mt-0 p-[min(1rem,16px)]">
                   <SettingsTab
                     entityMapping={selectedEntityMapping}
                     readonly={editingLocked}
@@ -849,7 +1020,11 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
             </Tabs>
           ) : (
             <div className="flex-1 flex w-full items-center justify-center">
-              {selectedEntityOnly ? (
+              {isReadonly ? (
+                <p className="text-sm text-muted-foreground">{t(
+                  selectedEntityOnly?.field_mappings.length === 0 ? "sync.mapping.noFieldsYet" : "sync.mapping.inspectFieldHint",
+                )}</p>
+              ) : selectedEntityOnly ? (
                 <EntityFieldStart
                   entityMapping={selectedEntityOnly}
                   fieldCount={selectedEntityOnly.field_mappings.length}
@@ -860,7 +1035,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
                   permittedSourceRoots={permittedSourceRoots}
                   sourceCapabilityCurrent={sourceCatalogueCurrent}
                   targetMetadataKnown={targetMetadataKnown}
-                  onAddAnotherEntity={() => setAddEntityOpen(true)}
+                  onAddAnotherEntity={openAddEntity}
                   onAddField={(sourceField, targetField) =>
                     addFieldMapping(
                       selectedEntityOnly.id,
@@ -869,37 +1044,12 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
                   }
                 />
               ) : (
-                <div className="mx-auto max-w-md space-y-3 text-center">
-                  <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10">
-                    <Layers className="h-5 w-5 text-primary" />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-semibold text-foreground">
-                      {t("sync.mapping.startTitle", "Start with an entity")}
-                    </h3>
-                    <p className="mt-1 text-xs text-muted-foreground text-balance">
-                      {t(
-                        "sync.mapping.selectFieldHint",
-                        "Select a field from the left, or add an entity to begin.",
-                      )}
-                    </p>
-                  </div>
-                  {!editingLocked && (
-                    <Button
-                      size="sm"
-                      className="h-9 gap-1.5 text-sm"
-                      onClick={() => setAddEntityOpen(true)}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      {t("sync.mapping.addEntity", "Add entity")}
-                    </Button>
-                  )}
-                </div>
+                <p className="text-sm text-muted-foreground">{t("sync.mapping.selectFieldToBegin")}</p>
               )}
             </div>
           )}
         </section>
-      </div>
+      </div>)}
 
       </FormSection>
       {/* Add entity dialog */}
@@ -909,6 +1059,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
         key={currentConfig?.provider_id ?? "no-provider"}
         open={addEntityOpen && !editingLocked}
         onOpenChange={setAddEntityOpen}
+        onCloseAutoFocus={addFocus.onCloseAutoFocus}
         providerId={currentConfig?.provider_id ?? ""}
         target={currentConfig?.target ?? { kind: "local_inventory" }}
         direction={currentConfig?.direction ?? "pull"}
@@ -941,14 +1092,14 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
         backLabel={t("sync.mapping.backToList", "Back to list")}
         fields={[
           ...identityFields,
-          { label: t("sync.mapping.directionLabel", "Direction"), value: directionOptions.find(option => option.value === currentConfig.direction)?.label },
+          { label: t("sync.mapping.directionLabel", "Direction"), value: directionLabel(currentConfig.direction) },
           { label: t("sync.mapping.conflictModeLabel", "Conflict mode"), value: conflictOptions.find(option => option.value === currentConfig.conflict_mode)?.label },
         ]}
         actions={[{
           key: "edit",
-          label: !currentConfig.is_latest ? t("sync.mapping.editLatest", "Edit latest") : t("edit"),
+          label: t("edit"),
           href: `${syncMappingHref(currentConfig.id, "edit")}${location.search}${location.hash}`,
-          allowed: canWrite,
+          allowed: canWrite && !historical,
         }]}
       >
         <div className="pt-6">{body}</div>
@@ -962,6 +1113,7 @@ const SyncMappingEditorState = ({ selection }: { selection: WorkbenchSelection }
       onBack={() => {
         invalidateAuthoring();
         setAddEntityOpen(false);
+        setDraftSource(null);
         setDraft(initialDraft);
         returnFromEditor();
       }}
@@ -1209,57 +1361,13 @@ interface SettingsTabProps {
 const SettingsTab = ({ entityMapping, readonly, onUpdateEntity }: SettingsTabProps) => {
   const { t } = useTranslation();
 
-  return (
-    <div className="space-y-3">
-      <div className="text-xs text-muted-foreground">
-        {t("sync.mapping.entitySettingsHint", "Entity-level settings for")}:{" "}
-        <span className="font-mono font-medium text-foreground">
-          {entityMapping.source_entity}
-        </span>
-      </div>
-
-      <SwitchRow
-        label={t("sync.mapping.entityEnabled", "Entity sync enabled")}
-        description={t(
-          "sync.mapping.entityEnabledHint",
-          "Toggle to include or exclude this entity from sync runs.",
-        )}
-        checked={entityMapping.enabled}
-        disabled={readonly}
-        onCheckedChange={(checked) => onUpdateEntity({ enabled: checked })}
-      />
-
-    </div>
-  );
+  return <SwitchRow
+    label={t("sync.mapping.entityEnabled")}
+    description={t("sync.mapping.entityEnabledHint", { entity: entityMapping.source_entity })}
+    checked={entityMapping.enabled}
+    disabled={readonly}
+    onCheckedChange={(checked) => onUpdateEntity({ enabled: checked })}
+  />;
 };
-
-interface SwitchRowProps {
-  label: string;
-  description: string;
-  checked: boolean;
-  disabled: boolean;
-  onCheckedChange: (checked: boolean) => void;
-}
-
-const SwitchRow = ({
-  label,
-  description,
-  checked,
-  disabled,
-  onCheckedChange,
-}: SwitchRowProps) => (
-  <div className={cn("flex items-center gap-4 border-b border-border py-4")}>
-    <div className="flex-1">
-      <div className="text-sm font-medium text-foreground">{label}</div>
-      <div className="text-xs text-muted-foreground">{description}</div>
-    </div>
-    <Switch
-      checked={checked}
-      disabled={disabled}
-      onCheckedChange={onCheckedChange}
-      aria-label={label}
-    />
-  </div>
-);
 
 export default SyncMappingEditor;

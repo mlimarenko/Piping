@@ -1,17 +1,32 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
-import { AlertTriangle, RotateCcw, ChevronUp, ChevronDown, ChevronsUpDown, Check, Funnel, Settings2, X } from "lucide-react";
-import { cn } from "@/shared/lib/utils";
-import SurfaceCard from "./SurfaceCard";
-import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
+import { revealHorizontally } from "@/shared/ui-primitives/horizontal-viewport";
+import { COMPACT_ICON_BOX } from "@/shared/ui-primitives/controlSize";
+import {
+  DataGridTable,
+  DataGridTableBody,
+  DataGridTableCell,
+  DataGridTableHead,
+  DataGridTableHeader,
+  DataGridTableRow,
+  DataGridTableVirtualSpacer,
+} from "@/shared/ui-primitives/data-grid-table";
+import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import { ChevronUp, ChevronDown, ChevronsUpDown, Funnel, RotateCcw, Settings2, X } from "lucide-react";
+import { cn } from "@/shared/lib/utils";
+import { ApiError } from "@/shared/api/client";
+import SurfaceCard from "./SurfaceCard";
+import PageState from "./PageState";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Popover, PopoverContent, PopoverTrigger } from "@/shared/ui-primitives/popover";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
 import { TablePagination, type TablePaginationProps } from "./Pagination";
 import { useTableColumnVisibility } from "./useTableColumnVisibility";
-import { Hint, TooltipText } from "./Hint";
+import { Hint } from "./Hint";
+import { MAX_TABLE_COLUMN_WIDTH, MIN_TABLE_COLUMN_WIDTH, type TableColumnVisibilityEntry } from "@/shared/settings/registry";
 
 const DEFAULT_NON_HIDEABLE_KEYS = ["actions"];
 
@@ -129,23 +144,12 @@ function sanitizeHiddenColumns<T>(
   );
 }
 
-function errorMessage(error: unknown): string | undefined {
-  if (!error) return undefined;
-  if (error instanceof Error) return error.message;
-  if (typeof error === "string") return error;
-  if (typeof error === "object" && "message" in error) {
-    const message = error.message;
-    if (typeof message === "string") return message;
-  }
-  return undefined;
-}
-
 function shouldIgnoreRowActivation(target: EventTarget | null, currentTarget: HTMLElement): boolean {
   if (!(target instanceof Element)) return false;
   // React portal events bubble through the row tree, outside the row's DOM.
   if (!currentTarget.contains(target)) return true;
   const interactiveTarget = target.closest(
-    'button,a,input,select,textarea,[role="button"],[role="link"],[contenteditable="true"]',
+    'button,a,input,select,textarea,label,summary,[data-selection],[role="button"],[role="link"],[role="checkbox"],[role="switch"],[contenteditable="true"]',
   );
   return !!interactiveTarget && interactiveTarget !== currentTarget;
 }
@@ -157,49 +161,6 @@ function renderCellValue(value: unknown): string {
     return String(value);
   }
   return "";
-}
-
-function clampPopoverContentToViewport(content: HTMLElement | null) {
-  if (!content || typeof window === "undefined") return;
-
-  const wrapper = content.parentElement;
-  if (!wrapper?.hasAttribute("data-radix-popper-content-wrapper")) return;
-
-  const margin = 8;
-  const rect = wrapper.getBoundingClientRect();
-  let deltaX = 0;
-  let deltaY = 0;
-  if (rect.right > window.innerWidth - margin) {
-    deltaX = window.innerWidth - margin - rect.right;
-  }
-  if (rect.left + deltaX < margin) {
-    deltaX += margin - (rect.left + deltaX);
-  }
-  if (rect.bottom > window.innerHeight - margin) {
-    deltaY = window.innerHeight - margin - rect.bottom;
-  }
-  if (rect.top + deltaY < margin) {
-    deltaY += margin - (rect.top + deltaY);
-  }
-  if (deltaX === 0 && deltaY === 0) return;
-
-  const transform = wrapper.style.transform;
-  const match = transform.match(/^translate\((-?\d+(?:\.\d+)?)px,\s*(-?\d+(?:\.\d+)?)px\)$/);
-  if (!match) return;
-  const [, x, y] = match;
-  if (!x || !y) return;
-
-  const nextX = Number.parseFloat(x) + deltaX;
-  const nextY = Number.parseFloat(y) + deltaY;
-  wrapper.style.transform = `translate(${nextX}px, ${nextY}px)`;
-}
-
-function schedulePopoverViewportClamp(content: HTMLElement | null) {
-  clampPopoverContentToViewport(content);
-  requestAnimationFrame(() => {
-    clampPopoverContentToViewport(content);
-    requestAnimationFrame(() => clampPopoverContentToViewport(content));
-  });
 }
 
 export interface Column<T> {
@@ -265,14 +226,24 @@ interface DataTableProps<T> {
   selectedRow?: T | null;
   getRowKey: (row: T) => string;
   toolbar?: React.ReactNode;
+  toolbarActions?: React.ReactNode;
+  toolbarEnd?: React.ReactNode;
   emptyState?: React.ReactNode;
   className?: string;
-  selectable?: boolean;
+  /** Constrain the rows, never the toolbar or pagination. */
+  rowViewport?: "bounded" | "fill";
+  getSelectionLabel?: (row: T) => string;
   selectedKeys?: Set<string>;
   onSelectionChange?: (keys: Set<string>) => void;
   footer?: React.ReactNode;
   loading?: boolean;
   error?: unknown;
+  /**
+   * The one localized failure sentence for this table, never the response body
+   * or exception message. It is rendered as the error title instead of stacking
+   * a generic title above a caller-specific failure.
+   */
+  errorDescription?: string;
   /**
    * Retry handler for the error state. Typed as possibly-async so callers can
    * hand over a query `refetch` directly (`onRetry={() => q.refetch()}`)
@@ -315,6 +286,7 @@ interface DataTableProps<T> {
    * visible column is always protected as well (at least one stays visible).
    */
   nonHideableKeys?: string[];
+  scrollLabel?: string;
 }
 
 type SortDir = "asc" | "desc" | null;
@@ -334,6 +306,17 @@ interface ColumnFilterMenuProps {
   custom?: DataTableFilterMenuConfig;
 }
 
+const MAX_OPTIONS_WITHOUT_SEARCH = 5;
+const columnPopover = "w-[min(18rem,calc(100vw-16px))] max-h-[min(26rem,var(--radix-popover-content-available-height))] overflow-y-auto overscroll-contain scroll-py-[12px] p-0 [overflow-wrap:anywhere] data-[state=closed]:animate-none data-[state=open]:animate-none";
+const columnChoice = {
+  className: "flex h-auto min-h-9 w-full min-w-0 justify-start gap-[8px] px-[8px] py-[6px] text-left text-sm transition-colors enabled:hover:bg-accent enabled:active:bg-accent focus-visible:-outline-offset-2 max-md:min-h-[44px] pointer-coarse:min-h-[44px] disabled:opacity-100",
+  onKeyDown(event: React.KeyboardEvent<HTMLButtonElement>) {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    if (!event.repeat) event.currentTarget.click();
+  },
+};
+
 function ColumnFilterMenu({
   tableId,
   columnKey,
@@ -347,10 +330,9 @@ function ColumnFilterMenu({
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const setContentRef = useCallback((node: HTMLDivElement | null) => {
-    contentRef.current = node;
-    if (node) schedulePopoverViewportClamp(node);
-  }, []);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const firstOptionRef = useRef<HTMLButtonElement>(null);
+  const openedWithKeyboard = useRef(false);
   const [query, setQuery] = useState("");
   const selected = useMemo(() => new Set(selectedValues), [selectedValues]);
   const optionsWithSelectedValues = useMemo(() => {
@@ -362,25 +344,20 @@ function ColumnFilterMenu({
       ? [...missingSelectedOptions, ...options]
       : options;
   }, [options, selectedValues]);
-  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const showSearch = !custom && options.length > MAX_OPTIONS_WITHOUT_SEARCH;
+  const normalizedQuery = showSearch ? query.trim().toLocaleLowerCase() : "";
   const filteredOptions = useMemo(
     () =>
       normalizedQuery
         ? optionsWithSelectedValues.filter((option) =>
-            [option.label, option.secondary]
+            selected.has(option.value) || [option.label, option.secondary]
               .filter((part): part is string => Boolean(part))
               .some((part) => part.toLocaleLowerCase().includes(normalizedQuery)),
           )
         : optionsWithSelectedValues,
-    [normalizedQuery, optionsWithSelectedValues],
+    [normalizedQuery, optionsWithSelectedValues, selected],
   );
   const selectedCount = custom ? custom.selectedCount : selectedValues.length;
-
-  useEffect(() => {
-    if (contentRef.current) {
-      schedulePopoverViewportClamp(contentRef.current);
-    }
-  }, [filteredOptions.length, selectedCount, open]);
 
   const toggleValue = (value: string) => {
     const next = new Set(selectedValues);
@@ -392,6 +369,7 @@ function ColumnFilterMenu({
   const close = () => setOpen(false);
 
   const clearFilter = () => {
+    (searchRef.current ?? firstOptionRef.current ?? contentRef.current)?.focus();
     if (custom) {
       custom.onClear();
       return;
@@ -421,40 +399,43 @@ function ColumnFilterMenu({
             defaultValue: `Filter ${label}`,
           })}
           className={cn(
-            "relative size-6 shrink-0 text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground",
-            selectedCount > 0 && "bg-primary/10 text-primary opacity-100",
+            "relative size-6 shrink-0 text-muted-foreground max-md:min-h-[44px] max-md:min-w-[44px] pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px]",
+            selectedCount > 0 && "bg-primary/10 text-primary",
           )}
-          onClick={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            openedWithKeyboard.current = event.detail === 0;
+            event.stopPropagation();
+          }}
         >
-          <Funnel className="h-3 w-3" />
+          <Funnel className="size-[min(1rem,24px)]" />
           {selectedCount > 0 && (
-            <span className="absolute -right-1 -top-1 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[9px] font-semibold leading-none text-primary-foreground">
+            <span aria-hidden="true" className="absolute right-0 top-0 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-primary px-0.5 text-[10px] font-semibold leading-none text-primary-foreground">
               {selectedCount}
             </span>
           )}
         </Button>
       </PopoverTrigger></Hint>
       <PopoverContent
-        ref={setContentRef}
+        ref={contentRef}
         align="end"
         collisionPadding={8}
-        className="z-[100] p-0 data-[state=closed]:!animate-none data-[state=open]:!animate-none"
-        style={{
-          width: "min(18rem, var(--radix-popper-available-width))",
-          maxWidth: "calc(100vw - 1rem)",
-        }}
+        className={columnPopover}
+        aria-label={t("dataTable.filterTitle", { col: label })}
         data-column-filter-content="true"
         data-column-filter-table-id={tableId}
         data-column-filter-key={columnKey}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          schedulePopoverViewportClamp(contentRef.current);
+          if (openedWithKeyboard.current && !custom) {
+            const initialFocus = showSearch ? searchRef.current : firstOptionRef.current;
+            (initialFocus ?? contentRef.current)?.focus({ preventScroll: true });
+          }
         }}
       >
-        <div className="border-b border-border/40 px-3 py-2">
-          <div className="flex items-start justify-between gap-2">
+        <div className="border-b border-border/40 px-[12px] py-[8px]">
+          <div className="flex items-start justify-between gap-[8px]">
             <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-foreground">
+              <p className="text-xs font-semibold text-foreground">
                 {t("dataTable.filterTitle", {
                   col: label,
                   defaultValue: `Filter ${label}`,
@@ -476,7 +457,7 @@ function ColumnFilterMenu({
                 type="button"
                 variant="ghost"
                 size="icon-sm"
-                className="relative z-[1] h-6 w-6 text-muted-foreground"
+                className="relative z-[1] size-6"
                 aria-label={t("dataTable.clearFilter", {
                   col: label,
                   defaultValue: `Clear ${label} filter`,
@@ -488,47 +469,37 @@ function ColumnFilterMenu({
               </Button>
             )}
           </div>
-            {!custom && (
-              <SearchInput
-                containerClassName="mt-2"
-                value={query}
-                onValueChange={setQuery}
-                placeholder={t("dataTable.searchValues", {
-                  defaultValue: "Search values...",
-                })}
-                data-column-filter-search="true"
-              />
-            )}
+          {showSearch && (
+            <SearchInput
+              ref={searchRef}
+              containerClassName="mt-2"
+              value={query}
+              onValueChange={setQuery}
+              placeholder={t("dataTable.searchFilterOptions", {
+                defaultValue: "Search choices…",
+              })}
+              data-column-filter-search="true"
+            />
+          )}
         </div>
         {custom ? custom.render({ close }) : (
-        <div className="max-h-72 overflow-y-auto stable-scrollbar-gutter p-1">
+        <div className="p-[4px]">
           {filteredOptions.length > 0 ? (
-            filteredOptions.map((option) => {
+            filteredOptions.map((option, index) => {
               const checked = selected.has(option.value);
               return (
-                <button
+                <Checkbox
                   key={option.key ?? option.value}
-                  type="button"
+                  ref={index === 0 ? firstOptionRef : undefined}
+                  checked={checked}
                   data-column-filter-option="true"
                   data-column-filter-option-value={option.value}
                   data-column-filter-option-selected={checked ? "true" : "false"}
-                  className={cn(
-                    "flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none transition-colors hover:bg-accent/50 focus-visible:bg-accent/60",
-                    checked && "bg-primary/10 text-primary",
-                  )}
-                  onClick={() => toggleValue(option.value)}
+                  {...columnChoice}
+                  onCheckedChange={() => toggleValue(option.value)}
                 >
-                  <span
-                    className={cn(
-                      "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-input/30",
-                      checked && "border-primary bg-primary text-primary-foreground",
-                    )}
-                    aria-hidden
-                  >
-                    {checked && <Check className="h-3 w-3" />}
-                  </span>
                   <span className="min-w-0 flex-1">
-                    <TooltipText className="block">{option.label}</TooltipText>
+                    {option.label}
                     {option.secondary && (
                       <span className="block font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
                         {option.secondary}
@@ -536,11 +507,11 @@ function ColumnFilterMenu({
                     )}
                   </span>
                   {typeof option.count === "number" && (
-                    <span className="shrink-0 rounded-full bg-foreground/10 px-1.5 py-0.5 text-xs tabular-nums text-muted-foreground">
+                    <span className="max-w-[40%] text-xs tabular-nums text-muted-foreground">
                       {option.count}
                     </span>
                   )}
-                </button>
+                </Checkbox>
               );
             })
           ) : (
@@ -557,6 +528,35 @@ function ColumnFilterMenu({
   );
 }
 
+function ColumnWidthField({ label, width, onChange }: { label: string; width?: number; onChange: (value?: number) => void }) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<string | null>(null);
+  const save = () => {
+    if (draft === null) return;
+    const parsed = Number(draft);
+    if (draft === "") onChange();
+    else if (Number.isFinite(parsed)) onChange(Math.max(MIN_TABLE_COLUMN_WIDTH, Math.min(MAX_TABLE_COLUMN_WIDTH, Math.round(parsed))));
+    setDraft(null);
+  };
+  return (
+    <label className="flex items-center gap-1 text-xs">
+      <span>{t("dataTable.width")}</span>
+      <Input type="number" min={MIN_TABLE_COLUMN_WIDTH} max={MAX_TABLE_COLUMN_WIDTH} step={1}
+        aria-label={t("dataTable.columnWidth", { col: label })}
+        value={draft ?? String(width ?? "")}
+        placeholder={t("dataTable.automaticWidth")}
+        className="w-20 min-w-0 px-1 text-end tabular-nums"
+        onChange={event => setDraft(event.currentTarget.value)}
+        onBlur={save}
+        onKeyDown={event => {
+          if (event.key !== "Enter") return;
+          event.preventDefault();
+          save();
+        }} />
+    </label>
+  );
+}
+
 interface ColumnSettingsMenuProps<T> {
   tableId?: string;
   columns: Column<T>[];
@@ -565,7 +565,9 @@ interface ColumnSettingsMenuProps<T> {
   activeSortKey: string | null;
   nonHideableKeys: Set<string>;
   onChange: (next: Set<string>) => void;
-  onReset: () => void;
+  onReset?: () => void;
+  layout?: TableColumnVisibilityEntry;
+  onLayoutChange?: (patch: Partial<Omit<TableColumnVisibilityEntry, "hidden">>) => void;
 }
 
 function ColumnSettingsMenu<T>({
@@ -577,15 +579,23 @@ function ColumnSettingsMenu<T>({
   nonHideableKeys,
   onChange,
   onReset,
+  layout,
+  onLayoutChange,
 }: ColumnSettingsMenuProps<T>) {
   const { t } = useTranslation();
-  const contentRef = useRef<HTMLDivElement | null>(null);
-  const setContentRef = useCallback((node: HTMLDivElement | null) => {
-    contentRef.current = node;
-    if (node) schedulePopoverViewportClamp(node);
-  }, []);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const openedWithKeyboard = useRef(false);
   const [query, setQuery] = useState("");
+  const [showLayout, setShowLayout] = useState(false);
   const managedColumns = useMemo(() => settingsColumns(columns), [columns]);
+  const pendingMoveFocus = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    const trigger = pendingMoveFocus.current;
+    pendingMoveFocus.current = null;
+    if (!trigger?.isConnected) return;
+    const target = trigger.disabled ? trigger.parentElement?.querySelector<HTMLButtonElement>("[data-column-move]:not(:disabled)") : trigger;
+    target?.focus({ preventScroll: true });
+  }, [layout?.order]);
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filteredColumns = useMemo(
     () =>
@@ -620,8 +630,24 @@ function ColumnSettingsMenu<T>({
     onChange(next);
   };
 
+  const moveColumn = (key: string, distance: -1 | 1, trigger: HTMLButtonElement) => {
+    const order = managedColumns.map(column => column.key);
+    const from = order.indexOf(key);
+    const to = from + distance;
+    if (from < 0 || to < 0 || to >= order.length) return;
+    order.splice(from, 1);
+    order.splice(to, 0, key);
+    pendingMoveFocus.current = trigger;
+    onLayoutChange?.({ order });
+  };
+
   return (
-    <Popover>
+    <Popover onOpenChange={open => {
+      if (!open) {
+        setQuery("");
+        setShowLayout(false);
+      }
+    }}>
       <Hint content={t("dataTable.columnsButton", { defaultValue: "Columns" })}><PopoverTrigger asChild>
         <Button
           type="button"
@@ -630,39 +656,38 @@ function ColumnSettingsMenu<T>({
           // Keep a settings-trigger click from bubbling to an ancestor sort
           // handler (e.g. when rendered inside a sortable header cell). The
           // guard lives on the native interactive trigger, not a wrapper.
-          onClick={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            openedWithKeyboard.current = event.detail === 0;
+            event.stopPropagation();
+          }}
           data-column-settings-trigger={tableId ? "true" : undefined}
           data-column-settings-table-id={tableId}
           aria-label={t("dataTable.columnsButton", { defaultValue: "Columns" })}
           className={cn(
-            "relative shrink-0 text-muted-foreground hover:text-foreground",
+            COMPACT_ICON_BOX, "relative text-muted-foreground hover:text-foreground",
             hiddenCount > 0 && "text-primary",
           )}
         >
-          <Settings2 className="h-4 w-4" />
+          <Settings2 className="size-[min(1rem,24px)]" />
         </Button>
       </PopoverTrigger></Hint>
       <PopoverContent
-        ref={setContentRef}
         align="end"
         collisionPadding={8}
-        className="z-[100] p-0 data-[state=closed]:!animate-none data-[state=open]:!animate-none"
-        style={{
-          width: "min(18rem, var(--radix-popper-available-width))",
-          maxWidth: "calc(100vw - 1rem)",
-        }}
+        className={columnPopover}
+        aria-label={t("dataTable.columnsTitle")}
         data-column-settings-content={tableId ? "true" : undefined}
         data-column-settings-table-id={tableId}
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          schedulePopoverViewportClamp(contentRef.current);
+          if (openedWithKeyboard.current) searchRef.current?.focus({ preventScroll: true });
         }}
       >
-        <div className="border-b border-border/40 px-3 py-2">
-          <div className="flex items-start justify-between gap-2">
+        <div className="@container/columns border-b border-border/40 px-[12px] py-[8px]">
+          <div className="flex items-center justify-between gap-[8px]">
             <div className="min-w-0">
-              <p className="truncate text-xs font-semibold text-foreground">
-                {t("dataTable.columnsTitle", { defaultValue: "Show columns" })}
+              <p className="text-xs font-semibold text-foreground">
+                {t("dataTable.columnsButton")}
               </p>
               <p
                 className="text-xs text-muted-foreground"
@@ -675,26 +700,37 @@ function ColumnSettingsMenu<T>({
                 })}
               </p>
             </div>
-            <Button
+            <Hint content={t("dataTable.columnsReset")}><Button
               type="button"
               variant="ghost"
               size="sm"
-              className="h-8 px-2 text-xs text-muted-foreground"
-              onClick={onReset}
+              aria-label={t("dataTable.columnsReset")}
+              className="shrink-0 px-[8px] text-xs text-muted-foreground @max-[14rem]/columns:!size-[44px] @max-[14rem]/columns:!min-h-[44px] @max-[14rem]/columns:!min-w-[44px]"
+              disabled={!onReset}
+              onClick={() => {
+                searchRef.current?.focus();
+                onReset?.();
+              }}
             >
-              {t("dataTable.columnsReset", { defaultValue: "Reset" })}
-            </Button>
+              <RotateCcw className="hidden size-[20px] @max-[14rem]/columns:block" aria-hidden />
+              <span className="@max-[14rem]/columns:hidden">{t("dataTable.columnsReset")}</span>
+            </Button></Hint>
           </div>
-            <SearchInput
-              containerClassName="mt-2"
-              value={query}
-              onValueChange={setQuery}
-              placeholder={t("dataTable.searchValues", {
-                defaultValue: "Search values...",
-              })}
-            />
+          <Button type="button" variant={showLayout ? "secondary" : "outline"} size="sm"
+            className="mt-2 h-auto min-h-8 max-w-full whitespace-normal text-start"
+            aria-pressed={showLayout} onClick={() => setShowLayout(active => !active)}>
+            {t("dataTable.arrangeColumns")}
+          </Button>
+          <SearchInput
+            ref={searchRef}
+            containerClassName="mt-[8px]"
+            value={query}
+            onValueChange={setQuery}
+            placeholder={t("dataTable.searchColumns")}
+          />
+          {showLayout && <p className="mt-1 text-xs text-muted-foreground">{t("dataTable.singlePinHint")}</p>}
         </div>
-        <div className="max-h-72 overflow-y-auto stable-scrollbar-gutter p-1">
+        <div className="p-[4px]">
           {filteredColumns.length > 0 ? (
             filteredColumns.map((col) => {
               const isLocked = nonHideableKeys.has(col.key);
@@ -707,46 +743,51 @@ function ColumnSettingsMenu<T>({
               const isLastVisible = isVisible && visibleCount <= 1;
               const disabled = isLocked || isLastVisible || hasActiveFilter || hasActiveSort;
               return (
-                <button
-                  key={col.key}
-                  type="button"
+                <div key={col.key} className="border-b border-border/40 last:border-0">
+                <Checkbox
                   disabled={disabled}
-                  aria-checked={isVisible}
-                  role="menuitemcheckbox"
+                  checked={isVisible}
                   data-column-settings-key={col.key}
                   data-column-settings-visible={isVisible ? "true" : "false"}
-                  className={cn(
-                    "flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm outline-none transition-colors hover:bg-accent/50 focus-visible:bg-accent/60",
-                    isVisible && "text-foreground",
-                    disabled && "cursor-not-allowed opacity-70 hover:bg-transparent",
-                  )}
-                  onClick={() => {
-                    if (disabled) return;
-                    toggleColumn(col.key, isVisible);
-                  }}
+                  {...columnChoice}
+                  onCheckedChange={() => toggleColumn(col.key, isVisible)}
                 >
-                  <span
-                    className={cn(
-                      "flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border border-input/30",
-                      isVisible && "border-primary bg-primary text-primary-foreground",
+                  <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[8px]">
+                    <span data-slot="column-label">{col.label}</span>{" "}
+                    {disabled && (
+                      <span className="text-xs text-muted-foreground">
+                        {hasActiveFilter ? t("dataTable.columnFiltered")
+                          : hasActiveSort ? t("dataTable.columnSorted")
+                            : t("dataTable.columnLocked")}
+                      </span>
                     )}
-                    aria-hidden
-                  >
-                    {isVisible && <Check className="h-3 w-3" />}
                   </span>
-                  <TooltipText className="flex-1">
-                    {col.label}
-                  </TooltipText>
-                  {(isLocked || hasActiveFilter || hasActiveSort) && (
-                    <span className="shrink-0 text-xs uppercase text-muted-foreground">
-                      {hasActiveFilter
-                        ? t("dataTable.columnFiltered", { defaultValue: "Filtered" })
-                        : hasActiveSort
-                          ? t("dataTable.columnSorted", { defaultValue: "Sorted" })
-                        : t("dataTable.columnLocked", { defaultValue: "Fixed" })}
-                    </span>
-                  )}
-                </button>
+                </Checkbox>
+                 {showLayout && <div className="flex flex-wrap items-center gap-1 px-2 pb-2">
+                  <Button type="button" variant="outline" size="icon-sm" data-column-move="up"
+                    aria-label={t("dataTable.moveUp", { col: col.label })}
+                    disabled={managedColumns[0]?.key === col.key}
+                    onClick={event => moveColumn(col.key, -1, event.currentTarget)}><ChevronUp aria-hidden="true" /></Button>
+                  <Button type="button" variant="outline" size="icon-sm" data-column-move="down"
+                    aria-label={t("dataTable.moveDown", { col: col.label })}
+                    disabled={managedColumns.at(-1)?.key === col.key}
+                    onClick={event => moveColumn(col.key, 1, event.currentTarget)}><ChevronDown aria-hidden="true" /></Button>
+                  <ColumnWidthField label={col.label} width={layout?.widths?.[col.key]} onChange={width => {
+                    if (width === layout?.widths?.[col.key]) return;
+                    const widths = { ...layout?.widths };
+                    if (width === undefined) delete widths[col.key];
+                    else widths[col.key] = width;
+                    onLayoutChange?.({ widths });
+                  }} />
+                  <Button type="button" variant={layout?.pinned?.[0] === col.key ? "secondary" : "outline"} size="sm"
+                    aria-pressed={layout?.pinned?.[0] === col.key}
+                    aria-label={t("dataTable.pinColumn", { col: col.label })}
+                    disabled={!isVisible}
+                    onClick={() => onLayoutChange?.({ pinned: layout?.pinned?.[0] === col.key ? [] : [col.key] })}>
+                    {t("dataTable.pin")}
+                  </Button>
+                 </div>}
+                </div>
               );
             })
           ) : (
@@ -827,12 +868,15 @@ function resolveVirtualRowWindow(
   return { rows, topPadding, bottomPadding };
 }
 
-function computeAllSelected<T>(
+function pageSelection<T>(
   sortedData: T[],
   selectedKeys: Set<string> | undefined,
   getRowKey: (row: T) => string,
 ) {
-  return sortedData.length > 0 && selectedKeys && sortedData.every((r) => selectedKeys.has(getRowKey(r)));
+  if (!selectedKeys?.size || !sortedData.length) return false;
+  const selected = (row: T) => selectedKeys.has(getRowKey(row));
+  if (sortedData.every(selected)) return true;
+  return sortedData.some(selected) ? "indeterminate" : false;
 }
 
 function computeTableRenderState<T>(
@@ -854,20 +898,18 @@ function renderColumnSettingsMenu<T>(
   return enabled ? <ColumnSettingsMenu {...props} /> : null;
 }
 
-function computeSettingsInHeader(toolbar: React.ReactNode, columnSettingsMenu: React.ReactNode): boolean {
-  return !toolbar && columnSettingsMenu !== null;
-}
-
-function renderToolbarRow(toolbar: React.ReactNode, columnSettingsMenu: React.ReactNode): React.ReactNode {
-  if (!toolbar) return null;
+function renderToolbarRow(toolbar: React.ReactNode, actions: React.ReactNode, columnSettingsMenu: React.ReactNode, end: React.ReactNode): React.ReactNode {
+  if (!toolbar && !actions && !columnSettingsMenu && !end) return null;
   return (
-    <div data-slot="table-toolbar" className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-4 py-3">
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">{toolbar}</div>
-      {columnSettingsMenu && (
-        <div className="flex shrink-0 items-center self-start">
+    <div data-slot="table-toolbar" className="flex shrink-0 flex-wrap items-center gap-[8px] border-b border-border px-[12px] py-[12px] md:px-[16px]">
+      <div className="flex min-w-0 grow basis-[min(100%,12rem,160px)] flex-wrap items-center gap-2 empty:hidden">{toolbar}</div>
+      {(actions || columnSettingsMenu) && (
+        <div className="ml-auto flex shrink-0 items-center gap-[4px] self-start">
+          {actions}
           {columnSettingsMenu}
         </div>
       )}
+      {end}
     </div>
   );
 }
@@ -877,10 +919,11 @@ function renderFooterRow(
   footer: React.ReactNode,
   comfortable: boolean,
 ): React.ReactNode {
-  if (!footer && !pagination) return null;
+  const showPagination = pagination && (pagination.total > 0 || pagination.page > 0);
+  if (!footer && !showPagination) return null;
   return (
     <div data-slot="table-footer" className={cn("flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-4 py-3 text-muted-foreground", comfortable ? "text-sm" : "text-xs")}>
-      {pagination ? <TablePagination {...pagination} /> : footer}
+      {showPagination ? <TablePagination {...pagination} /> : footer}
     </div>
   );
 }
@@ -961,9 +1004,6 @@ function renderColumnFilterMenu<T>(
 
 interface DataTableHeaderCellProps<T> {
   col: Column<T>;
-  index: number;
-  columnCount: number;
-  settingsInHeader: boolean;
   serverPaginated: boolean;
   controlledSort: boolean;
   effectiveSortKey: string | null;
@@ -974,14 +1014,45 @@ interface DataTableHeaderCellProps<T> {
   columnFilters?: Record<string, string[]>;
   onColumnFilterChange?: (key: string, values: string[]) => void;
   onColumnFilterOpenChange?: (key: string, open: boolean) => void;
-  columnSettingsMenu: React.ReactNode;
+  layout?: TableColumnVisibilityEntry;
+  pinnedKey?: string;
+}
+
+function columnLayoutStyle<T>(col: Column<T>, layout: TableColumnVisibilityEntry | undefined, pinnedKey?: string): React.CSSProperties {
+  const width = layout?.widths?.[col.key];
+  if (pinnedKey === col.key) {
+    const pinnedWidth = "var(--table-pinned-width)";
+    return { position: "sticky", left: 0, width: pinnedWidth, minWidth: pinnedWidth, maxWidth: pinnedWidth };
+  }
+  return width ? { width, minWidth: width, maxWidth: width } : {};
+}
+
+function revealTableControl(viewport: HTMLElement, target: Element | null) {
+  if (!(target instanceof HTMLElement)) return;
+  if (!target.matches(":focus-visible") || target.closest("[data-table-scroll-viewport]") !== viewport) return;
+  const cell = target.closest<HTMLTableCellElement>("td, th");
+  if (!cell && target.tagName !== "TR") return;
+  target.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  if (cell?.tagName !== "TH" && viewport.scrollTop > 0) {
+    const header = target.closest("table")?.tHead;
+    if (header) viewport.scrollTop -= Math.max(0, header.getBoundingClientRect().bottom + 4 - target.getBoundingClientRect().top);
+  }
+  if (!cell) {
+    viewport.scrollLeft = 0;
+    return;
+  }
+  const pinned = cell.parentElement?.querySelector<HTMLTableCellElement>(":scope > [data-pinned]");
+  const previous = cell.previousElementSibling;
+  if (target.hasAttribute("data-row-action") && previous?.hasAttribute("data-selection")) {
+    const span = target.getBoundingClientRect().right - previous.getBoundingClientRect().left;
+    if (span <= viewport.clientWidth) viewport.scrollLeft = 0;
+  }
+  const covered = pinned && pinned.cellIndex < cell.cellIndex ? pinned.getBoundingClientRect().width : 0;
+  revealHorizontally(viewport, target, covered, 4);
 }
 
 function DataTableHeaderCell<T>({
   col,
-  index,
-  columnCount,
-  settingsInHeader,
   serverPaginated,
   controlledSort,
   effectiveSortKey,
@@ -992,64 +1063,60 @@ function DataTableHeaderCell<T>({
   columnFilters,
   onColumnFilterChange,
   onColumnFilterOpenChange,
-  columnSettingsMenu,
+  layout,
+  pinnedKey,
 }: Readonly<DataTableHeaderCellProps<T>>) {
   const { t } = useTranslation();
   const isSortable =
     (col.sortable ?? true) && col.key !== "actions" && !!col.label && (!serverPaginated || controlledSort);
   const isActive = isSortable && effectiveSortKey === col.key;
-  const sortIconClassName = cn("h-3 w-3 shrink-0", isActive ? "text-primary" : "text-muted-foreground/40");
+  const sortIconClassName = cn("size-3 shrink-0", isActive ? "text-primary" : "text-muted-foreground");
   const sortIcon = renderSortIcon(isActive, effectiveSortDir, sortIconClassName);
-  const showSettingsInThisHeader = settingsInHeader && index === columnCount - 1;
   const ariaSort = getAriaSortValue(isActive, effectiveSortDir, isSortable);
   const selectedFilterValues = columnFilters?.[col.key] ?? [];
+  const limitedWidth = pinnedKey === col.key || layout?.widths?.[col.key] !== undefined;
 
   return (
-    <th
+    <DataGridTableHead
       scope="col"
       aria-sort={ariaSort}
       data-column-key={col.key}
+      data-pinned={pinnedKey === col.key || undefined}
       data-column-managed={isColumnManagedInSettings(col) ? "true" : "false"}
       className={cn(
-        "text-left font-medium text-muted-foreground whitespace-nowrap select-none",
-        comfortable ? "px-4 py-3 text-xs" : "px-3 py-2.5 text-xs",
+        "text-left font-medium text-muted-foreground whitespace-nowrap select-none pointer-coarse:py-0.5",
+        comfortable ? "px-4 py-2.5 text-xs" : "px-3 py-2 text-xs",
+        pinnedKey === col.key && "z-30 bg-background",
         col.className
       )}
-      style={col.width ? { width: col.width } : undefined}
+      style={{ width: col.width, ...columnLayoutStyle(col, layout, pinnedKey) }}
     >
-      <div
-        className={cn(
-          "group/header min-w-0 items-center gap-1.5",
-          showSettingsInThisHeader
-            ? "flex w-full justify-between"
-            : "inline-flex",
-        )}
-      >
+      <div className={cn("group/header min-w-0 items-center gap-1.5",
+        limitedWidth ? "flex w-full flex-wrap" : "inline-flex")}>
         {isSortable ? (
-          <Hint content={t("dataTable.sortBy", { col: col.label, defaultValue: `Sort by ${col.label}` })}><button
-            type="button"
-            onClick={() => onSort(col.key)}
-            data-column-sort-trigger="true"
-            data-column-sort-table-id={tableId}
-            data-column-sort-key={col.key}
-            className="inline-flex min-w-0 items-center gap-1 hover:text-foreground transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset rounded-sm"
-          >
-            <span className="truncate">{col.label}</span>
-            {sortIcon}
-          </button></Hint>
+          <Hint content={t("dataTable.sortBy", { col: col.label, defaultValue: `Sort by ${col.label}` })}>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              onClick={() => onSort(col.key)}
+              data-column-sort-trigger="true"
+              data-column-sort-table-id={tableId}
+              data-column-sort-key={col.key}
+              className="min-w-0 max-w-full justify-start gap-1 rounded-sm border-0 px-0 py-0 text-xs font-medium text-muted-foreground hover:text-foreground"
+            >
+              <span className="truncate">{col.label}</span>
+              {sortIcon}
+            </Button>
+          </Hint>
         ) : (
           <span className="inline-flex min-w-0 items-center gap-1">
             <span className="truncate">{col.label}</span>
           </span>
         )}
         {renderColumnFilterMenu(col, tableId, selectedFilterValues, onColumnFilterChange, onColumnFilterOpenChange)}
-        {showSettingsInThisHeader ? (
-          <span className="ml-auto flex items-center normal-case tracking-normal">
-            {columnSettingsMenu}
-          </span>
-        ) : null}
       </div>
-    </th>
+    </DataGridTableHead>
   );
 }
 
@@ -1063,10 +1130,15 @@ interface DataTableRowProps<T> {
   onRowClick?: (row: T, element: HTMLTableRowElement) => void;
   isRowClickable?: (row: T) => boolean;
   rowIntentHandlers?: (row: T) => RowIntentHandlers;
-  selectable?: boolean;
+  getSelectionLabel?: (row: T) => string;
   comfortable: boolean;
   onToggleRow: (key: string) => void;
+  layout?: TableColumnVisibilityEntry;
+  pinnedKey?: string;
 }
+
+const selectionCell = "relative size-[40px] min-w-[40px] p-0 max-md:min-w-[44px] max-md:h-[44px] pointer-coarse:size-[44px] pointer-coarse:min-w-[44px]";
+const selectionTarget = "absolute inset-0 size-full rounded-none";
 
 function DataTableRow<T>({
   row,
@@ -1078,22 +1150,30 @@ function DataTableRow<T>({
   onRowClick,
   isRowClickable,
   rowIntentHandlers,
-  selectable,
+  getSelectionLabel,
   comfortable,
   onToggleRow,
+  layout,
+  pinnedKey,
 }: Readonly<DataTableRowProps<T>>) {
   const { t } = useTranslation();
   const key = getRowKey(row);
   const isSelected = selectedRow && getRowKey(selectedRow) === key;
   const isChecked = selectedKeys?.has(key);
-  const rowCanClick = !!onRowClick && (isRowClickable ? isRowClickable(row) : true);
+  const rowEnabled = !isRowClickable || isRowClickable(row);
+  const rowCanClick = rowEnabled && !!onRowClick;
   return (
-    <tr
+    <DataGridTableRow
       key={key}
       data-index={virtualRow?.index}
       onClick={(event) => {
-        if (!rowCanClick || shouldIgnoreRowActivation(event.target, event.currentTarget)) return;
-        onRowClick?.(row, event.currentTarget);
+        if (!rowEnabled || event.defaultPrevented || shouldIgnoreRowActivation(event.target, event.currentTarget)) return;
+        if (onRowClick) return onRowClick(row, event.currentTarget);
+        // Extend the cell control's hit area without adding a second Tab stop.
+        const action = event.currentTarget.querySelector<HTMLElement>("button[data-row-action], a[data-row-action]");
+        if (!action || action.matches(":disabled, [aria-disabled=true]")) return;
+        action.focus({ preventScroll: true });
+        action.click();
       }}
       {...rowIntentHandlers?.(row)}
       {...(rowCanClick
@@ -1111,29 +1191,36 @@ function DataTableRow<T>({
         : {})}
       className={cn(
         "border-b border-border/10 transition-colors duration-150 group outline-none",
+        rowEnabled && "has-[[data-row-action]]:cursor-pointer",
         rowCanClick && "cursor-pointer focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
-        isSelected
-          ? "bg-primary/6 shadow-inner"
+        isSelected || isChecked
+          ? "bg-primary/6"
           : "hover:bg-accent/20"
       )}
     >
-      {selectable && (
-        <td className="w-8 px-3 py-2" onClick={e => e.stopPropagation()}>
-          <Checkbox checked={isChecked} onCheckedChange={() => onToggleRow(key)} aria-label={t("selectRow", { key })} />
-        </td>
+      {getSelectionLabel && (
+        <DataGridTableCell data-selection="" className={selectionCell}>
+          <Checkbox
+            className={selectionTarget}
+            checked={isChecked ?? false}
+            onCheckedChange={() => onToggleRow(key)}
+            value={key}
+            aria-label={t("selectRow", { key: getSelectionLabel(row) })}
+          />
+        </DataGridTableCell>
       )}
       {visibleColumns.map(col => (
-        <td key={col.key} className={cn("whitespace-nowrap text-sm", comfortable ? "px-4 py-3" : "px-3 py-2.5", col.className)}>
+        <DataGridTableCell key={col.key} data-pinned={pinnedKey === col.key || undefined} style={columnLayoutStyle(col, layout, pinnedKey)} className={cn("whitespace-nowrap text-sm", comfortable ? "px-4 py-3" : "px-3 py-2.5", (pinnedKey === col.key || layout?.widths?.[col.key]) && "overflow-hidden text-ellipsis", pinnedKey === col.key && "z-10 bg-background", col.className)}>
           {col.render ? col.render(row) : renderCellValue((row as Record<string, unknown>)[col.key])}
-        </td>
+        </DataGridTableCell>
       ))}
-    </tr>
+    </DataGridTableRow>
   );
 }
 
 interface DataTableBodyProps<T> {
   showInitialSkeleton: boolean;
-  error: unknown;
+  errorDescription?: string;
   data: T[];
   emptyState?: React.ReactNode;
   colSpan: number;
@@ -1150,14 +1237,16 @@ interface DataTableBodyProps<T> {
   onRowClick?: (row: T, element: HTMLTableRowElement) => void;
   isRowClickable?: (row: T) => boolean;
   rowIntentHandlers?: (row: T) => RowIntentHandlers;
-  selectable?: boolean;
+  getSelectionLabel?: (row: T) => string;
   comfortable: boolean;
   onToggleRow: (key: string) => void;
+  layout?: TableColumnVisibilityEntry;
+  pinnedKey?: string;
 }
 
 function DataTableBody<T>({
   showInitialSkeleton,
-  error,
+  errorDescription,
   data,
   emptyState,
   colSpan,
@@ -1174,9 +1263,11 @@ function DataTableBody<T>({
   onRowClick,
   isRowClickable,
   rowIntentHandlers,
-  selectable,
+  getSelectionLabel,
   comfortable,
   onToggleRow,
+  layout,
+  pinnedKey,
 }: Readonly<DataTableBodyProps<T>>) {
   const { t } = useTranslation();
 
@@ -1192,93 +1283,90 @@ function DataTableBody<T>({
       onRowClick={onRowClick}
       isRowClickable={isRowClickable}
       rowIntentHandlers={rowIntentHandlers}
-      selectable={selectable}
+      getSelectionLabel={getSelectionLabel}
       comfortable={comfortable}
       onToggleRow={onToggleRow}
+      layout={layout}
+      pinnedKey={pinnedKey}
     />
   );
 
   if (showInitialSkeleton) {
     return (
-      <tbody>
+      <DataGridTableBody>
+        <DataGridTableRow data-slot="table-loading-row">
+          <DataGridTableCell colSpan={colSpan} className="p-0">
+            <div className="sticky left-0 w-[100cqw] max-w-full">
+              <PageState kind="loading" title={t("dataTable.loading")} />
+            </div>
+          </DataGridTableCell>
+        </DataGridTableRow>
         {[0, 1, 2, 3, 4].map(i => (
-          <tr key={`skeleton-${i}`} className="border-b border-border/10">
-            <td colSpan={colSpan} className="px-3 py-2">
-              <Skeleton className="h-4 w-full" />
-            </td>
-          </tr>
+          <DataGridTableRow key={`skeleton-${i}`} data-slot="table-skeleton-row" aria-hidden="true" className="border-b border-border/10">
+            <DataGridTableCell colSpan={colSpan} className="px-3 py-2">
+              <Skeleton className="h-4 w-full bg-border/70" />
+            </DataGridTableCell>
+          </DataGridTableRow>
         ))}
-      </tbody>
+      </DataGridTableBody>
     );
   }
 
-  if (error) {
+  if (errorDescription !== undefined) {
     return (
-      <tbody>
-        <tr>
-          <td colSpan={colSpan}>
-            <div role="alert" className="sticky left-0 flex w-[100cqw] max-w-full flex-col items-center justify-center gap-3 py-12 px-4 text-center">
-              <AlertTriangle className="h-7 w-7 text-status-negative" />
-              <div className="space-y-1">
-                <p className="text-sm font-semibold text-foreground">{t("dataTable.errorTitle")}</p>
-                <p className="mx-auto max-w-xs text-xs text-muted-foreground leading-relaxed text-balance">
-                  {errorMessage(error) ?? t("dataTable.errorDescription")}
-                </p>
-              </div>
-              {onRetry && (
-                <Button size="sm" variant="outline" onClick={onRetry}>
-                  <RotateCcw className="h-3 w-3" />
-                  {t("retry")}
-                </Button>
-              )}
+      <DataGridTableBody>
+        <DataGridTableRow data-slot="table-error-row">
+          <DataGridTableCell colSpan={colSpan} className="p-0">
+            <div className="sticky left-0 w-[100cqw] max-w-full">
+              <PageState kind="error" title={errorDescription}
+                action={onRetry && <Button size="sm" variant="outline" onClick={onRetry}>{t("retry")}</Button>} />
             </div>
-          </td>
-        </tr>
-      </tbody>
+          </DataGridTableCell>
+        </DataGridTableRow>
+      </DataGridTableBody>
     );
   }
 
   if (data.length === 0 && emptyState) {
     return (
-      <tbody>
-        <tr>
-          <td colSpan={colSpan}><div className="sticky left-0 w-[100cqw] max-w-full">{emptyState}</div></td>
-        </tr>
-      </tbody>
+      <DataGridTableBody>
+        <DataGridTableRow>
+          <DataGridTableCell colSpan={colSpan} className="p-0"><div className="sticky left-0 w-[100cqw] max-w-full">{emptyState}</div></DataGridTableCell>
+        </DataGridTableRow>
+      </DataGridTableBody>
     );
   }
 
   if (shouldVirtualize) {
     return (
-      <tbody>
-        {topPadding > 0 && (
-          <tr aria-hidden="true">
-            <td colSpan={colSpan} style={{ height: topPadding, padding: 0, border: 0 }} />
-          </tr>
-        )}
+      <DataGridTableBody>
+        <DataGridTableVirtualSpacer height={topPadding} colSpan={colSpan} />
         {virtualRows.map((virtualRow) => {
           const row = sortedData[virtualRow.index];
           return row ? renderRow(row, virtualRow) : null;
         })}
-        {bottomPadding > 0 && (
-          <tr aria-hidden="true">
-            <td colSpan={colSpan} style={{ height: bottomPadding, padding: 0, border: 0 }} />
-          </tr>
-        )}
-      </tbody>
+        <DataGridTableVirtualSpacer height={bottomPadding} colSpan={colSpan} />
+      </DataGridTableBody>
     );
   }
 
-  return <tbody>{sortedData.map((row) => renderRow(row))}</tbody>;
+  return <DataGridTableBody>{sortedData.map((row) => renderRow(row))}</DataGridTableBody>;
 }
 
-function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHandlers, selectedRow, getRowKey, toolbar, emptyState, className, selectable, selectedKeys, onSelectionChange, footer, loading, error, onRetry, density = "compact", virtualizeRows = true, onRenderedRowsChange, sortState, onSortChange, columnFilters, onColumnFilterChange, onColumnFilterOpenChange, pagination, tableId, nonHideableKeys }: Readonly<DataTableProps<T>>) {
+function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHandlers, selectedRow, getRowKey, toolbar, toolbarActions, toolbarEnd, emptyState, className, rowViewport, getSelectionLabel, selectedKeys, onSelectionChange, footer, loading, error, errorDescription, onRetry, density = "compact", virtualizeRows = true, onRenderedRowsChange, sortState, onSortChange, columnFilters, onColumnFilterChange, onColumnFilterOpenChange, pagination, tableId, nonHideableKeys, scrollLabel }: Readonly<DataTableProps<T>>) {
   assertUniqueColumnKeys(columns, tableId);
+  const selectable = !!getSelectionLabel;
 
   const { t } = useTranslation();
+  const failed = Boolean(error);
+  const failure = failed
+    ? errorDescription ?? t(error instanceof ApiError && error.status === 403 ? "accessDenied.body" : "dataTable.errorDescription")
+    : undefined;
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<SortDir>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const retryRequested = useRef(false);
+  const [horizontalOverflow, setHorizontalOverflow] = useState(false);
   const comfortable = density === "comfortable";
 
   // Per-user column visibility. The hook is always called (Rules of Hooks) but
@@ -1318,17 +1406,35 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
   const effectiveSortKey = effectiveSort.key;
   const effectiveSortDir = effectiveSort.dir;
 
+  const orderedColumns = useMemo(() => {
+    const savedOrder = columnVisibility.layout?.order ?? [];
+    const managed = settingsColumns(columns);
+    const byKey = new Map(managed.map((column) => [column.key, column]));
+    const ordered = savedOrder.flatMap((key) => {
+      const column = byKey.get(key);
+      if (!column || !isColumnManagedInSettings(column)) return [];
+      byKey.delete(key);
+      return [column];
+    });
+    ordered.push(...managed.filter((column) => byKey.has(column.key)));
+    let index = 0;
+    return columns.map((column) => isColumnManagedInSettings(column) ? ordered[index++] ?? column : column);
+  }, [columns, columnVisibility.layout?.order]);
+
   const visibleColumns = useMemo(
-    () =>
-      columnVisibilityEnabled
-        ? columns.filter(
+    () => {
+      const visible = columnVisibilityEnabled
+        ? orderedColumns.filter(
             (col) =>
               nonHideableSet.has(col.key) ||
               activeFilterKeys.has(col.key) ||
               effectiveSortKey === col.key ||
               !hiddenColumns.has(col.key),
           )
-        : columns,
+        : columns;
+      const pinned = visible.find((column) => column.key === columnVisibility.layout?.pinned?.[0] && isColumnManagedInSettings(column));
+      return pinned ? [pinned, ...visible.filter((column) => column !== pinned)] : visible;
+    },
     [
       activeFilterKeys,
       columnVisibilityEnabled,
@@ -1336,12 +1442,34 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
       effectiveSortKey,
       hiddenColumns,
       nonHideableSet,
+      orderedColumns,
+      columnVisibility.layout?.pinned,
     ],
   );
+  const pinnedKey = visibleColumns[0]?.key === columnVisibility.layout?.pinned?.[0]
+    ? visibleColumns[0]?.key
+    : undefined;
   const visibleColumnSignature = useMemo(
     () => visibleColumns.map((column) => column.key).join("\u0000"),
     [visibleColumns],
   );
+
+  useEffect(() => {
+    const viewport = scrollRef.current;
+    if (!viewport) return;
+    const toolbar = viewport.previousElementSibling;
+    const observer = new ResizeObserver(entries => {
+      setHorizontalOverflow(viewport.scrollWidth > viewport.clientWidth);
+      if (entries.some(entry => entry.target === toolbar)) {
+        revealTableControl(viewport, document.activeElement);
+      }
+    });
+    observer.observe(viewport);
+    if (toolbar) observer.observe(toolbar);
+    const table = viewport.querySelector("table");
+    if (table) observer.observe(table);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollLeft = 0;
@@ -1358,13 +1486,14 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
   };
 
   const sortedData = useMemo(() => {
+    if (failed) return [];
     if (serverPaginated || controlledSort || !effectiveSortKey || !effectiveSortDir) return data;
     return sortRows(data, columns, effectiveSortKey, effectiveSortDir);
-  }, [columns, controlledSort, data, effectiveSortDir, effectiveSortKey, serverPaginated]);
+  }, [columns, controlledSort, data, effectiveSortDir, effectiveSortKey, failed, serverPaginated]);
 
-  const allSelected = computeAllSelected(sortedData, selectedKeys, getRowKey);
+  const selection = pageSelection(sortedData, selectedKeys, getRowKey);
   const { showInitialSkeleton, colSpan } = computeTableRenderState(
-    loading,
+    loading && !failed,
     sortedData,
     visibleColumns.length,
     selectable,
@@ -1374,7 +1503,7 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
   const shouldVirtualize = computeShouldVirtualize(
     virtualization,
     showInitialSkeleton,
-    !!error,
+    failed,
     data.length === 0,
     !!emptyState,
     sortedData.length,
@@ -1410,8 +1539,37 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
 
   const toggleAll = () => {
     if (!onSelectionChange) return;
-    onSelectionChange(allSelected ? new Set() : new Set(sortedData.map(r => getRowKey(r))));
+    const next = new Set(pagination ? selectedKeys : undefined);
+    for (const row of sortedData) {
+      if (selection === true) next.delete(getRowKey(row));
+      else next.add(getRowKey(row));
+    }
+    onSelectionChange(next);
   };
+
+  const handleRetry = useCallback(() => {
+    retryRequested.current = true;
+    return onRetry?.();
+  }, [onRetry]);
+
+  const focusTableStart = useCallback(() => {
+    const viewport = scrollRef.current;
+    if (!viewport) return;
+    viewport.scrollLeft = 0;
+    viewport.scrollTop = 0;
+    viewport.focus({ preventScroll: true });
+    viewport.scrollIntoView?.({ block: "start", inline: "nearest" });
+  }, []);
+
+  // A successful retry removes the focused button. Return focus to the table
+  // unless the consumer already moved it somewhere meaningful (e.g. a detail
+  // heading); never override the screen's own recovery focus.
+  useEffect(() => {
+    if (!retryRequested.current || failed || loading) return;
+    retryRequested.current = false;
+    if (document.activeElement !== document.body) return;
+    focusTableStart();
+  }, [failed, focusTableStart, loading]);
 
   const toggleRow = (key: string) => {
     if (!onSelectionChange || !selectedKeys) return;
@@ -1422,42 +1580,60 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
 
   const columnSettingsMenu = renderColumnSettingsMenu(columnVisibilityEnabled, {
     tableId,
-    columns,
+    columns: orderedColumns,
     hiddenColumns,
     activeFilterKeys,
     activeSortKey: effectiveSortKey,
     nonHideableKeys: nonHideableSet,
     onChange: columnVisibility.setHidden,
-    onReset: columnVisibility.reset,
+    onReset: columnVisibility.hasOverride ? columnVisibility.reset : undefined,
+    layout: columnVisibility.layout,
+    onLayoutChange: columnVisibility.setLayout,
   });
-  const settingsInHeader = computeSettingsInHeader(toolbar, columnSettingsMenu);
 
   return (
     <SurfaceCard
-      className={cn("flex min-w-0 flex-col overflow-hidden", className)}
+      className={cn("flex min-w-0 flex-col overflow-hidden", rowViewport === "fill" && "min-h-min flex-1", className)}
       data-table-id={tableId}
     >
-      {renderToolbarRow(toolbar, columnSettingsMenu)}
+      {renderToolbarRow(toolbar, toolbarActions, columnSettingsMenu, toolbarEnd)}
       <div
         ref={scrollRef}
         data-table-scroll-viewport="true"
-        className="min-w-0 overflow-auto stable-scrollbar-gutter flex-1 [container-type:inline-size]"
+        role={horizontalOverflow ? (scrollLabel ? "region" : "group") : undefined}
+        aria-label={horizontalOverflow ? scrollLabel ?? t("dataTable.horizontalScroll") : undefined}
+        tabIndex={horizontalOverflow ? 0 : -1}
+        onFocusCapture={event => revealTableControl(event.currentTarget, event.target)}
+        className={cn(
+          "min-w-0 overflow-auto stable-scrollbar-gutter flex-1 [container-type:inline-size] [&_:focus-visible]:scroll-my-[4px] focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring focus-visible:-outline-offset-2",
+          rowViewport === "bounded" && "max-h-[max(10rem,60dvh)]",
+          rowViewport === "fill" && "min-h-40 basis-0",
+        )}
       >
-        <table className="w-full text-sm">
-          <thead className="table-header-surface sticky top-0 z-20">
-            <tr className="border-b border-border/40">
+        <DataGridTable
+          aria-busy={loading && !failed ? "true" : undefined}
+          className={cn("w-full text-sm", selectable && "[--table-selection-width:44px]")}
+          style={pinnedKey ? {
+            "--table-pinned-width": `min(${columnVisibility.layout?.widths?.[pinnedKey] ?? 180}px, 65cqw)`,
+          } as React.CSSProperties : undefined}
+        >
+          <DataGridTableHeader className="table-header-surface sticky top-0 z-20">
+            <DataGridTableRow className="border-b border-border/40">
               {selectable && (
-                <th scope="col" className="w-8 px-3 py-2.5">
-                  <Checkbox checked={allSelected} onCheckedChange={toggleAll} aria-label={t("selectAll")} />
-                </th>
+                <DataGridTableHead scope="col" className={selectionCell}>
+                  <Checkbox
+                    className={selectionTarget}
+                    checked={selection}
+                    disabled={failed || sortedData.length === 0}
+                    onCheckedChange={toggleAll}
+                    aria-label={t(pagination && pagination.total > pagination.pageSize ? "dataTable.selectPage" : "selectAll")}
+                  />
+                </DataGridTableHead>
               )}
-              {visibleColumns.map((col, index) => (
+              {visibleColumns.map((col) => (
                 <DataTableHeaderCell
                   key={col.key}
                   col={col}
-                  index={index}
-                  columnCount={visibleColumns.length}
-                  settingsInHeader={settingsInHeader}
                   serverPaginated={serverPaginated}
                   controlledSort={controlledSort}
                   effectiveSortKey={effectiveSortKey}
@@ -1468,14 +1644,15 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
                   columnFilters={columnFilters}
                   onColumnFilterChange={onColumnFilterChange}
                   onColumnFilterOpenChange={onColumnFilterOpenChange}
-                  columnSettingsMenu={columnSettingsMenu}
+                  layout={columnVisibility.layout}
+                  pinnedKey={pinnedKey}
                 />
               ))}
-            </tr>
-          </thead>
+            </DataGridTableRow>
+          </DataGridTableHeader>
           <DataTableBody
             showInitialSkeleton={showInitialSkeleton}
-            error={error}
+            errorDescription={failure}
             data={data}
             emptyState={emptyState}
             colSpan={colSpan}
@@ -1484,7 +1661,7 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
             bottomPadding={bottomPadding}
             virtualRows={virtualRows}
             sortedData={sortedData}
-            onRetry={onRetry}
+            onRetry={onRetry ? handleRetry : undefined}
             visibleColumns={visibleColumns}
             getRowKey={getRowKey}
             selectedRow={selectedRow}
@@ -1492,13 +1669,15 @@ function DataTable<T>({ columns, data, onRowClick, isRowClickable, rowIntentHand
             onRowClick={onRowClick}
             isRowClickable={isRowClickable}
             rowIntentHandlers={rowIntentHandlers}
-            selectable={selectable}
+            getSelectionLabel={getSelectionLabel}
             comfortable={comfortable}
             onToggleRow={toggleRow}
+            layout={columnVisibility.layout}
+            pinnedKey={pinnedKey}
           />
-        </table>
+        </DataGridTable>
       </div>
-      {renderFooterRow(pagination, footer, comfortable)}
+      {!failed && !showInitialSkeleton && renderFooterRow(pagination && { ...pagination, focusResults: focusTableStart }, footer, comfortable)}
     </SurfaceCard>
   );
 }

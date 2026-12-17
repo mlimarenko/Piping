@@ -3,7 +3,7 @@ import {
   Monitor, Server, Shield, Settings, User, Plug, Sliders, Activity, Radio,
   RefreshCw, Layers, Database, FileText, Archive, Users, FileCheck, Lock,
   ScrollText, CreditCard, Webhook, Palette, Network, ClipboardList,
-  Tags, KeyRound,
+  Tags, KeyRound, ServerCog,
 } from "lucide-react";
 import { PLAYBOOK_TAB_ROUTES } from "@/features/playbooks/playbookNavigation";
 import type { PermissionsValue } from "@/shared/auth/permissionsContext";
@@ -15,6 +15,8 @@ import {
 import { surfaceAccess } from "./access";
 
 type NavGate = (permissions: PermissionsValue) => boolean;
+type NavPlacement = "sidebar" | "user-menu";
+
 export interface NavItem {
   labelKey: string;
   labelDefault?: string;
@@ -25,6 +27,7 @@ export interface NavItem {
   /** Additional keyword group for the search index; the sidebar renders no subheaders. */
   subheaderKey?: string;
   hidden?: boolean;
+  placement?: NavPlacement;
   /** Informational destinations do not replace a user's working landing page. */
   landing?: boolean;
   /** Several route families can share one sidebar destination. */
@@ -43,6 +46,7 @@ export interface NavSection {
 // gate from the shared surface contract, so the pill and the routed page cannot
 // disagree about who may open a Playbooks workspace.
 const SETUP_SURFACES = [
+  { gate: surfaceAccess.playbookCatalog, path: PLAYBOOK_TAB_ROUTES.catalog },
   { gate: surfaceAccess.playbookProjects, path: PLAYBOOK_TAB_ROUTES.projects },
   { gate: surfaceAccess.playbookJobTemplates, path: PLAYBOOK_TAB_ROUTES["job-templates"] },
   { gate: surfaceAccess.playbookExecutionEnvironments, path: PLAYBOOK_TAB_ROUTES["execution-environments"] },
@@ -50,8 +54,15 @@ const SETUP_SURFACES = [
   { gate: surfaceAccess.playbookTargetSets, path: PLAYBOOK_TAB_ROUTES["target-sets"] },
   { gate: surfaceAccess.playbookAssignments, path: PLAYBOOK_TAB_ROUTES.assignments },
   { gate: surfaceAccess.playbookSchedules, path: PLAYBOOK_TAB_ROUTES.schedules },
-  { gate: surfaceAccess.playbookServicePrincipals, path: PLAYBOOK_TAB_ROUTES["service-principals"] },
 ] as const;
+
+export const accountSettingsDestination = {
+  labelKey: "navItems.settings",
+  path: ACCOUNT_SETTINGS_ROUTE,
+  icon: Settings,
+  placement: "user-menu",
+  settingsSurface: "account",
+} satisfies NavItem;
 
 export const navigationSections: NavSection[] = [
   { labelKey: "nav.connections", icon: Monitor, basePath: "/connections", items: [
@@ -66,13 +77,14 @@ export const navigationSections: NavSection[] = [
     { labelKey: "navItems.customFields", path: "/inventory/custom-fields", icon: Tags, gate: surfaceAccess.inventory },
   ] },
   // Canonical automation hierarchy: the section owns exactly two destinations.
-  // The Playbooks workspace owns projects, jobs, runs, schedules and the
-  // settings surfaces (execution environments, target sets, assignments,
-  // service principals); Secrets stays a separate destination. Never point a
-  // second item at a destination another item already owns.
+  // The Playbooks workspace owns the catalog, schedules, run history, the author
+  // surfaces (projects and jobs) and the settings surfaces (execution
+  // environments, target sets, assignments); Secrets stays a separate
+  // destination. Never point a second item at a destination another item already
+  // owns.
   { labelKey: "nav.automation", icon: ClipboardList, basePath: "/automation", items: [
     { labelKey: "navItems.automationSecrets", path: "/automation/secrets", icon: KeyRound, gate: surfaceAccess.automationSecrets },
-    { labelKey: "navItems.playbooks", path: PLAYBOOK_TAB_ROUTES.projects, icon: Layers,
+    { labelKey: "navItems.playbooks", path: PLAYBOOK_TAB_ROUTES.catalog, icon: Layers,
       gate: p => SETUP_SURFACES.some(({ gate }) => gate(p)),
       // Called only after the same gate passes.
       resolvePath: p => SETUP_SURFACES.find(({ gate }) => gate(p))!.path,
@@ -97,18 +109,21 @@ export const navigationSections: NavSection[] = [
     { labelKey: "navItems.sso", path: "/access-control?tab=sso", icon: Lock, gate: surfaceAccess.sso },
     { labelKey: "navItems.branding", path: "/administration/branding", icon: Palette, gate: surfaceAccess.branding },
     { labelKey: "navItems.proxyNodes", path: "/connections/proxies", icon: Radio, gate: surfaceAccess.proxyNodes },
+    { labelKey: "navItems.siteRunners", path: "/administration/site-runners", icon: ServerCog, gate: surfaceAccess.siteRunners },
     { labelKey: "navItems.backup", path: "/administration/backup", icon: Archive, gate: surfaceAccess.backup },
     { labelKey: "navItems.license", path: "/administration/license", icon: CreditCard, gate: surfaceAccess.license },
   ] },
   { labelKey: "nav.account", icon: User, basePath: "/user", items: [
-    { labelKey: "navItems.settings", path: ACCOUNT_SETTINGS_ROUTE, icon: User, settingsSurface: "account" },
+    accountSettingsDestination,
   ] },
 ];
 
-export function visibleNavigation(permissions: PermissionsValue): NavSection[] {
+export function visibleNavigation(permissions: PermissionsValue, placement?: NavPlacement): NavSection[] {
   return navigationSections.map(section => ({
     ...section,
-    items: section.items.filter(item => !item.hidden && (!item.gate || item.gate(permissions)))
+    items: section.items.filter(item =>
+      !item.hidden && (!placement || (item.placement ?? "sidebar") === placement) && (!item.gate || item.gate(permissions)),
+    )
       .map(item => item.resolvePath ? { ...item, path: item.resolvePath(permissions) } : item),
   })).filter(section => section.items.length > 0);
 }

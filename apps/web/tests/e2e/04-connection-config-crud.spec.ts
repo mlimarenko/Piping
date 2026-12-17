@@ -51,6 +51,7 @@ test.describe("connection-config CRUD", () => {
     await page.getByRole("button", { name: /save changes|сохранить изменения/i }).click();
     await expect(page).toHaveURL(/\/connections\/config\/[^/]+$/, { timeout: 10_000 });
     await expect(page.getByRole("heading", { name: `${recordName}-edited`, exact: true })).toBeVisible();
+    await captureLayoutThemes(page, process.env.PWA189_PROOF_DIR, "connection-configuration-detail");
     const readback = await apiRequest(page, "GET", "/api/v1/connection-config/records", { params: { limit: 1000, offset: 0 } });
     expect(readback.ok(), await readback.text()).toBeTruthy();
     const created = await readback.json() as { items: { name: string }[] };

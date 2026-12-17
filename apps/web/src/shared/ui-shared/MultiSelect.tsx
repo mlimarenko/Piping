@@ -1,10 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Check, ChevronsUpDown, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/shared/lib/utils";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import { CONTROL_HEIGHT } from "@/shared/ui-primitives/controlSize";
 import { CommandGroup, CommandItem } from "@/shared/ui-primitives/command";
 import {
   CommandPickerContent,
@@ -27,6 +26,8 @@ export interface MultiSelectProps<TId extends string = string> {
   id?: string;
   triggerClassName?: string;
   "aria-label"?: string;
+  "aria-invalid"?: boolean;
+  "aria-describedby"?: string;
   description?: string;
 }
 
@@ -52,6 +53,7 @@ function MultiSelect<TId extends string = string>({
 }: MultiSelectProps<TId>) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const selected = new Set<TId>(value);
 
   const toggle = (id: TId) => {
@@ -62,6 +64,7 @@ function MultiSelect<TId extends string = string>({
   };
 
   const remove = (id: TId) => {
+    triggerRef.current?.focus();
     onValueChange(value.filter((v) => v !== id));
   };
 
@@ -77,39 +80,39 @@ function MultiSelect<TId extends string = string>({
   const trigger = (
     <>
       <Button
+        ref={triggerRef}
         type="button"
-        variant="field"
+        variant="outline"
         role="combobox"
         id={id}
         aria-expanded={open}
-        aria-label={rest["aria-label"]}
+        {...rest}
         disabled={disabled}
         className={cn(
-          "w-full min-w-0 justify-between text-sm font-normal",
-          CONTROL_HEIGHT,
+          "flex w-full min-w-0 justify-between gap-[8px] px-[min(0.75rem,12px)] text-left font-normal",
           value.length === 0 && "text-muted-foreground",
           triggerClassName,
         )}
         onClick={() => setOpen((current) => !current)}
       >
-        <span className="truncate">
+        <span className="min-w-0 [overflow-wrap:anywhere]">
           {value.length === 0
             ? (placeholder ?? t("select"))
             : t("multiSelect.selectedCount", { count: value.length })}
         </span>
-        <ChevronsUpDown className="ml-2 h-3.5 w-3.5 shrink-0 opacity-50" />
+        <ChevronsUpDown aria-hidden className="size-[min(1rem,20px)] text-muted-foreground" />
       </Button>
       {selectedItems.length > 0 && (
         <div className="mt-1.5 flex flex-wrap gap-1">
           {selectedItems.map((item) => (
-            <Badge key={item.id} variant="secondary" className="gap-1 pr-1 text-xs font-normal">
+            <Badge key={item.id} variant="secondary" className="max-w-full gap-1 rounded-md pr-1 text-xs font-normal">
               <span className="min-w-0 max-w-[240px]"><EntityOptionLabel label={item.label} color={item.color} /></span>
               {!disabled && (
                 <button
                   type="button"
                   onClick={() => remove(item.id)}
-                   aria-label={`${t("remove")} ${item.label}`}
-                   className="flex size-6 items-center justify-center rounded-sm outline-none hover:text-destructive focus-visible:ring-1 focus-visible:ring-ring"
+                  aria-label={`${t("remove")} ${item.label}`}
+                  className="flex size-6 shrink-0 items-center justify-center rounded-sm hover:text-destructive active:bg-accent max-md:size-[44px] pointer-coarse:size-[44px]"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -129,7 +132,7 @@ function MultiSelect<TId extends string = string>({
         emptyText={emptyText ?? t("noResults")}
         inputAutoFocus
       >
-        <CommandGroup>
+        <CommandGroup className="@container/options">
           {items.map((item) => {
             const isSelected = selected.has(item.id);
             return (
@@ -138,17 +141,17 @@ function MultiSelect<TId extends string = string>({
                 value={[item.label, item.id, item.searchText].filter(Boolean).join(" ")}
                 disabled={item.disabled}
                 onSelect={() => toggle(item.id)}
-                className="text-sm"
+                className="gap-[8px] px-[8px] text-sm"
               >
                 <Check
                   className={cn(
-                    "mr-2 h-3.5 w-3.5",
+                    "size-[min(1rem,20px)] shrink-0",
                     isSelected ? "opacity-100" : "opacity-0",
                   )}
                 />
                 <span className="inline-flex min-w-0 items-center gap-1.5">
                   {item.icon && (
-                    <item.icon className="h-3 w-3 shrink-0 text-muted-foreground" />
+                    <item.icon aria-hidden className="h-3 w-3 shrink-0 text-muted-foreground @max-[12rem]/options:hidden" />
                   )}
                   <EntityOptionLabel label={item.label} color={item.color} />
                 </span>

@@ -34,6 +34,19 @@ const AUTH_OUTCOMES: [&str; 2] = ["success", "failure"];
 const OUTBOX_STATES: [&str; 4] = ["pending", "in_progress", "failed", "dead_letter"];
 const OUTBOX_OUTCOMES: [&str; 2] = ["ok", "error"];
 const TICK_OUTCOMES: [&str; 2] = ["ok", "error"];
+const SOURCE_POLL_OUTCOMES: [&str; 2] = ["ok", "failed"];
+/// The only labels the monitoring poller metric may carry. The five source
+/// types are the database-constrained query/alert types; `infrastructure`
+/// covers fixed poller stages without leaking a stage or descriptor string
+/// into a series.
+const SOURCE_POLL_TYPES: [&str; 6] = [
+    "alertmanager",
+    "infrastructure",
+    "prometheus",
+    "vmalert",
+    "victoriametrics",
+    "zabbix",
+];
 static INITIALIZE_LABELS: Once = Once::new();
 
 /// Background worker loop that reports a heartbeat and per-tick outcome.
@@ -99,6 +112,7 @@ struct RuntimeMetrics {
     worker_heartbeat_timestamp_seconds: GaugeVec,
     worker_ticks_total: IntCounterVec,
     worker_tick_duration_seconds: HistogramVec,
+    monitoring_source_poll_outcomes_total: IntCounterVec,
     outbox_events: IntGaugeVec,
     outbox_oldest_pending_age_seconds: Gauge,
     outbox_batches_total: IntCounterVec,
@@ -193,6 +207,14 @@ fn build_runtime(registry: &prometheus::Registry) -> Result<RuntimeMetrics, prom
             )
             .buckets(vec![0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0]),
             &["worker"],
+            registry
+        )?,
+        monitoring_source_poll_outcomes_total: register_int_counter_vec_with_registry!(
+            Opts::new(
+                "piping_monitoring_source_poll_outcomes_total",
+                "Observability poller source identities by bounded type and outcome",
+            ),
+            &["source_type", "outcome"],
             registry
         )?,
         outbox_events: register_int_gauge_vec_with_registry!(
@@ -460,6 +482,32 @@ pub fn record_worker_heartbeat(worker: Worker) {
         .set(Utc::now().timestamp_millis() as f64 / 1000.0);
 }
 
+/// Count one observability poller source identity outcome for this tick.
+///
+/// `source_type` is normalized against [`SOURCE_POLL_TYPES`]; an unknown
+/// descriptor/config value is dropped rather than creating a series. An id,
+/// URL or credential can therefore never become a metric label here.
+pub fn record_monitoring_source_poll_outcome(source_type: &str, outcome: &str) {
+    let Some(source_type) = bounded_source_poll_type(source_type) else {
+        return;
+    };
+    if !SOURCE_POLL_OUTCOMES.contains(&outcome) {
+        return;
+    }
+    runtime_metrics()
+        .monitoring_source_poll_outcomes_total
+        .with_label_values(&[source_type, outcome])
+        .inc();
+}
+
+fn bounded_source_poll_type(raw: &str) -> Option<&'static str> {
+    let raw = raw.trim();
+    SOURCE_POLL_TYPES
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(raw))
+}
+
 /// One in-flight worker tick. Records the tick counter and its duration once;
 /// a tick abandoned without an explicit outcome counts as `error`.
 pub struct WorkerTickGuard {
@@ -643,5 +691,34 @@ fn record_sync_job_completion(started_at: std::time::Instant, succeeded: bool) {
         metrics
             .sync_last_success_timestamp_seconds
             .set(Utc::now().timestamp_millis() as f64 / 1000.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SOURCE_POLL_TYPES, bounded_source_poll_type};
+
+    #[test]
+    fn only_bounded_source_poll_types_reach_the_metric() {
+        for known in SOURCE_POLL_TYPES {
+            assert_eq!(
+                bounded_source_poll_type(&known.to_ascii_uppercase()),
+                Some(known),
+                "known type {known} must normalize to its canonical label"
+            );
+        }
+        for unknown in [
+            "",
+            " ",
+            "vmalert-with-secret",
+            "query_source:abc",
+            "http://x",
+        ] {
+            assert_eq!(
+                bounded_source_poll_type(unknown),
+                None,
+                "unknown type {unknown:?} must be dropped at the metric boundary"
+            );
+        }
     }
 }

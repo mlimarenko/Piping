@@ -204,13 +204,8 @@ export default function CoverageScreen() {
         data={hosts}
         getRowKey={(host) => host.host_id}
         loading={query.isPending}
-        error={
-          query.isError
-            ? t("observability.coverage.loadFailed", {
-                defaultValue: "Could not load host coverage. Retry when the API is reachable.",
-              })
-            : undefined
-        }
+        error={query.isError}
+        errorDescription={t("observability.coverage.loadFailed")}
         onRetry={() => query.refetch()}
         emptyState={
           <EmptyState

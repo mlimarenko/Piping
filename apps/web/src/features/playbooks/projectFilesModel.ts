@@ -1,4 +1,5 @@
 import type { components } from "@/shared/api/schema.gen";
+import { isMap, isSeq, parseDocument } from "yaml";
 
 type ProjectEntry = components["schemas"]["ProjectEntry"];
 type RevisionChange = components["schemas"]["RevisionChange"];
@@ -28,8 +29,46 @@ export interface ProjectFileTreeNode {
 }
 
 /** Shared TanStack Query key for one immutable project revision. */
+export function shortGitCommit(oid: string): string {
+  return oid.slice(0, 8);
+}
+
 export function projectRevisionQueryKey(projectId: string, revisionId: string) {
   return ["playbooks", "project", projectId, "revision", revisionId] as const;
+}
+
+export function isPlaybookFilePath(path: string): boolean {
+  return validProjectPath(path) && /\.ya?ml$/i.test(path);
+}
+
+/** Inspect the document shape without resolving includes, tags or aliases. */
+export function isPlaybookDocument(text: string): boolean {
+  try {
+    const document = parseDocument(text);
+    const root = document.contents;
+    return !document.errors.length && isSeq(root) && root.items.length > 0 && root.items.every(item =>
+      isMap(item) && (item.has("hosts") || item.has("import_playbook") ||
+        item.has("ansible.builtin.import_playbook") || item.has("ansible.legacy.import_playbook")));
+  } catch {
+    return false;
+  }
+}
+
+export function playbookEntrypoints(entries: readonly ProjectEntry[]): string[] {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  return entries.flatMap(({ path, content }) => {
+    if (content.kind !== "file" || !isPlaybookFilePath(path)) return [];
+    try {
+      return isPlaybookDocument(decoder.decode(Uint8Array.from(content.bytes))) ? [path] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Regular project files, sorted, selectable as inventory or other job inputs. */
+export function projectFilePaths(entries: readonly ProjectEntry[]): string[] {
+  return entries.filter((entry) => entry.content.kind === "file").map((entry) => entry.path).sort();
 }
 
 let draftFileSequence = 0;

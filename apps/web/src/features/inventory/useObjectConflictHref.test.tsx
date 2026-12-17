@@ -13,7 +13,7 @@ const CONFLICT_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
 const OBJECT_A = "12345678-1234-4234-8234-123456789012";
 const OBJECT_B = "12345678-1234-4234-8234-123456789013";
 const HREF = `/inventory/sync/${PROVIDER_ID}/discrepancies?conflict=${CONFLICT_ID}`;
-const paired = { provider_id: PROVIDER_ID, conflict_id: CONFLICT_ID };
+const paired = { provider_id: PROVIDER_ID, conflict_id: CONFLICT_ID, provider_name: "Primary source" };
 
 const permissions = (scopeKey: string): PermissionsValue => ({
   roles: [],
@@ -26,7 +26,7 @@ const permissions = (scopeKey: string): PermissionsValue => ({
 });
 
 function Probe({ objectId }: { objectId: string | null }) {
-  const href = useObjectConflictHref("dcim.device", objectId);
+  const href = useObjectConflictHref("dcim.device", objectId)[0]?.href;
   return href ? <a href={href}>Discrepancies</a> : <output aria-label="No discrepancy link" />;
 }
 
@@ -47,7 +47,7 @@ describe("object discrepancy link state", () => {
   });
 
   it("renders the source discrepancy address for a confirmed pair", async () => {
-    getObjectConflictLink.mockResolvedValue(paired);
+    getObjectConflictLink.mockResolvedValue([paired]);
     render(tree(scopedClient(), "scope-a", OBJECT_A));
     expect(await screen.findByRole("link", { name: "Discrepancies" })).toHaveAttribute("href", HREF);
     expect(getObjectConflictLink).toHaveBeenCalledWith("dcim.device", OBJECT_A, expect.anything());
@@ -62,7 +62,7 @@ describe("object discrepancy link state", () => {
 
   it("hides the retained link immediately when the authorization scope changes", async () => {
     const client = scopedClient();
-    getObjectConflictLink.mockResolvedValue(paired);
+    getObjectConflictLink.mockResolvedValue([paired]);
     const view = render(tree(client, "scope-a", OBJECT_A));
     await screen.findByRole("link", { name: "Discrepancies" });
 
@@ -75,7 +75,7 @@ describe("object discrepancy link state", () => {
 
   it("hides the retained link immediately when the object changes", async () => {
     const client = scopedClient();
-    getObjectConflictLink.mockResolvedValue(paired);
+    getObjectConflictLink.mockResolvedValue([paired]);
     const view = render(tree(client, "scope-a", OBJECT_A));
     await screen.findByRole("link", { name: "Discrepancies" });
 

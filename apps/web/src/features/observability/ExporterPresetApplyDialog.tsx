@@ -12,13 +12,7 @@ import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Label } from "@/shared/ui-primitives/label";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import {
   applyExporterPreset,
   listMonitoringPresets,

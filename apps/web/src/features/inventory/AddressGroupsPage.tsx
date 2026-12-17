@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react";
-import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { useRef } from "react";
+import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { Plus, Server } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { ApiError } from "@/shared/api/client";
@@ -9,18 +9,20 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import { Button } from "@/shared/ui-primitives/button";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
 import PageChrome from "@/shared/ui-shared/PageChrome";
-import PageState from "@/shared/ui-shared/PageState";
 import RowActions from "@/shared/ui-shared/RowActions";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import ConfirmDeleteDialog from "@/shared/ui-shared/ConfirmDeleteDialog";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import DataflowCatalogNav from "./DataflowCatalogNav";
 import { DATAFLOW_CATALOG_ROUTES, dataflowCatalogEditPath } from "./dataflowCatalogRoutes";
+import { useDataflowCatalogParams } from "./useDataflowCatalogParams";
+import { useCatalogResourceName, useCatalogRows, useCatalogTagNames } from "./useCatalogRows";
 import CatalogDetailSheet, { type CatalogDetailNames, type CatalogSelection } from "./CatalogDetailSheet";
+import CatalogEmptyState from "@/shared/ui-shared/CatalogEmptyState";
 import { inventoryErrorMessage } from "./inventoryErrors";
-import { inventoryResourceOptionsQuery } from "./resourceOptions";
 import { deleteAddressGroup, listAddressGroups } from "./dataflowCatalog-api";
 import type { AddressGroup } from "./dataflowCatalog-api";
 
@@ -30,73 +32,46 @@ export default function AddressGroupsPage() {
   const { t } = useTranslation();
   const { can } = usePermissions();
   const qc = useQueryClient();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const [params] = useSearchParams();
+  const { params, search, searchField, changeParams } = useDataflowCatalogParams();
   const searchInput = useRef<HTMLInputElement>(null);
   const previewFocus = useCollectionPreviewFocus(searchInput);
-  const capturePreview = previewFocus.capture;
-  const search = params.get("q") ?? "";
   const selectedId = params.get("selected");
   const { triggerProps, restoreFocus } = useInventoryRowActionFocus();
-  const [target, setTarget] = useState<AddressGroup | null>(null);
-  const groups = useQuery({ queryKey: ["inventory", "catalog", "address-groups"], queryFn: () => listAddressGroups() });
-  const owners = useQuery(inventoryResourceOptionsQuery("Owners"));
-  const tenants = useQuery(inventoryResourceOptionsQuery("Tenants"));
-  const tags = useQuery(inventoryResourceOptionsQuery("Tags"));
+  const { query: groups, items, target, setTargetId } = useCatalogRows(
+    ["inventory", "catalog", "address-groups"], signal => listAddressGroups(undefined, signal));
+  const ownerName = useCatalogResourceName("Owners");
+  const tenantName = useCatalogResourceName("Tenants");
+  const tagNames = useCatalogTagNames();
 
-  const changeParams = (changes: Record<string, string | null>, replace = false) => {
-    const next = new URLSearchParams(params);
-    for (const [key, value] of Object.entries(changes)) { if (value) next.set(key, value); else next.delete(key); }
-    void navigate({ pathname: location.pathname, search: `?${next}`, hash: location.hash }, { replace });
-  };
   const remove = useApiMutation({
     mutationFn: deleteAddressGroup,
     onSuccess: async () => {
-      setTarget(null);
+      setTargetId(null);
       changeParams({ selected: null }, true);
       await qc.invalidateQueries({ queryKey: ["inventory", "catalog", "address-groups"] });
     },
   });
-  const resourceName = (list: { id: string; name: string }[] | undefined, id?: string | null) =>
-    id ? list?.find(row => row.id === id)?.name ?? t("dataflows.unresolved") : null;
-  const ownerName = (id?: string | null) => resourceName(owners.data?.items, id);
-  const tenantName = (id?: string | null) => resourceName(tenants.data?.items, id);
-  const tagNames = (ids?: string[] | null) => (ids ?? [])
-    .map(id => tags.data?.items.find(tag => tag.id === id)?.name ?? t("dataflows.unresolved"));
   const query = search.trim().toLocaleLowerCase();
-  const rows = (groups.data ?? [])
+  const rows = items
     .filter(group => [group.name, group.description ?? "", ownerName(group.owner_id) ?? "", tenantName(group.tenant_id) ?? ""]
       .some(value => value.toLocaleLowerCase().includes(query)))
     .sort((left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id));
-  const selected = selectedId ? (groups.data ?? []).find(group => group.id === selectedId) ?? null : null;
-  useEffect(() => {
-    if (!selectedId) return;
-    const opener = Array.from(document.querySelectorAll<HTMLElement>("[data-catalog-opener]")).find(element => element.dataset.catalogOpener === selectedId);
-    if (opener) capturePreview(opener);
-  }, [selectedId, groups.data, capturePreview]);
+  const selected = items.find(group => group.id === selectedId) ?? null;
   const selection: CatalogSelection | null = selected ? { kind: "addressGroup", item: selected } : null;
   const canUpdate = can("UPDATE", "INVENTORY");
   const canDelete = can("DELETE", "INVENTORY");
-
-  const inspect = (group: AddressGroup, opener: HTMLElement) => {
-    previewFocus.capture(opener);
-    remove.reset();
-    changeParams({ selected: group.id });
-  };
 
   const renderActions = (group: AddressGroup) => canUpdate || canDelete ? <RowActions label={`${t("actions")}: ${group.name}`} {...triggerProps(group.id)}>
     {canUpdate && <DropdownMenuItem asChild><Link to={dataflowCatalogEditPath("addressGroups", group.id)}>{t("edit")}</Link></DropdownMenuItem>}
     {canDelete && <>
       {canUpdate && <DropdownMenuSeparator />}
-      <DropdownMenuItem variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTarget(group); }}>{t("delete")}</DropdownMenuItem>
+      <DropdownMenuItem data-variant="destructive" disabled={remove.isPending} onSelect={() => { remove.reset(); setTargetId(group.id); }}>{t("delete")}</DropdownMenuItem>
     </>}
   </RowActions> : null;
 
-  const nameCell = (group: AddressGroup) => <button type="button" aria-haspopup="dialog" data-catalog-opener={group.id}
+  const nameCell = (group: AddressGroup) => <CatalogNameButton aria-haspopup="dialog" ref={group.id === selectedId ? previewFocus.capture : undefined}
     aria-label={t("dataflows.inspectRecord", { name: group.name, defaultValue: "Inspect {{name}}" })}
-    onClick={event => inspect(group, event.currentTarget)}
-    className="w-fit max-w-full break-words rounded-sm text-left text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{group.name}</button>;
+    onClick={() => { remove.reset(); changeParams({ selected: group.id }); }}>{group.name}</CatalogNameButton>;
 
   const showOwner = rows.some(group => !!group.owner_id);
   const showTenant = rows.some(group => !!group.tenant_id);
@@ -126,16 +101,15 @@ export default function AddressGroupsPage() {
       columns={columns}
       tableId="inventory-address-groups-catalog"
       toolbar={<>
-        <SearchInput ref={searchInput} value={search} onValueChange={value => changeParams({ q: value || null }, true)} placeholder={t("search")} onClear={() => changeParams({ q: null }, true)} clearLabel={t("clear")} />
-        {!groups.isPending && !groups.isError && <span className="text-xs tabular-nums text-muted-foreground">{rows.length}</span>}
+        <SearchInput ref={searchInput} {...searchField} placeholder={t("search")} />
+        {groups.isSuccess && <output className="text-xs tabular-nums text-muted-foreground">{t("items", { count: rows.length })}</output>}
       </>}
       loading={groups.isPending}
       error={groups.error}
       onRetry={() => groups.refetch()}
-      emptyState={<PageState kind="empty" title={t("noResults")} />}
+      emptyState={<CatalogEmptyState filtered={!!query} emptyTitle={t("dataflows.addressGroupsEmpty")}
+        onReset={() => { changeParams({ q: null }, true); searchInput.current?.focus(); }} />}
       getRowKey={group => group.id}
-      onRowClick={(group, row) => inspect(group, row)}
-      isRowClickable={() => true}
       selectedRow={selected}
     />
     {selectedId && !groups.isPending && !groups.isError && !selected && <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -156,7 +130,7 @@ export default function AddressGroupsPage() {
       onCloseAutoFocus={previewFocus.onCloseAutoFocus}
     />
 
-    <ConfirmDeleteDialog open={!!target} onOpenChange={open => { if (!open && !remove.isPending) setTarget(null); }}
+    <ConfirmDeleteDialog open={!!target} onOpenChange={open => { if (!open && !remove.isPending) setTargetId(null); }}
       title={t("delete")} cancelLabel={t("cancel")} confirmLabel={t("delete")} cancelDisabled={remove.isPending}
       description={<>{target?.name}{remove.isError && <span role="alert" className="mt-2 block text-destructive">
         {remove.error instanceof ApiError && remove.error.status === 409 ? t("inventory.resources.deleteBlockedToast") : inventoryErrorMessage(t, remove.error)}

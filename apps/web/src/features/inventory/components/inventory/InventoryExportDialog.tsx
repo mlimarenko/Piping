@@ -1,16 +1,11 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, Download, Loader2 } from "lucide-react";
+import { AlertCircle, Download } from "lucide-react";
 import type { Resource } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
+import { RadioGroup, RadioGroupItem } from "@/shared/ui-primitives/radio-group";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
 import {
   encodeExportJson,
   encodeSafeCsv,
@@ -25,13 +20,14 @@ import {
 interface InventoryExportDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   entity: string;
   pageRows: ReadonlyArray<Resource>;
   selectedRows: ReadonlyArray<Resource>;
   totalMatching: number;
   columns: ReadonlyArray<ExportColumnDef>;
   /** Fetch authorized rows for `all_filtered` up to `cap`. Must fail closed on 403. */
-  fetchAllFiltered: (cap: number) => Promise<{ rows: Resource[]; total: number }>;
+  fetchAllFiltered: (cap: number, signal: AbortSignal) => Promise<{ rows: Resource[]; total: number }>;
   /** Optional download override for tests. */
   onDownload?: (filename: string, mimeType: string, content: string) => void;
 }
@@ -51,6 +47,7 @@ function triggerBrowserDownload(filename: string, mimeType: string, content: str
 export default function InventoryExportDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   entity,
   pageRows,
   selectedRows,
@@ -68,10 +65,14 @@ export default function InventoryExportDialog({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [truncationNotice, setTruncationNotice] = useState<string | null>(null);
 
-  const effectiveScope: InventoryExportScope =
-    scope === "selection" && selectedRows.length === 0 ? "page" : scope;
+  const request = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => request.current?.abort(), [open, entity]);
+  const emptySelection = scope === "selection" && !selectedRows.length;
 
   const handleExport = async () => {
+    if (!open || emptySelection || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
     setPending(true);
     setErrorMessage(null);
     setTruncationNotice(null);
@@ -79,14 +80,15 @@ export default function InventoryExportDialog({
       let rowsToExport: ReadonlyArray<Resource>;
       let total = totalMatching;
 
-      if (effectiveScope === "selection") {
+      if (scope === "selection") {
         rowsToExport = selectedRows;
         total = selectedRows.length;
-      } else if (effectiveScope === "page") {
+      } else if (scope === "page") {
         rowsToExport = pageRows;
         total = pageRows.length;
       } else {
-        const fetched = await fetchAllFiltered(MAX_INVENTORY_EXPORT_ROWS);
+        const fetched = await fetchAllFiltered(MAX_INVENTORY_EXPORT_ROWS, controller.signal);
+        if (controller.signal.aborted) return;
         rowsToExport = fetched.rows;
         total = fetched.total;
         if (total > rowsToExport.length && rowsToExport.length >= MAX_INVENTORY_EXPORT_ROWS) {
@@ -108,7 +110,7 @@ export default function InventoryExportDialog({
       } else {
         const json = encodeExportJson(
           entity,
-          effectiveScope,
+          scope,
           projected,
           total,
           MAX_INVENTORY_EXPORT_ROWS,
@@ -119,95 +121,53 @@ export default function InventoryExportDialog({
       if (!(total > rowsToExport.length && rowsToExport.length >= MAX_INVENTORY_EXPORT_ROWS)) {
         onOpenChange(false);
       }
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : t("inventory.export.failed"),
-      );
+    } catch {
+      if (!controller.signal.aborted) setErrorMessage(t("inventory.export.failed"));
     } finally {
+      request.current = null;
       setPending(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+    <Dialog open={open} onOpenChange={next => { if (!pending) onOpenChange(next); }}>
+      <DialogContent className="sm:max-w-md" closeDisabled={pending} onCloseAutoFocus={onCloseAutoFocus}>
         <DialogHeader>
           <DialogTitle>{t("inventory.export.title")}</DialogTitle>
           <DialogDescription>{t("inventory.export.description")}</DialogDescription>
         </DialogHeader>
 
-        <div className="flex flex-col gap-4 py-2 text-xs">
-          <fieldset className="flex flex-col gap-2">
-            <legend className="mb-1 font-medium text-foreground">
-              {t("inventory.export.scopeLabel")}
-            </legend>
-            <label className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="export-scope"
-                value="page"
-                checked={effectiveScope === "page"}
-                onChange={() => setScope("page")}
-              />
-              <span>{t("inventory.export.scopePage", { count: pageRows.length })}</span>
+        <div className="flex min-w-0 flex-col gap-4 text-sm [&_label]:flex [&_label]:min-h-[36px] [&_label]:cursor-pointer [&_label]:items-center [&_label]:gap-2 [&_label:has(:disabled)]:cursor-not-allowed [&_label:has(:disabled)]:text-muted-foreground max-md:[&_label]:min-h-[44px] pointer-coarse:[&_label]:min-h-[44px]">
+          <RadioGroup className="gap-1" disabled={pending} aria-label={t("inventory.export.scopeLabel")}
+            value={scope} onValueChange={value => setScope(value as InventoryExportScope)}>
+            <p className="font-medium">{t("inventory.export.scopeLabel")}</p>
+            <label>
+              <RadioGroupItem value="page" className="shrink-0" />
+              {t("inventory.export.scopePage", { count: pageRows.length })}
             </label>
-            <label className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="export-scope"
-                value="selection"
-                disabled={selectedRows.length === 0}
-                checked={effectiveScope === "selection"}
-                onChange={() => setScope("selection")}
-              />
-              <span>{t("inventory.export.scopeSelection", { count: selectedRows.length })}</span>
+            <label>
+              <RadioGroupItem value="selection" disabled={!selectedRows.length} className="shrink-0" />
+              {t("inventory.export.scopeSelection", { count: selectedRows.length })}
             </label>
-            <label className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="export-scope"
-                value="all_filtered"
-                checked={effectiveScope === "all_filtered"}
-                onChange={() => setScope("all_filtered")}
-              />
-              <span>
-                {t("inventory.export.scopeAllFiltered", {
-                  total: totalMatching,
-                  cap: MAX_INVENTORY_EXPORT_ROWS,
-                })}
-              </span>
+            <label>
+              <RadioGroupItem value="all_filtered" className="shrink-0" />
+              {t("inventory.export.scopeAllFiltered", { total: totalMatching })}
             </label>
-          </fieldset>
+          </RadioGroup>
+          <RadioGroup className="gap-1" disabled={pending} aria-label={t("inventory.export.formatLabel")}
+            value={format} onValueChange={value => setFormat(value as InventoryExportFormat)}>
+            <p className="font-medium">{t("inventory.export.formatLabel")}</p>
+            <label>
+              <RadioGroupItem value="csv" className="shrink-0" />
+              {t("inventory.export.formatCsv")}
+            </label>
+            <label>
+              <RadioGroupItem value="json" className="shrink-0" />
+              {t("inventory.export.formatJson")}
+            </label>
+          </RadioGroup>
 
-          <fieldset className="flex flex-col gap-2">
-            <legend className="mb-1 font-medium text-foreground">
-              {t("inventory.export.formatLabel")}
-            </legend>
-            <label className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="export-format"
-                value="csv"
-                checked={format === "csv"}
-                onChange={() => setFormat("csv")}
-              />
-              <span>{t("inventory.export.formatCsv")}</span>
-            </label>
-            <label className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="export-format"
-                value="json"
-                checked={format === "json"}
-                onChange={() => setFormat("json")}
-              />
-              <span>{t("inventory.export.formatJson")}</span>
-            </label>
-          </fieldset>
-
-          {effectiveScope === "all_filtered" && totalMatching > MAX_INVENTORY_EXPORT_ROWS && (
+          {scope === "all_filtered" && totalMatching > MAX_INVENTORY_EXPORT_ROWS && (
             <p
               role="status"
               className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-900 dark:text-amber-200"
@@ -220,19 +180,16 @@ export default function InventoryExportDialog({
           )}
 
           {truncationNotice && (
-            <p
-              role="alert"
-              className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-900 dark:text-amber-200"
-            >
+            <SubmissionAlert className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-amber-900 dark:text-amber-200">
               {truncationNotice}
-            </p>
+            </SubmissionAlert>
           )}
 
           {errorMessage && (
-            <p role="alert" className="inline-flex items-center gap-1.5 text-status-negative">
+            <SubmissionAlert className="inline-flex items-center gap-1.5">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
               <span>{errorMessage}</span>
-            </p>
+            </SubmissionAlert>
           )}
         </div>
 
@@ -245,12 +202,8 @@ export default function InventoryExportDialog({
           >
             {t("cancel")}
           </Button>
-          <Button type="button" disabled={pending} onClick={() => void handleExport()}>
-            {pending ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Download className="h-3.5 w-3.5" />
-            )}
+          <Button type="button" disabled={emptySelection} loading={pending} onClick={() => void handleExport()}>
+            {!pending && <Download className="size-4" aria-hidden />}
             <span>{t("inventory.export.download")}</span>
           </Button>
         </DialogFooter>

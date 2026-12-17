@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
@@ -32,7 +32,8 @@ export default function DataflowEndpointListEditor({ label, rowLabel = label, ad
   const valueLength = value.length;
   const fallbackKeys = useMemo(() => Array.from({ length: valueLength }, newRowKey), [valueLength]);
   const keys = rowKeys.length === valueLength ? rowKeys : fallbackKeys;
-  const empty = value.length === 0;
+  const countErrorId = useId();
+  const countError = showErrors && (value.length === 0 || value.length > DATAFLOW_SIDE_LIMIT);
   const atLimit = value.length >= DATAFLOW_SIDE_LIMIT;
   const change = (index: number, endpoint: DataflowEndpoint) => {
     onChange(value.map((current, row) => row === index ? endpoint : current));
@@ -45,29 +46,29 @@ export default function DataflowEndpointListEditor({ label, rowLabel = label, ad
     setRowKeys(current => [...current, newRowKey()]);
     onChange([...value, newEndpoint()]);
   };
-  return <fieldset data-endpoint-invalid={empty || value.length > DATAFLOW_SIDE_LIMIT} tabIndex={-1}
-    className="flex min-w-0 flex-col gap-3 outline-none">
+  return <fieldset aria-invalid={countError || undefined} aria-describedby={countError ? countErrorId : undefined}
+    className="flex min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">
     <legend className="text-sm font-medium">{label}</legend>
-    <p className="text-xs text-muted-foreground">{t("dataflows.sideLimit")}</p>
-    {empty && showErrors && <p role="alert" className="text-xs text-destructive">{t("dataflows.endpointRequired")}</p>}
+    {countError
+      ? <p id={countErrorId} role="alert" className="text-xs text-status-negative">{t(value.length ? "dataflows.sideLimit" : "dataflows.endpointRequired")}</p>
+      : <p className="text-xs text-muted-foreground">{t("dataflows.sideLimit")}</p>}
     <ul className="flex min-w-0 flex-col gap-3">
-      {value.map((endpoint, index) => {
-        const error = dataflowEndpointError(endpoint);
-        return <li key={keys[index] ?? index} data-endpoint-invalid={!!error} className="min-w-0">
-          <div className="flex min-w-0 items-start gap-2">
-            <div className="min-w-0 flex-1">
-              <DataflowEndpointPicker label={`${rowLabel} ${index + 1}`} value={endpoint} onChange={next => change(index, next)} disabled={disabled} />
+      {value.map((endpoint, index) => (
+        <li key={keys[index] ?? index} className="min-w-0">
+          <div className="@container/endpoint flex min-w-0 flex-wrap items-start gap-2">
+            <div className="min-w-0 flex-[1_1_12rem]">
+              <DataflowEndpointPicker label={`${rowLabel} ${index + 1}`} value={endpoint} onChange={next => change(index, next)}
+                disabled={disabled} error={showErrors ? dataflowEndpointError(endpoint) : undefined} />
             </div>
-            <Button type="button" variant="ghost" size="icon" className="mt-7 shrink-0 text-muted-foreground hover:text-destructive"
+            <Button type="button" variant="ghost" size="icon" className="ml-auto shrink-0 text-muted-foreground hover:text-destructive @[16rem]/endpoint:mt-7"
               aria-label={`${t("dataflows.removeEndpoint")} ${rowLabel} ${index + 1}`} disabled={disabled} onClick={() => remove(index)}>
               <Trash2 aria-hidden="true" className="size-4" />
             </Button>
           </div>
-          {showErrors && error && <p role="alert" className="pt-1 text-xs text-destructive">{t(error)}</p>}
-        </li>;
-      })}
+        </li>
+      ))}
     </ul>
-    {!atLimit && <Button type="button" variant="outline" size="sm" className="self-start" onClick={add} disabled={disabled}>
+    {!atLimit && <Button type="button" variant="outline" size="sm" className="self-start" onClick={add} disabled={disabled} aria-describedby={countError ? countErrorId : undefined}>
       <Plus aria-hidden="true" className="size-4" />{addLabel}
     </Button>}
   </fieldset>;

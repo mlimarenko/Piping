@@ -53,6 +53,39 @@ impl core::fmt::Debug for ResolvedCredential {
     }
 }
 
+/// Identity and ciphertext revision of the credential behind one consumer field.
+///
+/// The revision is computed from the stored ciphertext exactly as
+/// [`ResolvedCredential::revision`] is, but the value is never decrypted, so a
+/// reader that only has to compare which stored credential a decision used
+/// cannot copy the plaintext into a resolved configuration. It is metadata, not
+/// authority: it neither authenticates the consumer nor proves that the remote
+/// access scope stayed the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCredentialRevision {
+    secret_id: Uuid,
+    revision: String,
+}
+
+impl ResolvedCredentialRevision {
+    pub fn new(secret_id: Uuid, revision: String) -> Self {
+        Self {
+            secret_id,
+            revision,
+        }
+    }
+
+    /// Secret whose stored ciphertext produced this revision.
+    pub fn secret_id(&self) -> Uuid {
+        self.secret_id
+    }
+
+    /// Opaque revision of the stored ciphertext.
+    pub fn revision(&self) -> &str {
+        &self.revision
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ResolvedCredential;

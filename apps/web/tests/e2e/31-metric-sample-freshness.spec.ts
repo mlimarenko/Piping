@@ -30,24 +30,24 @@ async function openInspectorMetrics(page: Page): Promise<Locator> {
 }
 
 function metricRow(inspector: Locator, label: string): Locator {
-  return inspector.locator("div.group.relative").filter({ hasText: label }).first();
+  return inspector.locator('[data-slot="metric-reading"]').filter({ hasText: label }).first();
 }
 
-for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 760 }]) {
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 760 }, { width: 320, height: 760 }]) {
   test(`metric rows state source time and freshness at ${viewport.width}px`, async ({ appPage: page }, testInfo) => {
     const proof = testInfo.outputDir;
     await page.setViewportSize(viewport);
     const inspector = await openInspectorMetrics(page);
 
     const cpu = metricRow(inspector, "CPU utilization");
-    await expect(cpu.getByTestId("metric-sample-metadata")).toHaveText(/Fresh/);
     await expect(cpu.locator("time")).toHaveCount(1);
+    await expect(cpu.getByTestId("metric-sample-metadata")).not.toHaveText(/Fresh|Stale/);
 
     const memory = metricRow(inspector, "Available memory");
     await expect(memory.getByTestId("metric-sample-metadata")).toHaveText(/Stale/);
 
     const backlog = metricRow(inspector, "Queue backlog");
-    await expect(backlog.getByTestId("metric-sample-metadata")).toHaveText(/Fresh/);
+    await expect(backlog.locator("time")).toHaveCount(1);
     await expect(backlog.getByText("0", { exact: true })).toBeVisible();
 
     // Configured, but the source has no current value: a dash, never a zero.
@@ -55,9 +55,10 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 760 
     await expect(ping.getByTestId("metric-sample-metadata")).toHaveText(/No data/);
     await expect(ping.getByText("—", { exact: true })).toBeVisible();
 
-    // Prometheus query time is not a native sample clock.
+    // A source without a native clock keeps the measured value, not a synthetic timestamp.
     const network = metricRow(inspector, "Network receive");
-    await expect(network.getByTestId("metric-sample-metadata")).toHaveText(/Freshness unknown/);
+    await expect(network).toBeVisible();
+    await expect(network.getByTestId("metric-sample-metadata")).toHaveCount(0);
     await expect(network.locator("time")).toHaveCount(0);
 
     // The caret affordance stays reachable from the keyboard without hover.
@@ -96,14 +97,16 @@ test("renders the Russian freshness vocabulary", async ({ appPage: page }, testI
   await waitForConnectionsPageReady(page);
   const inspector = await openInspectorMetrics(page);
 
-  await expect(metricRow(inspector, "CPU utilization").getByTestId("metric-sample-metadata"))
-    .toHaveText(/Актуально/);
+  const cpu = metricRow(inspector, "CPU utilization");
+  await expect(cpu.locator("time")).toHaveCount(1);
+  await expect(cpu.getByTestId("metric-sample-metadata")).not.toHaveText(/Актуально|Устарело/);
   await expect(metricRow(inspector, "Available memory").getByTestId("metric-sample-metadata"))
     .toHaveText(/Устарело/);
   await expect(metricRow(inspector, "Agent ping").getByTestId("metric-sample-metadata"))
     .toHaveText(/Нет данных/);
-  await expect(metricRow(inspector, "Network receive").getByTestId("metric-sample-metadata"))
-    .toHaveText(/Актуальность неизвестна/);
+  const network = metricRow(inspector, "Network receive");
+  await expect(network).toBeVisible();
+  await expect(network.getByTestId("metric-sample-metadata")).toHaveCount(0);
 
   if (proof) {
     await page.evaluate(() => {

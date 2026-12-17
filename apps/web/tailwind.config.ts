@@ -33,7 +33,7 @@ export default {
       },
       fontSize: {
         'xs': remText(13, 20),
-        'sm': remText(15, 22),
+        'sm': remText(14, 20),
         'base': remText(16, 24),
         'lg': remText(18, 26),
         'xl': remText(24, 32),

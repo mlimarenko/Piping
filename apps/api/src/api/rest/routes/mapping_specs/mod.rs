@@ -16,30 +16,33 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
-use crate::api::rest::routes::provider_registry::{ensure_sample_model_approved, sample_projection};
+use crate::api::rest::routes::provider_registry::{
+    ensure_sample_model_approved, sample_projection,
+};
 use crate::api::sync_helpers::build_netbox_sample_source;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_strings};
 use piping_inventory_domain::shared::request_context::RequestContext;
-use crate::contexts::sync::application::{
+use piping_sync::application::{
     MappingConfigurationDraft, MappingValidationError, ValidationSeverity,
     validate_mapping_configuration,
 };
-use crate::contexts::sync::domain::{
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, MappingConfiguration, MappingConfigurationStatus,
-    MappingDirection, MappingTarget, Operator, Provider, ProviderType, SourceEntity, TransformDirection,
-    evaluate_expression,
+    MappingDirection, MappingTarget, Operator, ProviderType, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
+    SourceEntity, TransformDirection, evaluate_expression, parse_proxmox_provider_config,
 };
-use crate::contexts::sync::infrastructure::persistence::{
-    MAPPING_CONFIGURATION_COLUMNS, MappingConfigurationListFilters,
-    MappingConfigurationRepository,
+use piping_sync::infrastructure::netbox::NetboxRepository;
+use piping_sync::infrastructure::persistence::repositories::mapping_configuration_repository::MappingConfigurationScope;
+use piping_sync::infrastructure::persistence::{
+    MAPPING_CONFIGURATION_COLUMNS, MappingConfigurationListFilters, MappingConfigurationRepository,
+    MappingVersionBase, ProviderRepository,
 };
-use crate::contexts::sync::infrastructure::persistence::repositories::mapping_configuration_repository::MappingConfigurationScope;
-use piping_inventory_domain::errors::AppError;
-use crate::integrations::netbox::NetboxRepository;
+use piping_sync::infrastructure::providers::{proxmox_sample_kind, proxmox_sample_record};
 
-use super::sources::ensure_source_resource;
+use super::sources::{ensure_source_resource, load_addressed_source};
 
 pub(crate) mod bound_preview;
 mod operators;
@@ -54,14 +57,6 @@ use transform::{
 
 fn parse_actor_id(auth_context: &AuthContext) -> Option<Uuid> {
     auth_context.user_id
-}
-
-async fn load_provider(state: &AppState, provider_id: Uuid) -> Result<Provider, AppError> {
-    let service = state.services.sync_queries.clone();
-    service
-        .get_provider(provider_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Provider not found".to_string()))
 }
 
 async fn readable_mapping_sources(
@@ -110,6 +105,26 @@ async fn read_mapping_version(
         .ok_or_else(|| AppError::NotFound("Mapping configuration version not found".into()))
 }
 
+async fn admit_new_mapping_source(
+    state: &AppState,
+    request: &RequestContext,
+    draft: &MappingConfigurationDraft,
+) -> Result<(), AppError> {
+    let provider =
+        load_addressed_source(state, request, draft.source_provider_id, Action::Create).await?;
+    if draft.selection.is_some() {
+        ensure_source_resource(
+            state,
+            request,
+            provider.id,
+            Action::Read,
+            Some(provider.domain_id),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Canonical MappingConfiguration endpoints (immutable
 // versions). The retired pre-migration `sync_mapping_spec` handler subtree
@@ -129,8 +144,8 @@ pub struct MappingConfigurationResponse {
     pub status: String,
     pub direction: String,
     pub conflict_mode: String,
-    pub absence_policy: crate::contexts::sync::domain::AbsencePolicy,
-    pub selection: Option<crate::contexts::sync::domain::inventory_selection::PullSelection>,
+    pub absence_policy: piping_sync::domain::AbsencePolicy,
+    pub selection: Option<piping_sync::domain::inventory_selection::PullSelection>,
     pub created_by: Option<String>,
     pub created_at: String,
     pub retired_at: Option<String>,
@@ -261,8 +276,8 @@ pub struct SyncMappingConfigurationResponse {
     pub status: String,
     pub direction: String,
     pub conflict_mode: String,
-    pub absence_policy: crate::contexts::sync::domain::AbsencePolicy,
-    pub selection: Option<crate::contexts::sync::domain::inventory_selection::PullSelection>,
+    pub absence_policy: piping_sync::domain::AbsencePolicy,
+    pub selection: Option<piping_sync::domain::inventory_selection::PullSelection>,
     /// A saved `concat` that cannot be edited without changing its operands uses
     /// `{ "operator": "concat", "canonical_json": "<expression>" }`. Send the
     /// string back unchanged when previewing or saving another field.
@@ -272,6 +287,53 @@ pub struct SyncMappingConfigurationResponse {
     pub created_by: Option<String>,
     pub retired_at: Option<String>,
     pub in_flight_job_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Uuid>, required = false)]
+    pub in_flight_job_id: Option<Option<Uuid>>,
+}
+
+async fn observe_mapping_jobs(
+    state: &AppState,
+    request: &RequestContext,
+    items: &mut [SyncMappingConfigurationResponse],
+) -> Result<(), AppError> {
+    match super::sync_jobs::ensure_job_read(state, request).await {
+        Ok(()) => {}
+        Err(AppError::Forbidden(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    let pairs: Vec<_> = items
+        .iter()
+        .map(|item| {
+            Ok((
+                Uuid::parse_str(&item.source_provider_id).map_err(AppError::ValidationUuid)?,
+                piping_sync::domain::MappingRef::new(
+                    Uuid::parse_str(&item.logical_id).map_err(AppError::ValidationUuid)?,
+                    item.version_id,
+                )
+                .to_wire(),
+            ))
+        })
+        .collect::<Result<_, AppError>>()?;
+    let unique_pairs: Vec<_> = pairs
+        .iter()
+        .cloned()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let observations = state
+        .repositories
+        .sync_jobs
+        .in_flight_for_mappings(&unique_pairs)
+        .await?;
+    for (item, pair) in items.iter_mut().zip(pairs) {
+        let &(count, id) = observations
+            .get(&pair)
+            .ok_or_else(|| AppError::Internal("missing in-flight job observation".into()))?;
+        item.in_flight_job_count = count;
+        item.in_flight_job_id = Some(id);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -420,6 +482,9 @@ pub async fn list_sync_mapping_configurations(
         };
         items.push(sync_mapping_configuration_response(&document, is_latest));
     }
+    if let Err(error) = observe_mapping_jobs(&state, &request_context, &mut items).await {
+        return handle_app_error(error);
+    }
 
     (
         StatusCode::OK,
@@ -483,14 +548,16 @@ pub async fn create_sync_mapping_configuration(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) = admit_new_mapping_source(&state, &request_context, &draft).await {
+        return handle_app_error(error);
+    }
 
     let configuration = match create_new_mapping_configuration_version(
         &state,
-        &request_context,
         logical_id,
-        1,
         draft,
         actor_id,
+        MappingVersionBase::NewRule,
     )
     .await
     {
@@ -575,11 +642,17 @@ pub async fn get_sync_mapping_configuration(
         Err(error) => return handle_app_error(error),
     };
 
-    (
-        StatusCode::OK,
-        Json(sync_mapping_configuration_response(&document, is_latest)),
+    let mut response = sync_mapping_configuration_response(&document, is_latest);
+    if let Err(error) = observe_mapping_jobs(
+        &state,
+        &request_context,
+        std::slice::from_mut(&mut response),
     )
-        .into_response()
+    .await
+    {
+        return handle_app_error(error);
+    }
+    (StatusCode::OK, Json(response)).into_response()
 }
 
 /// Update a sync mapping configuration.
@@ -640,6 +713,16 @@ pub async fn update_sync_mapping_configuration(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) = load_addressed_source(
+        &state,
+        &request_context,
+        configuration.source_provider_id,
+        Action::Update,
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
     let repository = &state.repositories.sync_mapping_configurations;
     let document = match repository.document_from_configuration(configuration).await {
         Ok(value) => value,
@@ -650,36 +733,12 @@ pub async fn update_sync_mapping_configuration(
         Err(error) => return handle_app_error(error),
     };
 
-    let existing = match state
-        .repositories
-        .sync_mapping_configurations
-        .list_versions_for_logical_id(logical_id)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(error) => return handle_app_error(error),
-    };
-    let latest_version = existing
-        .iter()
-        .map(|configuration| configuration.version_id)
-        .max()
-        .unwrap_or(version_id);
-    if version_id != latest_version
-        && (draft.selection.is_some() || existing.iter().any(|version| version.selection.is_some()))
-    {
-        return handle_app_error(AppError::Conflict(
-            "sync.mapping_selection_revision_conflict".into(),
-        ));
-    }
-    let next_version = latest_version.saturating_add(1);
-
     let configuration = match create_new_mapping_configuration_version(
         &state,
-        &request_context,
         logical_id,
-        next_version,
         draft,
         actor_id,
+        MappingVersionBase::FromVersion(version_id),
     )
     .await
     {
@@ -736,11 +795,34 @@ pub async fn delete_sync_mapping_configuration(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    let scope = MappingConfigurationScope {
+        logical_id: Some(logical_id),
+        version_id: Some(version_id),
+        ..Default::default()
+    };
+    let readable_sources = match readable_mapping_sources(&state, &request_context, scope).await {
+        Ok(ids) => ids,
+        Err(error) => return handle_app_error(error),
+    };
+    let configuration = match read_mapping_version(&state, scope, &readable_sources).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    if let Err(error) = load_addressed_source(
+        &state,
+        &request_context,
+        configuration.source_provider_id,
+        Action::Delete,
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
 
     match state
         .repositories
         .sync_mapping_configurations
-        .retire(logical_id, version_id)
+        .retire(logical_id, version_id, configuration.source_provider_id)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1020,25 +1102,40 @@ pub async fn create_mapping_configuration(
         return handle_app_error(error);
     }
 
-    if let Err(error) = parse_uuid(&provider_id, "provider_id") {
+    let provider_id = match parse_uuid(&provider_id, "provider_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    if payload.source_provider_id != provider_id {
+        return handle_app_error(AppError::NotFound(
+            "Mapping source provider not found".into(),
+        ));
+    }
+    if let Err(error) = admit_new_mapping_source(&state, &request_context, &payload).await {
         return handle_app_error(error);
     }
 
     let logical_id = Uuid::now_v7();
     save_new_version(
         &state,
-        &request_context,
         logical_id,
-        /*version_id=*/ 1,
         payload,
         actor_id,
+        MappingVersionBase::NewRule,
     )
     .await
 }
 
-/// Create a new version of a mapping configuration.
+#[derive(Debug, Deserialize)]
+pub struct MappingVersionBaseQuery {
+    pub expected_version: i32,
+}
+
+/// Create a new version of a mapping configuration from an explicit base.
 ///
-/// Adds a version; the existing versions are kept.
+/// The caller must name the exact editable base version. A brand-new rule is
+/// created only through the create endpoint; this path never replaces an
+/// arbitrary head from a full body.
 #[utoipa::path(
     post,
     path = "/api/v1/providers/{id}/mapping-configurations/{logical_id}/versions",
@@ -1046,6 +1143,7 @@ pub async fn create_mapping_configuration(
     params(
         ("id" = String, Path, description = "Provider id"),
         ("logical_id" = String, Path, description = "Logical mapping configuration id"),
+        ("expected_version" = i32, Query, description = "Exact editable base version"),
     ),
     request_body = MappingConfigurationDraft,
     responses(
@@ -1062,6 +1160,7 @@ pub async fn create_mapping_configuration_version(
     RequireAuthenticated(auth_context): RequireAuthenticated,
     headers: HeaderMap,
     Path((provider_id, logical_id)): Path<(String, String)>,
+    Query(base): Query<MappingVersionBaseQuery>,
     EnvelopeJson(payload): EnvelopeJson<MappingConfigurationDraft>,
 ) -> impl IntoResponse {
     let actor_id = parse_actor_id(&auth_context);
@@ -1076,43 +1175,47 @@ pub async fn create_mapping_configuration_version(
     {
         return handle_app_error(error);
     }
-    if let Err(error) = parse_uuid(&provider_id, "provider_id") {
-        return handle_app_error(error);
-    }
+    let provider_id = match parse_uuid(&provider_id, "provider_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let logical_id = match parse_uuid(&logical_id, "logical_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
 
-    let existing = match state
-        .repositories
-        .sync_mapping_configurations
-        .list_versions_for_logical_id(logical_id)
-        .await
-    {
-        Ok(rows) => rows,
+    let scope = MappingConfigurationScope {
+        logical_id: Some(logical_id),
+        version_id: Some(base.expected_version),
+        ..Default::default()
+    };
+    let readable_sources = match readable_mapping_sources(&state, &request_context, scope).await {
+        Ok(ids) => ids,
         Err(error) => return handle_app_error(error),
     };
-
-    if existing.is_empty() {
-        return handle_app_error(AppError::NotFound(format!(
-            "no mapping configuration with logical_id={logical_id}"
-        )));
+    let base_configuration = match read_mapping_version(&state, scope, &readable_sources).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    if base_configuration.source_provider_id != provider_id
+        || payload.source_provider_id != provider_id
+    {
+        return handle_app_error(AppError::NotFound(
+            "Mapping configuration version not found".into(),
+        ));
     }
-    let next_version = existing
-        .iter()
-        .map(|c| c.version_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    if let Err(error) =
+        load_addressed_source(&state, &request_context, provider_id, Action::Update).await
+    {
+        return handle_app_error(error);
+    }
 
     save_new_version(
         &state,
-        &request_context,
         logical_id,
-        next_version,
         payload,
         actor_id,
+        MappingVersionBase::FromVersion(base.expected_version),
     )
     .await
 }
@@ -1203,18 +1306,43 @@ pub async fn retire_mapping_configuration(
     {
         return handle_app_error(error);
     }
-    if let Err(error) = parse_uuid(&provider_id, "provider_id") {
-        return handle_app_error(error);
-    }
+    let provider_id = match parse_uuid(&provider_id, "provider_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
     let logical_id = match parse_uuid(&logical_id, "logical_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
 
+    let scope = MappingConfigurationScope {
+        logical_id: Some(logical_id),
+        version_id: Some(version_id),
+        ..Default::default()
+    };
+    let readable_sources = match readable_mapping_sources(&state, &request_context, scope).await {
+        Ok(ids) => ids,
+        Err(error) => return handle_app_error(error),
+    };
+    let configuration = match read_mapping_version(&state, scope, &readable_sources).await {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    if configuration.source_provider_id != provider_id {
+        return handle_app_error(AppError::NotFound(
+            "Mapping configuration version not found".into(),
+        ));
+    }
+    if let Err(error) =
+        load_addressed_source(&state, &request_context, provider_id, Action::Delete).await
+    {
+        return handle_app_error(error);
+    }
+
     match state
         .repositories
         .sync_mapping_configurations
-        .retire(logical_id, version_id)
+        .retire(logical_id, version_id, provider_id)
         .await
     {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -1286,24 +1414,60 @@ async fn read_sample_record(
         ensure_source_resource(state, request_context, provider_id, action, domain_id).await?;
     }
     let provider = provider.ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
-    if provider.provider_type != ProviderType::Netbox {
-        return Err(AppError::Validation(
-            "this provider does not expose sample records".into(),
-        ));
-    }
     let entity = SourceEntity::new(&query.model)?;
-    ensure_sample_model_approved(state, &entity)?;
-    let (client, registry) = build_netbox_sample_source(state, &provider).await?;
-    let projection = sample_projection(&provider, &entity, &registry)?;
-    let repository = NetboxRepository::new(client, registry.clone());
     let model = entity.as_str();
-    let record = repository.sample_record(model).await?.ok_or_else(|| {
-        AppError::NotFound(format!("No records returned by provider for model {model}"))
-    })?;
-    Ok(SampleRecordResponse {
-        model: model.to_string(),
-        record: projection.project(record)?,
-    })
+    match &provider.provider_type {
+        ProviderType::Netbox => {
+            ensure_sample_model_approved(state, &entity)?;
+            let (client, registry) = build_netbox_sample_source(state, &provider).await?;
+            let projection = sample_projection(&provider, &entity, &registry)?;
+            let repository = NetboxRepository::new(client, registry.clone());
+            let record = repository.sample_record(model).await?.ok_or_else(|| {
+                AppError::NotFound(format!("No records returned by provider for model {model}"))
+            })?;
+            Ok(SampleRecordResponse {
+                model: model.to_string(),
+                record: projection.project(record)?,
+            })
+        }
+        ProviderType::Proxmox => {
+            // The catalogue owns the supported model list. Reject an unsupported
+            // model before resolving the stored token.
+            if proxmox_sample_kind(&entity).is_none() {
+                return Err(AppError::Validation(
+                    "proxmox_sample:unsupported_model".to_string(),
+                ));
+            }
+            // The exact provider Read/Execute check above already ran. Resolve
+            // the config and stored token from one snapshot only after it.
+            let (source, credential) = state
+                .repositories
+                .sync_providers
+                .read_provider_with_credential(provider.id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+                .await?
+                .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
+            if source.provider_type != ProviderType::Proxmox {
+                return Err(AppError::Conflict(
+                    "Provider type changed during the sample read".into(),
+                ));
+            }
+            let config =
+                parse_proxmox_provider_config(&source.config).map_err(AppError::Validation)?;
+            let token_secret = credential
+                .map(|credential| credential.expose_value().to_string())
+                .ok_or_else(|| {
+                    AppError::Validation("Proxmox token secret is not configured".to_string())
+                })?;
+            let record = proxmox_sample_record(&config, &token_secret, &entity).await?;
+            Ok(SampleRecordResponse {
+                model: model.to_string(),
+                record,
+            })
+        }
+        ProviderType::Custom => Err(AppError::Validation(
+            "this provider does not expose sample records".into(),
+        )),
+    }
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -1471,17 +1635,12 @@ pub async fn preview_mapping_configuration(
 
 async fn save_new_version(
     state: &AppState,
-    request: &RequestContext,
     logical_id: Uuid,
-    version_id: i32,
     draft: MappingConfigurationDraft,
     actor_id: Option<Uuid>,
+    base: MappingVersionBase,
 ) -> axum::response::Response {
-    match create_new_mapping_configuration_version(
-        state, request, logical_id, version_id, draft, actor_id,
-    )
-    .await
-    {
+    match create_new_mapping_configuration_version(state, logical_id, draft, actor_id, base).await {
         Ok(configuration) => (
             StatusCode::CREATED,
             Json(MappingConfigurationResponse::from(configuration)),
@@ -1493,26 +1652,14 @@ async fn save_new_version(
 
 async fn create_new_mapping_configuration_version(
     state: &AppState,
-    request: &RequestContext,
     logical_id: Uuid,
-    version_id: i32,
     draft: MappingConfigurationDraft,
     actor_id: Option<Uuid>,
+    base: MappingVersionBase,
 ) -> Result<MappingConfiguration, Box<axum::response::Response>> {
-    if draft.selection.is_some() {
-        let provider = load_provider(state, draft.source_provider_id)
-            .await
-            .map_err(|error| Box::new(handle_app_error(error)))?;
-        ensure_source_resource(
-            state,
-            request,
-            provider.id,
-            Action::Read,
-            Some(provider.domain_id),
-        )
-        .await
+    let version_id = base
+        .next_version()
         .map_err(|error| Box::new(handle_app_error(error)))?;
-    }
     let validation_diagnostics = validate_mapping_configuration(&draft);
     let (validation_errors, validation_warnings): (Vec<_>, Vec<_>) = validation_diagnostics
         .into_iter()
@@ -1599,7 +1746,7 @@ async fn create_new_mapping_configuration_version(
     match state
         .repositories
         .sync_mapping_configurations
-        .insert_new_version(&configuration, &entity_rows, &field_rows)
+        .insert_new_version(&configuration, &entity_rows, &field_rows, base)
         .await
     {
         Ok(()) => Ok(configuration),

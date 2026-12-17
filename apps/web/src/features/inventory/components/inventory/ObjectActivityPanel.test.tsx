@@ -106,9 +106,8 @@ describe("ObjectActivityPanel", () => {
     expect(screen.getByText("active")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Add journal entry" }));
-    fireEvent.change(screen.getByLabelText("Journal entry kind"), {
-      target: { value: "warning" },
-    });
+    fireEvent.keyDown(screen.getByLabelText("Journal entry kind"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "Warning" }));
     fireEvent.change(screen.getByLabelText("Journal entry comments"), {
       target: { value: "Scheduled reboot window" },
     });

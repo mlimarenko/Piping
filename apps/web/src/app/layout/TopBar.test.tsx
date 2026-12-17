@@ -54,7 +54,7 @@ describe("TopBar controls", () => {
   });
 });
 
-it("owns the sole routed title and actions, retaining its title and blocking page actions in an embedded editor", () => {
+it("keeps the routed title and hides blocked actions in an embedded editor", () => {
   function View() {
     const [open, setOpen] = useState(false);
     const [client] = useState(() => new QueryClient());
@@ -70,6 +70,7 @@ it("owns the sole routed title and actions, retaining its title and blocking pag
   const action = within(header).getByRole("button", { name: "Create resource" });
   action.focus(); fireEvent.click(action);
   expect(action.closest("[inert]")).toBeInTheDocument();
+  expect(action).not.toBeVisible();
   expect(screen.getByRole("heading", { level: 2, name: "New resource" })).toHaveFocus();
   expect(within(header).getByRole("heading", { level: 1 })).toHaveTextContent("Resources");
   expect(within(header).getByRole("button", { name: "User menu" }).closest("[inert]")).toBeNull();
@@ -78,5 +79,6 @@ it("owns the sole routed title and actions, retaining its title and blocking pag
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(action.closest("[inert]")).toBeNull();
+  expect(action).toBeVisible();
   expect(action).toHaveFocus();
 });

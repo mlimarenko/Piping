@@ -24,6 +24,7 @@ use common::{
 use piping_backend::contexts::playbooks::infrastructure::persistence::repositories::playbook_repository::{
     PlaybookRepository, SqlxPlaybookRepository,
 };
+use piping_inventory_domain::secrets::application::SecretStore;
 use serde_json::Value;
 use sqlx::Row;
 use uuid::Uuid;
@@ -208,6 +209,46 @@ async fn project_binding_count_for_secret(
     .await?)
 }
 
+async fn project_binding_is_provisioned(
+    db: &sqlx::PgPool,
+    project_id: Uuid,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT provisioned_by_consumer
+        FROM secret_usage_binding
+        WHERE consumer_type = $1
+          AND consumer_id = $2
+          AND field_key = $3
+        "#,
+    )
+    .bind(PROJECT_CREDENTIAL_CONSUMER_TYPE)
+    .bind(project_id)
+    .bind(PROJECT_CREDENTIAL_FIELD_KEY)
+    .fetch_one(db)
+    .await?)
+}
+
+async fn project_binding_destination(
+    db: &sqlx::PgPool,
+    project_id: Uuid,
+) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(sqlx::query_scalar(
+        r#"
+        SELECT destination
+        FROM secret_usage_binding
+        WHERE consumer_type = $1
+          AND consumer_id = $2
+          AND field_key = $3
+        "#,
+    )
+    .bind(PROJECT_CREDENTIAL_CONSUMER_TYPE)
+    .bind(project_id)
+    .bind(PROJECT_CREDENTIAL_FIELD_KEY)
+    .fetch_one(db)
+    .await?)
+}
+
 #[tokio::test]
 #[ignore] // Requires PostgreSQL and Redis; run with the command in this file's header.
 async fn project_scm_credential_uses_named_secret_binding_and_reconciles_lifecycle()
@@ -268,6 +309,21 @@ async fn project_scm_credential_uses_named_secret_binding_and_reconciles_lifecyc
         1,
         "project creation must write exactly one usage binding row",
     );
+    assert!(
+        !project_binding_is_provisioned(&db, project_id).await?,
+        "a referenced credential must not be marked as project-provisioned",
+    );
+    let (status, authority) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/playbooks/projects/{project_id}/source-authority"),
+        None,
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "read referenced source authority");
+    let authority: Value = serde_json::from_slice(&authority)?;
+    assert_eq!(authority["credential_provisioned"], false);
 
     // The bound secret is deletion-protected.
     let (status, _) = request(
@@ -963,8 +1019,9 @@ async fn project_delete_locks_row_and_sweeps_concurrent_binding()
     // Simulate the interleaved update_project: insert its binding, then commit.
     sqlx::query(
         "INSERT INTO secret_usage_binding \
-         (consumer_type, consumer_id, field_key, owner_scope_type, owner_scope_id, secret_id) \
-         VALUES ($1, $2, $3, $4, $5, $6)",
+         (consumer_type, consumer_id, field_key, owner_scope_type, owner_scope_id, secret_id, destination) \
+         SELECT $1, $2, $3, $4, $5, $6, project.source->>'url' \
+         FROM playbook_project project WHERE project.id = $2",
     )
     .bind(PROJECT_CREDENTIAL_CONSUMER_TYPE)
     .bind(project_id)
@@ -998,6 +1055,761 @@ async fn project_delete_locks_row_and_sweeps_concurrent_binding()
         secret_status,
         StatusCode::NO_CONTENT,
         "an orphan-free delete must leave the secret deletable",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires PostgreSQL and Redis; run with the command in this file's header.
+async fn project_create_provisions_write_only_https_credential_transactionally()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+    use serde_json::json;
+
+    require_disposable_pwa_database()?;
+
+    let state = build_test_app_state().await?;
+    let app = piping_backend::app::build_router(state.clone());
+    let db = build_test_db_pool().await?;
+    grant_playbook_project_admin(&db).await?;
+    let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("test admin login failed")?;
+    let suffix = unique_suffix();
+    let name = format!("itest pwa53 inline credential {suffix}");
+    let token = format!("ghp_{suffix}_read_only_token");
+
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &json!({
+                "name": name,
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}.git"),
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"value": token},
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create project with a new credential: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(
+        !String::from_utf8_lossy(&body).contains(&token),
+        "the write-only value must never appear in the project response",
+    );
+    let created: Value = serde_json::from_slice(&body)?;
+    let project_id: Uuid = created["id"]
+        .as_str()
+        .ok_or("missing project id")?
+        .parse()?;
+    let expected_secret_id = format!("playbook-project-{project_id}");
+    let secret_id: Uuid = created["source"]["auth"]["secret_id"]
+        .as_str()
+        .ok_or("missing generated credential id")?
+        .parse()?;
+    assert_eq!(created["source"]["auth"]["kind"], "https_bearer");
+    assert_eq!(
+        project_binding_secret_id(&db, project_id).await?,
+        Some(secret_id),
+        "the created credential must be the project's canonical SCM binding",
+    );
+    assert!(
+        project_binding_is_provisioned(&db, project_id).await?,
+        "the create-time credential binding must record project provisioning",
+    );
+    assert!(
+        state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(project_id, secret_id)
+            .await?,
+        "the authoritative project, credential and binding marker must match",
+    );
+    assert!(
+        !state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(project_id, Uuid::now_v7())
+            .await?,
+        "another credential id must not satisfy the project-owned binding",
+    );
+
+    // A no-op source update must not downgrade the authoritative marker to a
+    // merely referenced credential.
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{project_id}"),
+        Some(&json!({"description": "marker stays project-owned"}).to_string()),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "update project without source");
+    assert!(
+        project_binding_is_provisioned(&db, project_id).await?,
+        "an update that omits source must preserve the project-provisioned marker",
+    );
+
+    let (key, kind, is_masked, is_protected): (String, String, bool, bool) = sqlx::query_as(
+        "SELECT key, kind, is_masked, is_protected FROM secrets_variable WHERE id = $1",
+    )
+    .bind(secret_id)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(key, expected_secret_id);
+    assert_eq!(kind, "named");
+    assert!(is_masked);
+    assert!(!is_protected);
+    let encrypted: String =
+        sqlx::query_scalar("SELECT encrypted_value FROM secrets_store WHERE secret_id = $1")
+            .bind(secret_id)
+            .fetch_one(&db)
+            .await?;
+    assert_ne!(encrypted, token, "the stored value must be encrypted");
+    assert!(
+        !encrypted.contains(&token),
+        "the stored envelope must not contain the plaintext"
+    );
+    assert_eq!(
+        state.services.secret_store.get_secret(secret_id).await?,
+        token,
+        "the credential must decode through the canonical named-secret store",
+    );
+
+    // A duplicate project name fails after the credential insert point. The
+    // shared transaction must roll the credential back with the project.
+    let named_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    let rejected_token = format!("ghp_{suffix}_rejected_token");
+    let (status, rejected_body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &json!({
+                "name": name,
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}-duplicate.git"),
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"value": rejected_token},
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "duplicate project name must fail the create transaction",
+    );
+    assert!(!String::from_utf8_lossy(&rejected_body).contains(&rejected_token));
+    let named_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(
+        (named_after, stored_after),
+        (named_before, stored_before),
+        "a failed project create must not leave a named secret or value behind",
+    );
+    let leaked_audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_event WHERE metadata::text LIKE '%' || $1 || '%'",
+    )
+    .bind(&token)
+    .fetch_one(&db)
+    .await?;
+    assert_eq!(leaked_audit_rows, 0, "the credential must not be audited");
+
+    // The project Create authority is enough to provision the project's own
+    // credential; it grants neither global secret administration nor access to
+    // an existing credential chosen by UUID.
+    let author = Uuid::now_v7();
+    let author_name = format!("inline-author-{}", author.simple());
+    sqlx::query(
+        "INSERT INTO identity_user (id,username,email,status,auth_source) VALUES ($1,$2,$3,'active','local')",
+    )
+    .bind(author)
+    .bind(&author_name)
+    .bind(format!("{author_name}@example.invalid"))
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO auth_user_credential (user_id,password_hash,password_changed_at) SELECT $1,c.password_hash,now() FROM auth_user_credential c JOIN identity_user u ON u.id=c.user_id WHERE u.username=$2",
+    )
+    .bind(author)
+    .bind(TEST_ADMIN_USERNAME)
+    .execute(&db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO rbac_policy (name,effect,actions,resource_types,subjects) VALUES ($1,'allow',$2,$3,$4)",
+    )
+    .bind(format!("{author_name}-project-create"))
+    .bind(json!([Action::Create, Action::Update, Action::Read]))
+    .bind(json!([ResourceType::PlaybookProject]))
+    .bind(json!([format!("user:{author}")]))
+    .execute(&db)
+    .await?;
+    let mut redis = build_test_redis().await?;
+    let _: i64 = redis::cmd("INCR")
+        .arg("access_control:policies:version")
+        .query_async(&mut redis)
+        .await?;
+    let author_cookie = login_and_get_cookie(&app, &author_name, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("author login failed")?;
+
+    let (status, author_body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &json!({
+                "name": format!("itest pwa53 author credential {suffix}"),
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}-author.git"),
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"username": "deploy", "value": format!("ghp_{suffix}_author_token")},
+            })
+            .to_string(),
+        ),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a project author must provision its credential without secret administration: {}",
+        String::from_utf8_lossy(&author_body)
+    );
+    let author_project: Value = serde_json::from_slice(&author_body)?;
+    assert_eq!(author_project["source"]["auth"]["kind"], "https_basic");
+    assert_eq!(author_project["source"]["auth"]["username"], "deploy");
+    let author_project_id: Uuid = author_project["id"]
+        .as_str()
+        .ok_or("missing author project id")?
+        .parse()?;
+    let author_secret_id: Uuid = author_project["source"]["auth"]["secret_id"]
+        .as_str()
+        .ok_or("missing author credential id")?
+        .parse()?;
+    let author_url = format!("https://git.example.test/{suffix}-author.git");
+    let (status, authority) = request(
+        &app,
+        "GET",
+        &format!("/api/v1/playbooks/projects/{author_project_id}/source-authority"),
+        None,
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a scoped project author can read the non-secret authority projection",
+    );
+    let authority: Value = serde_json::from_slice(&authority)?;
+    assert_eq!(authority["credential_provisioned"], true);
+
+    // A same-destination rename keeps the project-provisioned credential and
+    // does not require the author to hold per-secret authority.
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{author_project_id}"),
+        Some(&json!({"name": format!("itest pwa53 renamed {suffix}")}).to_string()),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "rename with stored credential");
+    assert_eq!(
+        project_binding_secret_id(&db, author_project_id).await?,
+        Some(author_secret_id),
+        "rename must retain the project-owned credential",
+    );
+    assert_eq!(
+        project_binding_destination(&db, author_project_id).await?,
+        author_url,
+        "rename must retain the bound destination",
+    );
+    assert!(project_binding_is_provisioned(&db, author_project_id).await?);
+
+    // Moving the repository with the old scoped token is refused before any
+    // write, even though the author may edit this project.
+    let moved_url = format!("https://git.example.test/{suffix}-moved.git");
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{author_project_id}"),
+        Some(
+            &json!({
+                "source": {
+                    "kind": "git",
+                    "url": moved_url,
+                    "reference": "main",
+                    "auth": {"kind": "https_basic", "username": "deploy", "secret_id": author_secret_id},
+                },
+            })
+            .to_string(),
+        ),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a destination change with the old credential must be refused",
+    );
+    assert_eq!(
+        project_binding_secret_id(&db, author_project_id).await?,
+        Some(author_secret_id),
+    );
+    assert_eq!(
+        project_binding_destination(&db, author_project_id).await?,
+        author_url,
+    );
+
+    // Supplying a write-only replacement in the same operation rotates the
+    // credential and rebinds the new destination.
+    let rotated_value = format!("ghp_{suffix}_rotated_token");
+    let (status, rotated_body) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{author_project_id}"),
+        Some(
+            &json!({
+                "source": {
+                    "kind": "git",
+                    "url": moved_url,
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"username": "deploy", "value": rotated_value},
+            })
+            .to_string(),
+        ),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "rotate credential with destination change: {}",
+        String::from_utf8_lossy(&rotated_body)
+    );
+    assert!(!String::from_utf8_lossy(&rotated_body).contains(&rotated_value));
+    let rotated_project: Value = serde_json::from_slice(&rotated_body)?;
+    let rotated_secret_id: Uuid = rotated_project["source"]["auth"]["secret_id"]
+        .as_str()
+        .ok_or("missing rotated credential id")?
+        .parse()?;
+    assert_ne!(rotated_secret_id, author_secret_id);
+    assert_eq!(
+        project_binding_secret_id(&db, author_project_id).await?,
+        Some(rotated_secret_id),
+    );
+    assert_eq!(
+        project_binding_destination(&db, author_project_id).await?,
+        moved_url,
+    );
+    assert!(project_binding_is_provisioned(&db, author_project_id).await?);
+    assert!(
+        state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(author_project_id, rotated_secret_id)
+            .await?,
+        "the new project, credential and destination must match",
+    );
+    sqlx::query(
+        "UPDATE secret_usage_binding SET destination = $2 WHERE consumer_type = $3 AND consumer_id = $1 AND field_key = $4",
+    )
+    .bind(author_project_id)
+    .bind("https://elsewhere.example/repo.git")
+    .bind(PROJECT_CREDENTIAL_CONSUMER_TYPE)
+    .bind(PROJECT_CREDENTIAL_FIELD_KEY)
+    .execute(&db)
+    .await?;
+    assert!(
+        !state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(author_project_id, rotated_secret_id)
+            .await?,
+        "a binding for another destination must not retain acquisition authority",
+    );
+    sqlx::query(
+        "UPDATE secret_usage_binding SET destination = $2 WHERE consumer_type = $3 AND consumer_id = $1 AND field_key = $4",
+    )
+    .bind(author_project_id)
+    .bind(&moved_url)
+    .bind(PROJECT_CREDENTIAL_CONSUMER_TYPE)
+    .bind(PROJECT_CREDENTIAL_FIELD_KEY)
+    .execute(&db)
+    .await?;
+
+    // A failed rotation rolls the new secret back with the failed project
+    // update; the old binding and destination stay authoritative.
+    let duplicate_name = format!("itest pwa53 duplicate target {suffix}");
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(&git_project_payload(&duplicate_name, None).to_string()),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "duplicate fixture project");
+    let named_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    let failed_value = format!("ghp_{suffix}_failed_rotation");
+    let (status, failed_body) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{author_project_id}"),
+        Some(
+            &json!({
+                "name": duplicate_name,
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}-failed.git"),
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"username": "deploy", "value": failed_value},
+            })
+            .to_string(),
+        ),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "duplicate rename rejects rotation"
+    );
+    assert!(!String::from_utf8_lossy(&failed_body).contains(&failed_value));
+    let named_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(
+        (named_after, stored_after),
+        (named_before, stored_before),
+        "a failed rotation must not leave an orphan named secret or value",
+    );
+    assert_eq!(
+        project_binding_secret_id(&db, author_project_id).await?,
+        Some(rotated_secret_id),
+    );
+    assert_eq!(
+        project_binding_destination(&db, author_project_id).await?,
+        moved_url,
+    );
+
+    let (status, _) = request(
+        &app,
+        "GET",
+        "/api/v1/automation-secrets",
+        None,
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "project create must not grant global secret administration",
+    );
+
+    let existing_secret_id =
+        create_named_secret(&app, &cookie, &format!("itest-pwa53-existing-{suffix}")).await?;
+    let (status, _) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &git_project_payload(
+                &format!("itest pwa53 author foreign credential {suffix}"),
+                Some(existing_secret_id),
+            )
+            .to_string(),
+        ),
+        Some(&author_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an existing credential still requires its own per-secret authority",
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires PostgreSQL and Redis; run with the command in this file's header.
+async fn project_update_scopes_token_requirement_to_credential_https_reuse()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use serde_json::json;
+
+    require_disposable_pwa_database()?;
+
+    let state = build_test_app_state().await?;
+    let app = piping_backend::app::build_router(state);
+    let db = build_test_db_pool().await?;
+    grant_playbook_project_admin(&db).await?;
+    let cookie = login_and_get_cookie(&app, TEST_ADMIN_USERNAME, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("test admin login failed")?;
+    let suffix = unique_suffix();
+
+    // Anonymous Git keeps acquiring without a credential, so a destination
+    // change does not need a token.
+    let anonymous_name = format!("itest pwa53 anonymous move {suffix}");
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(&git_project_payload(&anonymous_name, None).to_string()),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "create anonymous project");
+    let anonymous_id: Uuid = serde_json::from_slice::<Value>(&body)?["id"]
+        .as_str()
+        .ok_or("missing anonymous project id")?
+        .parse()?;
+    let anonymous_moved = format!("https://git.example.test/{suffix}-anonymous-moved.git");
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{anonymous_id}"),
+        Some(
+            &json!({
+                "source": {
+                    "kind": "git",
+                    "url": anonymous_moved,
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "anonymous destination change");
+    assert_eq!(
+        project_git_source_url(&db, anonymous_id).await?.as_deref(),
+        Some(anonymous_moved.as_str()),
+    );
+
+    // SSH edits retain the delegated record and do not enter the HTTPS token
+    // path. Acquisition still resolves and checks that record separately.
+    let ssh_name = format!("itest pwa53 ssh move {suffix}");
+    let ssh_record_id = Uuid::now_v7();
+    let ssh_url = format!("ssh://git@git.example.test/{suffix}-ssh.git");
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &json!({
+                "name": ssh_name,
+                "source": {
+                    "kind": "git",
+                    "url": ssh_url,
+                    "reference": "main",
+                    "auth": {"kind": "ssh_record", "ssh_record_id": ssh_record_id},
+                },
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "create SSH project");
+    let ssh_project: Value = serde_json::from_slice(&body)?;
+    let ssh_id: Uuid = ssh_project["id"]
+        .as_str()
+        .ok_or("missing SSH project id")?
+        .parse()?;
+    let ssh_moved = format!("ssh://git@git.example.test/{suffix}-ssh-moved.git");
+    let (status, body) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{ssh_id}"),
+        Some(
+            &json!({
+                "source": {
+                    "kind": "git",
+                    "url": ssh_moved,
+                    "reference": "main",
+                    "auth": {"kind": "ssh_record", "ssh_record_id": ssh_record_id},
+                },
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "SSH destination change");
+    let moved: Value = serde_json::from_slice(&body)?;
+    assert_eq!(moved["source"]["auth"]["kind"], "ssh_record");
+    assert_eq!(
+        moved["source"]["auth"]["ssh_record_id"].as_str(),
+        Some(ssh_record_id.to_string().as_str()),
+    );
+    assert_eq!(
+        project_git_source_url(&db, ssh_id).await?.as_deref(),
+        Some(ssh_moved.as_str()),
+    );
+
+    // Reusing an HTTPS credential after an origin change is refused. A fresh
+    // token in the same operation is the only supported replacement path.
+    let https_name = format!("itest pwa53 https move {suffix}");
+    let token = format!("ghp_{suffix}_https_move");
+    let (status, body) = request(
+        &app,
+        "POST",
+        "/api/v1/playbooks/projects",
+        Some(
+            &json!({
+                "name": https_name,
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}-https.git"),
+                    "reference": "main",
+                    "auth": {"kind": "anonymous"},
+                },
+                "new_credential": {"value": token},
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "create HTTPS project");
+    let https_project: Value = serde_json::from_slice(&body)?;
+    let https_id: Uuid = https_project["id"]
+        .as_str()
+        .ok_or("missing HTTPS project id")?
+        .parse()?;
+    let https_secret_id: Uuid = https_project["source"]["auth"]["secret_id"]
+        .as_str()
+        .ok_or("missing HTTPS credential id")?
+        .parse()?;
+    let https_url = project_git_source_url(&db, https_id)
+        .await?
+        .ok_or("missing HTTPS project url")?;
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{https_id}"),
+        Some(
+            &json!({
+                "source": {
+                    "kind": "git",
+                    "url": format!("https://git.example.test/{suffix}-https-moved.git"),
+                    "reference": "main",
+                    "auth": {"kind": "https_bearer", "secret_id": https_secret_id},
+                },
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "HTTPS origin change must refuse the old scoped token",
+    );
+    assert_eq!(
+        project_git_source_url(&db, https_id).await?.as_deref(),
+        Some(https_url.as_str()),
+    );
+    assert_eq!(
+        project_binding_secret_id(&db, https_id).await?,
+        Some(https_secret_id),
+    );
+
+    // A rotate-only payload has no coherent source/auth and must fail before
+    // writing a new secret.
+    let named_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    let (status, _) = request(
+        &app,
+        "PATCH",
+        &format!("/api/v1/playbooks/projects/{https_id}"),
+        Some(
+            &json!({
+                "new_credential": {"value": format!("ghp_{suffix}_rotate_only")},
+            })
+            .to_string(),
+        ),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "rotate-only input must be rejected before old-secret authorization",
+    );
+    let named_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM secrets_variable WHERE kind = 'named'")
+            .fetch_one(&db)
+            .await?;
+    let stored_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM secrets_store")
+        .fetch_one(&db)
+        .await?;
+    assert_eq!(
+        (named_after, stored_after),
+        (named_before, stored_before),
+        "invalid rotate-only input must not write a secret",
+    );
+    assert_eq!(
+        project_binding_secret_id(&db, https_id).await?,
+        Some(https_secret_id),
     );
 
     Ok(())

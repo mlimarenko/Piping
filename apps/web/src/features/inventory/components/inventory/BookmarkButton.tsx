@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Bookmark, BookmarkCheck } from "lucide-react";
@@ -28,7 +27,6 @@ export default function BookmarkButton({
   const { t } = useTranslation();
   const { can } = usePermissions();
   const queryClient = useQueryClient();
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const canRead = can("READ", "INVENTORY");
 
@@ -58,15 +56,7 @@ export default function BookmarkButton({
       }
     },
     onSuccess: async () => {
-      setErrorMessage(null);
       await queryClient.invalidateQueries({ queryKey: INVENTORY_BOOKMARKS_KEY });
-    },
-    onError: (err) => {
-      setErrorMessage(
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : t("inventory.bookmarks.toggleError"),
-      );
     },
   });
 
@@ -79,7 +69,7 @@ export default function BookmarkButton({
         size="sm"
         variant={bookmarked ? "secondary" : "outline"}
         aria-pressed={bookmarked}
-        disabled={toggleMutation.isPending}
+        disabled={!bookmarksQuery.isSuccess || toggleMutation.isPending}
         onClick={() => toggleMutation.mutate(bookmarked)}
       >
         {bookmarked ? (
@@ -93,11 +83,10 @@ export default function BookmarkButton({
             : t("inventory.bookmarks.add")}
         </span>
       </Button>
-      {errorMessage && (
-        <span role="alert" className="text-xs text-status-negative">
-          {errorMessage}
-        </span>
-      )}
+      {bookmarksQuery.isError ? <>
+        <span role="alert" className="text-sm text-status-negative">{t("inventory.bookmarks.loadError")}</span>
+        <Button type="button" variant="outline" loading={bookmarksQuery.isFetching} onClick={() => void bookmarksQuery.refetch()}>{t("retry")}</Button>
+      </> : toggleMutation.isError && <span role="alert" className="text-sm text-status-negative">{t("inventory.bookmarks.toggleError")}</span>}
     </div>
   );
 }

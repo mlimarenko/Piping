@@ -1,36 +1,21 @@
 import { useMemo } from "react";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import {
-  countDevicesForCluster,
-  countDevicesForSite,
-  countDevicesForTenant,
-  countLocationsForSite,
-  countRacksForSite,
-  countSitesForRegion,
-  countVmsForCluster,
-  countVmsForTenant,
+  countInventoryResources,
   getResourceWithRaw,
   listDeviceInterfaces,
-  listContactAssignmentsByObject,
-  listDevicesForCluster,
-  listDevicesForSite,
-  listDevicesForTenant,
+  listInventoryRelationPage,
   listIpAddressesForDevice,
   listIpAddressesForVirtualMachine,
-  listLocationsForSite,
-  listRacksForSite,
   listResources,
-  listSitesForRegion,
   listVmInterfaces,
-  listVmsForCluster,
-  listVmsForTenant,
 } from "@/features/inventory/api";
+import { backgroundInventoryCount } from "@/features/inventory/backgroundInventoryCount";
+import { contentTypeIdForToken } from "@/features/inventory/custom-fields-api";
 import { inventoryInspectorFields } from "@/features/inventory/components/inventory/inventoryInspectorFields";
 import type { InventoryEntityKey, Resource } from "@/shared/api/types";
 import type { TreeNodeType } from "./TreeNodeInspector";
-
-/** Cache key for the shared contact-assignments roster (list + detach share it). */
-const CONTACT_ASSIGNMENTS_KEY = ["inspector", "entityList", "Contact Assignments"] as const;
 
 /**
  * Data layer for the connections TreeNodeInspector. Every hook is gated by an
@@ -76,8 +61,9 @@ export function entitySupportsContacts(type: TreeNodeType): boolean {
 
 /** Cached full list for a single inventory entity (used for name→id + detail). */
 export function useEntityList(entity: InventoryEntityKey | null) {
+  const { scopeKey } = usePermissions();
   return useQuery({
-    queryKey: ["inspector", "entityList", entity],
+    queryKey: ["inspector", "entityList", entity, scopeKey],
     queryFn: () => listResources(entity as InventoryEntityKey),
     enabled: entity != null,
     staleTime: FIVE_MINUTES,
@@ -113,9 +99,10 @@ export function useRelatedEntityNames(
     return [...tabs];
   }, [entity, omitKeys]);
 
+  const { scopeKey } = usePermissions();
   const results = useQueries({
     queries: relatedTabs.map((tab) => ({
-      queryKey: ["inspector", "entityList", tab],
+      queryKey: ["inspector", "entityList", tab, scopeKey],
       queryFn: () => listResources(tab),
       enabled: enabled && entity != null,
       staleTime: FIVE_MINUTES,
@@ -143,8 +130,9 @@ export function useEntityDetail(
   id: string | undefined,
   enabled = true,
 ) {
+  const { scopeKey } = usePermissions();
   return useQuery({
-    queryKey: ["inspector", "entityDetail", entity, id],
+    queryKey: ["inspector", "entityDetail", entity, id, scopeKey],
     queryFn: ({ signal }) => getResourceWithRaw(entity as InventoryEntityKey, id as string, signal),
     enabled: enabled && entity != null && Boolean(id),
     staleTime: FIVE_MINUTES,
@@ -199,21 +187,11 @@ export interface InspectorContact {
   roleId?: string;
 }
 
-export function useContactCatalog(
+function useContactCatalog(
   enabled: boolean,
 ): { contacts: Resource[]; roles: Resource[]; loading: boolean; error: Error | null } {
-  const contactsQuery = useQuery({
-    queryKey: ["inspector", "entityList", "Contacts"],
-    queryFn: () => listResources("Contacts"),
-    enabled,
-    staleTime: FIVE_MINUTES,
-  });
-  const rolesQuery = useQuery({
-    queryKey: ["inspector", "entityList", "Contact Roles"],
-    queryFn: () => listResources("Contact Roles"),
-    enabled,
-    staleTime: FIVE_MINUTES,
-  });
+  const contactsQuery = useEntityList(enabled ? "Contacts" : null);
+  const rolesQuery = useEntityList(enabled ? "Contact Roles" : null);
 
   return {
     contacts: contactsQuery.data?.items ?? [],
@@ -223,12 +201,6 @@ export function useContactCatalog(
   };
 }
 
-/**
- * Contacts assigned to a given entity UUID. Built from the existing contacts,
- * contact-assignments and contact-roles list endpoints (no contacts-summary
- * route exists). `object_id` on an assignment is the assigned entity's UUID, so
- * a single equality filter is enough — content_type need not be matched.
- */
 export interface EntityContactsResult {
   contacts: InspectorContact[];
   loading: boolean;
@@ -239,40 +211,25 @@ export interface EntityContactsResult {
   countLoading: boolean;
 }
 
-/**
- * Contacts assigned to a given entity UUID. The roster and catalog are gated
- * independently so a caller can request a count without loading display names.
- */
+/** Resolve contact display fields only when the roster is open. */
 export function useEntityContacts(
+  objectType: string | undefined,
   entityUuid: string | undefined,
   listEnabled: boolean,
-  countEnabled: boolean,
 ): EntityContactsResult {
-  const hasEntity = Boolean(entityUuid);
-  const countActive = countEnabled && hasEntity;
-  const listActive = listEnabled && hasEntity;
-  const assignmentsQuery = useQuery({
-    // Per-object key (the typed `object_id` filter scopes the fetch); shares the
-    // CONTACT_ASSIGNMENTS_KEY prefix so detach/attach prefix-invalidation refreshes it.
-    queryKey: [...CONTACT_ASSIGNMENTS_KEY, entityUuid],
-    queryFn: ({ signal }) => listContactAssignmentsByObject(entityUuid as string, signal),
-    enabled: countActive || listActive,
-    staleTime: FIVE_MINUTES,
-  });
-  const catalog = useContactCatalog(listActive);
+  const listActive = listEnabled && Boolean(objectType && entityUuid);
+  const assignments = useInspectorRelation("contacts", objectType ? entityUuid : undefined, listActive, objectType);
+  const catalog = useContactCatalog(listActive && assignments.items.length > 0);
 
   const contacts = useMemo<InspectorContact[]>(() => {
     if (!entityUuid) return [];
-    const assignments = assignmentsQuery.data ?? [];
     const contactById = new Map(
       catalog.contacts.map((c) => [c.id, c]),
     );
     const roleNameById = new Map(
       catalog.roles.map((r) => [r.id, r.name]),
     );
-    // The typed `object_id` filter already scopes the fetch to this entity, so
-    // no client-side objectId filter is needed.
-    return assignments
+    return assignments.items
       .map((a) => {
         const contact = a.contactId ? contactById.get(a.contactId) : undefined;
         return {
@@ -291,20 +248,14 @@ export function useEntityContacts(
           roleId: a.roleId,
         };
       });
-  }, [entityUuid, assignmentsQuery.data, catalog.contacts, catalog.roles]);
-
-  // Badge count is the assignment roster length (no catalog needed); loading is
-  // data-presence (NOT `isLoading`) so a disabled query never flashes "0".
-  const count = assignmentsQuery.data?.length;
+  }, [entityUuid, assignments.items, catalog.contacts, catalog.roles]);
 
   return {
     contacts,
-    error: assignmentsQuery.error ?? catalog.error,
-    loading:
-      listActive &&
-      (assignmentsQuery.isLoading || catalog.loading),
-    count,
-    countLoading: countActive && count === undefined && !assignmentsQuery.error,
+    error: assignments.error ?? (listActive ? catalog.error : null),
+    loading: listActive && (assignments.loading || catalog.loading),
+    count: assignments.count,
+    countLoading: assignments.countLoading,
   };
 }
 
@@ -325,10 +276,12 @@ export function useHostNetworkInterfaces(
   loading: boolean;
   interfacesLoaded: boolean;
   addressesLoaded: boolean;
+  error: Error | null;
 } {
   const active = enabled && Boolean(targetKind) && Boolean(entityId);
+  const { scopeKey } = usePermissions();
   const interfacesQuery = useQuery({
-    queryKey: ["inspector", "networkInterfaces", targetKind, entityId],
+    queryKey: ["inspector", "networkInterfaces", targetKind, entityId, scopeKey],
     queryFn: ({ signal }) =>
       targetKind === "virtual_machine"
         ? listVmInterfaces(entityId as string, signal)
@@ -337,7 +290,7 @@ export function useHostNetworkInterfaces(
     staleTime: FIVE_MINUTES,
   });
   const addressesQuery = useQuery({
-    queryKey: ["inspector", "networkAddresses", targetKind, entityId],
+    queryKey: ["inspector", "networkAddresses", targetKind, entityId, scopeKey],
     queryFn: ({ signal }) =>
       targetKind === "virtual_machine"
         ? listIpAddressesForVirtualMachine(entityId as string, signal)
@@ -362,131 +315,70 @@ export function useHostNetworkInterfaces(
     interfaces: interfacesQuery.data ?? [],
     addressesByInterfaceId,
     loading: active && (interfacesQuery.isLoading || addressesQuery.isLoading),
+    error: interfacesQuery.error ?? addressesQuery.error,
     interfacesLoaded: interfacesQuery.data !== undefined,
     addressesLoaded: addressesQuery.data !== undefined,
   };
 }
 
-/** Shape returned by every parent-scoped relation hook (RelatedEntitySection). */
-export interface RelationResult {
-  items: Resource[];
-  loading: boolean;
-  error: Error | null;
-  /**
-   * Eager child count for the badge (envelope `total`, fetched with `limit=1`).
-   * `undefined` until the count query resolves so the badge can show a loading
-   * placeholder instead of a premature "0".
-   */
-  count: number | undefined;
-  /** True while the eager count is still unresolved (drives the badge placeholder). */
-  countLoading: boolean;
-}
+const RELATIONS = {
+  contacts: ["Contact Assignments", "object_id"],
+  "site-devices": ["Devices", "site_id"],
+  "site-racks": ["Racks", "site_id"],
+  "site-locations": ["Locations", "site_id"],
+  "region-sites": ["Sites", "region_id"],
+  "tenant-devices": ["Devices", "tenant_id"],
+  "tenant-vms": ["Virtual Machines", "tenant_id"],
+  "cluster-devices": ["Devices", "cluster_id"],
+  "cluster-vms": ["Virtual Machines", "cluster_id"],
+} as const satisfies Record<string, readonly [InventoryEntityKey, string]>;
 
-/**
- * A parent-scoped child collection for the inspector's RelatedEntitySection
- * (e.g. devices at a site, VMs in a cluster). Two independent queries, both gated
- * on a resolved parent UUID:
- *  - the eager COUNT (`countEnabled` = inspector card open) fetches only the
- *    envelope `total` so the badge fills in without expanding the section;
- *  - the lazy LIST (`listEnabled` = section expanded) fetches the rows.
- * `relation` namespaces the cache keys so two relations of the same entity
- * (e.g. Cluster→Devices vs Site→Devices) never collide.
- */
-function useParentRelation(
-  relation: string,
-  parentId: string | undefined,
-  fetcher: (parentId: string) => Promise<Resource[]>,
-  counter: (parentId: string) => Promise<number>,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  const hasParent = Boolean(parentId);
-  const listActive = listEnabled && hasParent;
-  const countActive = countEnabled && hasParent;
-  const listQuery = useQuery({
-    queryKey: ["inspector", "relation", relation, parentId],
-    queryFn: () => fetcher(parentId as string),
-    enabled: listActive,
-    staleTime: FIVE_MINUTES,
-  });
-  const countQuery = useQuery({
-    queryKey: ["inspector", "relationCount", relation, parentId],
-    queryFn: () => counter(parentId as string),
-    enabled: countActive,
-    staleTime: FIVE_MINUTES,
-  });
-  // Badge loading is data-presence, NOT `isLoading`: a disabled query reports
-  // `isLoading: false` so keying off it would flash "0" before the count fires.
-  const count = countQuery.data;
-  return {
-    items: listQuery.data ?? [],
-    loading: listActive && listQuery.isLoading,
-    error: listQuery.error ?? countQuery.error,
-    count,
-    countLoading: countActive && count === undefined && !countQuery.error,
+export function useInspectorRelation(relation: keyof typeof RELATIONS, parentId: string | undefined, expanded: boolean, objectType?: string) {
+  const { scopeKey } = usePermissions();
+  const client = useQueryClient();
+  const [entity, field] = RELATIONS[relation];
+  const key = ["inspector", "relation", relation, objectType, parentId, scopeKey];
+  const countKey = [...key, "count"];
+  const filters = async (id: string, signal: AbortSignal, priority: RequestPriority) => {
+    const result: Record<string, string> = { [field]: id };
+    if (relation === "contacts") {
+      // UUIDs are unique within each native table, not across Site, Region, VM, etc.
+      if (!objectType) throw new Error("Missing contact assignment target type");
+      const typeKey = ["inventory", "contentTypeId", objectType, scopeKey];
+      let typeId = client.getQueryData<string>(typeKey);
+      if (!typeId) {
+        typeId = await contentTypeIdForToken(objectType, { signal, priority });
+        signal.throwIfAborted();
+        client.setQueryData(typeKey, typeId);
+      }
+      result.content_type = typeId;
+    }
+    return result;
   };
-}
-
-export function useSiteDevices(
-  siteId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("site-devices", siteId, listDevicesForSite, countDevicesForSite, listEnabled, countEnabled);
-}
-
-export function useSiteRacks(
-  siteId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("site-racks", siteId, listRacksForSite, countRacksForSite, listEnabled, countEnabled);
-}
-
-export function useSiteLocations(
-  siteId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("site-locations", siteId, listLocationsForSite, countLocationsForSite, listEnabled, countEnabled);
-}
-
-export function useRegionSites(
-  regionId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("region-sites", regionId, listSitesForRegion, countSitesForRegion, listEnabled, countEnabled);
-}
-
-export function useTenantDevices(
-  tenantId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("tenant-devices", tenantId, listDevicesForTenant, countDevicesForTenant, listEnabled, countEnabled);
-}
-
-export function useTenantVms(
-  tenantId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("tenant-vms", tenantId, listVmsForTenant, countVmsForTenant, listEnabled, countEnabled);
-}
-
-export function useClusterDevices(
-  clusterId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("cluster-devices", clusterId, listDevicesForCluster, countDevicesForCluster, listEnabled, countEnabled);
-}
-
-export function useClusterVms(
-  clusterId: string | undefined,
-  listEnabled: boolean,
-  countEnabled: boolean,
-): RelationResult {
-  return useParentRelation("cluster-vms", clusterId, listVmsForCluster, countVmsForCluster, listEnabled, countEnabled);
+  const pages = parentId && expanded ? [{
+    queryKey: [...key, "page"],
+    staleTime: FIVE_MINUTES,
+    queryFn: async ({ signal }: { signal: AbortSignal }) => {
+      const result = await listInventoryRelationPage(entity, await filters(parentId, signal, "auto"), signal);
+      signal.throwIfAborted();
+      client.setQueryData(countKey, result.total);
+      return result;
+    },
+  }] : [];
+  // Removing this observer aborts an obsolete count when the operator opens the rows.
+  const badges = parentId && !expanded ? [{
+    queryKey: countKey,
+    ...backgroundInventoryCount(async signal => countInventoryResources(entity, signal, await filters(parentId, signal, "low"))),
+  }] : [];
+  const [page] = useQueries({ queries: pages });
+  const [badge] = useQueries({ queries: badges });
+  const count = expanded ? client.getQueryData<number>(countKey) ?? page?.data?.total : badge?.data;
+  const error = (expanded ? page?.error : badge?.error) ?? null;
+  return {
+    items: page?.data?.rows ?? [],
+    loading: page?.isLoading ?? false,
+    error,
+    count,
+    countLoading: Boolean(parentId) && count === undefined && !error,
+  };
 }

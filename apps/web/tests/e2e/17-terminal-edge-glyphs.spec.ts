@@ -1,6 +1,6 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { test, expect } from '@playwright/test';
-import { waitForConnectionsPageReady } from './fixtures';
+import { chooseSelectOption, openDemoSession, waitForConnectionsPageReady } from './fixtures';
 
 for (const dpr of [1, 2]) {
 test.describe(`terminal DPR ${dpr}`, () => {
@@ -18,7 +18,7 @@ test('real SSH terminal keeps first and final ASCII/Cyrillic cells inside viewer
     });
   });
   await page.addInitScript(() => {
-    (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = ['terminal-edge','terminal-edge-2'].map(id => ({sessionId:id,hostId:id,hostName:'Terminal edge proof',protocol:'ssh',websocketUrl:`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/terminal-edge/${id}`,token:'fixture'}));
+    (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ = ['terminal-edge','terminal-edge-2'].map((id, index) => ({sessionId:id,hostId:id,hostName:`Terminal edge proof ${index + 1}`,protocol:'ssh',websocketUrl:`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/terminal-edge/${id}`,token:'fixture'}));
   });
   await page.setViewportSize({width:1280,height:900});
   await page.goto('/connections/detached-group?ids=terminal-edge,terminal-edge-2');
@@ -30,9 +30,9 @@ test('real SSH terminal keeps first and final ASCII/Cyrillic cells inside viewer
   const receipts = [];
   for (const viewport of [{width:1280,height:900},{width:1280,height:900,split:true},{width:390,height:844}]) {
     if('split' in viewport) {
-      await page.getByRole('button',{name:'Pane 1 actions',exact:true}).click();
-      await page.getByRole('menuitem',{name:'Split pane 1 side-by-side',exact:true}).click();
-      await page.getByRole('combobox',{name:'Session in pane 2',exact:true}).selectOption('terminal-edge-2');
+      await page.getByRole('button',{name:'Session and panel actions',exact:true}).click();
+      await page.getByRole('menuitem',{name:'Split side by side',exact:true}).click();
+      await chooseSelectOption(page.getByRole('combobox',{name:'Session in pane 2',exact:true}), 'SSH · Terminal edge proof 2');
     }
     await page.setViewportSize(viewport);
     if('split' in viewport) await expect.poll(() => sizes.at(-1)).toBeLessThan(initialCols);
@@ -119,7 +119,7 @@ test('normal right and bottom docks retain first ASCII/Cyrillic glyphs with nati
     });
   });
   await page.setViewportSize({width:1440,height:900});
-  await page.goto('/connections');
+  await page.goto('/connections?lang=en');
   await waitForConnectionsPageReady(page);
   await page.evaluate(() => {
     const DemoWebSocket = window.WebSocket;
@@ -131,36 +131,31 @@ test('normal right and bottom docks retain first ASCII/Cyrillic glyphs with nati
       }
     };
   });
-  const openSsh = async () => {
-    await page.getByTestId(/^quick-access-/).first().click();
-    await page.getByRole('menuitem').filter({hasText:/SSH/}).first().click();
-  };
-  await openSsh();
+  await openDemoSession(page, 'web-prod-01');
   const workspace = page.getByTestId('session-workspace');
   await expect(workspace).toBeVisible();
   await expect.poll(() => resizes.length).toBeGreaterThan(0);
+  const actions = workspace.getByRole('button', { name: 'Session and panel actions', exact: true });
   const receipts = [];
   for (const layout of ['right','bottom','right-split','bottom-split']) {
     {
-      await workspace.getByRole('button',{name:/session tools|инструменты/i}).first().click();
-      const dock = page.getByRole('menuitem',{name:layout.startsWith('right') ? /dock.*right|справа/i : /dock.*bottom|снизу/i});
-      if(await dock.count()) await dock.first().click();
+      await actions.click();
+      const dock = page.getByRole('menuitem', { name: layout.startsWith('right') ? 'Dock to right' : 'Dock to bottom', exact: true });
+      await expect(page.getByRole('menuitem', { name: /^Dock to (right|bottom)$/ })).toBeVisible();
+      if(await dock.isVisible()) await dock.click();
       else await page.keyboard.press('Escape');
     }
     if(layout === 'right-split') {
-      await openSsh();
-      await workspace.getByRole('button',{name:'Pane 1 actions',exact:true}).click();
-      await page.getByRole('menuitem',{name:'Split pane 1 side-by-side',exact:true}).click();
-      const select = workspace.getByRole('combobox',{name:'Session in pane 2',exact:true});
-      const values = await select.locator('option').evaluateAll(options => options.map(option => (option as HTMLOptionElement).value));
-      const secondSession = values[1];
-      if (secondSession === undefined) throw new Error('Pane 2 must offer a session to display');
-      await select.selectOption(secondSession);
+      await openDemoSession(page, 'db-primary-01');
+      await actions.click();
+      await page.getByRole('menuitem', { name: 'Split side by side', exact: true }).click();
+      await chooseSelectOption(workspace.getByRole('combobox', { name: 'Session in pane 2', exact: true }), 'SSH · web-prod-01');
     }
     await workspace.evaluate(async node => {
       await Promise.allSettled(node.getAnimations({subtree:true}).map(animation => animation.finished));
     });
     const terminals = workspace.getByTestId('live-terminal').filter({visible:true});
+    await expect(terminals).toHaveCount(layout.endsWith('-split') ? 2 : 1);
     await expect(terminals.first().locator('.xterm-rows > div').first()).toHaveText(/^root.*Z$/);
     const geometry = [];
     for(const terminal of await terminals.all()) {

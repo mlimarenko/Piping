@@ -47,6 +47,29 @@ async function clientWith(fetch: ReturnType<typeof vi.fn>) {
   return import("./client");
 }
 
+it("refreshes the session but never replays a provider write", async () => {
+  const path = "/api/v1/providers/11111111-1111-4111-8111-111111111111";
+  const fetch = vi.fn((request: Request) => Promise.resolve(
+    new URL(request.url).pathname.endsWith("session-refresh")
+      ? Response.json({ status: "refreshed" })
+      : Response.json({}, { status: 401 }),
+  ));
+  const { noReplayFetch } = await clientWith(fetch);
+  const request = () => new Request(new URL(path, window.location.origin), {
+    method: "PATCH", body: JSON.stringify({ is_enabled: false }),
+  });
+
+  const first = await noReplayFetch(request());
+  expect(first.status).toBe(401);
+  expect(fetch.mock.calls.map(([attempt]) => new URL(attempt.url).pathname))
+    .toEqual([path, "/api/v1/auth/session-refresh"]);
+
+  // Only an explicit new command sends the write again.
+  await noReplayFetch(request());
+  expect(fetch.mock.calls.map(([attempt]) => new URL(attempt.url).pathname))
+    .toEqual([path, "/api/v1/auth/session-refresh", path, "/api/v1/auth/session-refresh"]);
+});
+
 it("coalesces simultaneous 401s and preserves mutation bodies on the one retry", async () => {
   let refreshed = false;
   const bodies: string[] = [];

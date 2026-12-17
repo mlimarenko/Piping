@@ -1,25 +1,30 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { TooltipText } from "@/shared/ui-shared/Hint";
-import { ArrowLeft, ChevronDown, ChevronRight, FileCode2, Folder, FolderPlus, Loader2, MoreHorizontal, Plus, Upload } from "lucide-react";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, Copy, FileCode2, Folder, FolderPlus, Loader2, MoreHorizontal, Plus, Upload, X } from "lucide-react";
 
 import { ApiError } from "@/shared/api/client";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import { useUnsavedChangesGuard } from "@/shared/ui-shared/useUnsavedChangesGuard";
 import { usePermissions } from "@/shared/auth/permissionsContext";
+import { SiteRunnerField, useSelectableSiteRunners, type SiteRunnerSelection } from "@/shared/site-runners";
 import EmptyState from "@/shared/ui-shared/EmptyState";
+import { ActionGroup } from "@/shared/ui-primitives/action-group";
 import { Button } from "@/shared/ui-primitives/button";
+import { Tabs, TabsList, TabsTrigger } from "@/shared/ui-primitives/tabs";
+import TabStrip from "@/shared/ui-shared/TabStrip";
 import { Input } from "@/shared/ui-primitives/input";
+import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
 import TextEntryDialog from "@/shared/ui-shared/TextEntryDialog";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/shared/ui-primitives/sheet";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
-import { DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
+import { DialogHeader, DialogFooter } from "@/shared/ui-primitives/dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
 import { cn } from "@/shared/lib/utils";
+import { writeBrowserClipboardText } from "@/shared/lib/clipboard";
 import { IS_DEMO } from "@/demo/env";
 
 import CodeEditor from "@/shared/ui-shared/CodeEditor";
@@ -29,8 +34,12 @@ import {
   draftIssue,
   filesEqual,
   filesToDraft,
+  isPlaybookDocument,
+  isPlaybookFilePath,
   nextFilePath,
+  playbookEntrypoints,
   projectRevisionQueryKey,
+  shortGitCommit,
   removeProjectPath,
   renameProjectPath,
   revisionChanges,
@@ -39,14 +48,18 @@ import {
   type ProjectFileDraft,
   type ProjectFileTreeNode,
 } from "@/features/playbooks/projectFilesModel";
-import { changeProjectRevision, forkProject, getProject, getProjectRevision, listExecutionEnvironments, syncProject, updateProject } from "@/features/playbooks/api";
+import { changeProjectRevision, forkProject, getProject, getProjectRevision, getProjectSourceAuthority, listExecutionEnvironments, syncProject, updateProject } from "@/features/playbooks/api";
 import type { Project, ProjectRevision } from "@/features/playbooks/api";
-import { projectFormFromProject, projectIsSystemReadOnly, projectSettingsApplied, projectSource, validProjectForm, type ProjectForm } from "./projectFormModel";
+import { newProjectCredential, projectFormFromProject, projectIsSystemReadOnly, projectSettingsApplied, projectUpdateSource, validProjectForm, type ProjectForm } from "./projectFormModel";
 import FormField from "@/shared/ui-shared/FormField";
 import { ProjectAuthFields } from "./ProjectAuthFields";
 import { useProjectAuthOptions } from "./useProjectAuthOptions";
 import { PLAYBOOK_TAB_ROUTES } from "@/features/playbooks/playbookNavigation";
 import { PROJECT_WORKSPACE_SECTIONS, projectSectionHref } from "./projectRoutes";
+import { isPlaybookReturnEntry, PLAYBOOK_RETURN_PARAM, playbookReturnEntryState, playbookReturnHref, usePlaybookReturnBack, withPlaybookReturn } from "./playbookDetailRoutes";
+import { useDefaultExecutionEnvironment } from "./useDefaultExecutionEnvironment";
+import { jobTemplateEditorNewForProjectHref } from "./playbookEditorRoutes";
+import { formatDateTime } from "./playbookPageFormat";
 
 const FILES_QUERY_KEY = projectRevisionQueryKey;
 
@@ -99,6 +112,23 @@ function ProjectUploadButton({ onUpload }: Readonly<{ onUpload: (file: File) => 
   return <><Button type="button" variant="ghost" size="icon-sm" aria-label={label} onClick={() => input.current?.click()}><Upload aria-hidden="true" /></Button><Input ref={input} className="sr-only" type="file" tabIndex={-1} aria-label={label} onChange={(event) => { const file = event.target.files?.[0]; if (file) onUpload(file); event.target.value = ""; }} /></>;
 }
 
+/** Copies the exact commit while the row shows only its short form. */
+function CopyCommitButton({ commit }: Readonly<{ commit: string }>) {
+  const { t } = useTranslation();
+  const [copied, setCopied] = useState(false);
+  const reset = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(reset.current), []);
+  const Icon = copied ? Check : Copy;
+  return <Button
+    type="button"
+    variant="ghost"
+    size="icon-xs"
+    aria-label={copied ? t("playbooks.gitSource.commitCopied", { defaultValue: "Commit copied" }) : t("playbooks.gitSource.copyCommit", { defaultValue: "Copy full commit" })}
+    title={commit}
+    onClick={() => { void writeBrowserClipboardText(commit).then(() => { setCopied(true); window.clearTimeout(reset.current); reset.current = window.setTimeout(() => setCopied(false), 1200); }, () => undefined); }}
+  ><Icon aria-hidden="true" /></Button>;
+}
+
 function FileTreeNode({
   node,
   selectedFileId,
@@ -118,12 +148,13 @@ function FileTreeNode({
 }>) {
   const [open, setOpen] = useState(true);
   const { t } = useTranslation();
-  const actions = editable ? <DropdownMenu><DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" aria-label={t("playbooks.page.projects.workspace.treeActions", { defaultValue: "Actions for {{path}}", path: node.path })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{node.kind === "folder" && <DropdownMenuItem onSelect={() => onAddToFolder(node.path)}>{t("playbooks.page.projects.workspace.addToFolder", { defaultValue: "Add file to {{path}}", path: node.path })}</DropdownMenuItem>}<DropdownMenuItem onSelect={() => onRename(node.path)}>{t("playbooks.page.projects.workspace.rename", { defaultValue: "Rename" })}</DropdownMenuItem><DropdownMenuItem variant="destructive" onSelect={() => onDelete(node.path)}>{t("delete")}</DropdownMenuItem></DropdownMenuContent></DropdownMenu> : null;
+  const actions = editable ? <DropdownMenu><DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon-sm" aria-label={t("playbooks.page.projects.workspace.treeActions", { defaultValue: "Actions for {{path}}", path: node.path })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger><DropdownMenuContent align="end">{node.kind === "folder" && <DropdownMenuItem onSelect={() => onAddToFolder(node.path)}>{t("playbooks.page.projects.workspace.addToFolder", { defaultValue: "Add file to {{path}}", path: node.path })}</DropdownMenuItem>}<DropdownMenuItem onSelect={() => onRename(node.path)}>{t("playbooks.page.projects.workspace.rename", { defaultValue: "Rename" })}</DropdownMenuItem><DropdownMenuItem data-variant="destructive" onSelect={() => onDelete(node.path)}>{t("delete")}</DropdownMenuItem></DropdownMenuContent></DropdownMenu> : null;
   if (node.kind === "folder") {
     return (
       <li>
         <div className="flex items-center"><button
           type="button"
+          aria-label={node.path}
           aria-expanded={open}
           className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm text-muted-foreground hover:bg-accent/40"
           onClick={() => setOpen((prev) => !prev)}
@@ -159,6 +190,7 @@ function FileTreeNode({
     <li>
       <div className="flex items-center"><button
         type="button"
+        aria-label={node.path}
         aria-current={node.fileId === selectedFileId ? "true" : undefined}
         className={cn(
           "flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-accent/40",
@@ -177,13 +209,15 @@ function ProjectFilesEditor({
   project,
   initialFiles,
   revision,
+  returnHref,
 }: Readonly<{
   project: Project;
   initialFiles: ProjectFileDraft[];
   revision: ProjectRevision | null;
+  returnHref: string;
 }>) {
-  const { t } = useTranslation();
-  const { can } = usePermissions();
+  const { t, i18n } = useTranslation();
+  const { can, scopeKey } = usePermissions();
   const navigate = useNavigate();
   const location = useLocation();
   const queryClient = useQueryClient();
@@ -192,6 +226,15 @@ function ProjectFilesEditor({
   const [draft, setDraft] = useState<ProjectFileDraft[]>(() => initialFiles);
   const [selectedId, setSelectedId] = useState<string | null>(initialFiles[0]?.id ?? null);
   const [openIds, setOpenIds] = useState<string[]>(() => initialFiles[0] ? [initialFiles[0].id] : []);
+  const tabNodes = useRef(new Map<string, HTMLButtonElement>());
+  const tabFallback = useRef<HTMLDivElement>(null);
+  const fileActions = useRef<HTMLButtonElement>(null);
+  const restoreTabFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreTabFocus.current) return;
+    restoreTabFocus.current = false;
+    (selectedId ? tabNodes.current.get(selectedId) : tabFallback.current)?.focus();
+  }, [openIds, selectedId]);
   const [treeOpen, setTreeOpen] = useState(false);
   const [folders, setFolders] = useState<string[]>([]);
   const [treeError, setTreeError] = useState("");
@@ -205,21 +248,148 @@ function ProjectFilesEditor({
   const settingsFieldId = useId();
   const authOptions = useProjectAuthOptions();
   const [environmentId, setEnvironmentId] = useState("");
+  const [environmentChooserOpen, setEnvironmentChooserOpen] = useState(false);
+  const [selectedRunner, setSelectedRunner] = useState<SiteRunnerSelection | null>(null);
   const [actionError, setActionError] = useState("");
-  const environments = useQuery({ queryKey: ["playbooks", "execution-environments"], queryFn: () => listExecutionEnvironments({ limit: 100, offset: 0 }), enabled: project.source.kind === "git" && can("READ", "PLAYBOOK_EXECUTION_ENVIRONMENT") });
-  const settingsMutation = useMutation({ mutationFn: (submitted: ProjectForm) => updateProject(project.id, { name: submitted.name.trim(), description: submitted.description.trim() || null, source: projectSource(submitted) }), onSuccess: (updated, submitted) => { queryClient.setQueryData(["playbooks", "project", project.id], updated); void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] }); if (!projectSettingsApplied(submitted, updated)) { setActionError(t("playbooks.page.projects.workspace.settingsNotApplied", { defaultValue: "Some project settings were not applied. Your changes are preserved." })); return; } setSettings((current) => current === submitted ? projectFormFromProject(updated) : current); if ((updated.current_revision_id ?? null) !== baseRevision) { setBaseRevision(updated.current_revision_id ?? null); setBaseline([]); setDraft([]); setSelectedId(null); setOpenIds([]); setFolders([]); setSaveError(null); } setActionError(""); }, onError: () => setActionError(t("playbooks.page.projects.workspace.settingsFailed", { defaultValue: "Could not update project settings." })) });
+  const gitSource = project.source.kind === "git" ? project.source : null;
+  const activeSection = PROJECT_WORKSPACE_SECTIONS.find(({ section }) => location.pathname.endsWith(`/${section}`))?.section ?? "files";
+  const sourceSection = activeSection === "source";
+  const sectionNavigation = {
+    replace: true,
+    preventScrollReset: true,
+    state: isPlaybookReturnEntry(location.state, returnHref) ? playbookReturnEntryState(returnHref) : undefined,
+  };
+  const usesHttpsCredential = gitSource?.auth.kind === "https_basic" || gitSource?.auth.kind === "https_bearer";
+  const canDelegateReference = usesHttpsCredential && can("EXECUTE", "SECRET_VARIABLE") && can("DELEGATE_CREDENTIALS", "SECRET_VARIABLE");
+  const canSyncProject = gitSource !== null && can("UPDATE", "PLAYBOOK_PROJECT") && can("EXECUTE_NATIVE", "PLAYBOOK_PROJECT") &&
+    can("READ", "PLAYBOOK_EXECUTION_ENVIRONMENT");
+  const checkSourceAuthority = sourceSection && canSyncProject && usesHttpsCredential && !canDelegateReference;
+  const sourceAuthority = useQuery({
+    queryKey: ["playbooks", "project", project.id, "source-authority", scopeKey, project.updated_at],
+    queryFn: ({ signal }) => getProjectSourceAuthority(project.id, signal),
+    enabled: checkSourceAuthority,
+    retry: false,
+  });
+  const projectOwnedCredential = checkSourceAuthority && !sourceAuthority.isError && sourceAuthority.data?.credential_provisioned === true;
+  const canUseGitCredential = gitSource?.auth.kind === "anonymous" || (gitSource?.auth.kind === "ssh_record"
+    ? can("DELEGATE_CREDENTIALS", "CONFIG_CONTEXT")
+    : projectOwnedCredential || canDelegateReference);
+  const canFetchRevision = canSyncProject && canUseGitCredential;
+  const canChooseSiteRunner = sourceSection && canFetchRevision && can("EXECUTE_NATIVE", "SITE_RUNNER");
+  const runnerChoices = useSelectableSiteRunners(canChooseSiteRunner);
+  const showSiteRunner = selectedRunner !== null ||
+    (canChooseSiteRunner && (runnerChoices.isError || (runnerChoices.data?.length ?? 0) > 0));
+  const canUseRunner = selectedRunner === null ||
+    (canChooseSiteRunner && !runnerChoices.isFetching && !runnerChoices.isError &&
+      runnerChoices.data?.some(runner => runner.runner_id === selectedRunner.runner_id &&
+        runner.generation === selectedRunner.generation) === true);
+  const sourceAuthorityUnavailable = checkSourceAuthority && sourceAuthority.isError
+    && !(sourceAuthority.error instanceof ApiError && sourceAuthority.error.status === 403);
+  const defaultEnvironment = useDefaultExecutionEnvironment(sourceSection && canFetchRevision && environmentId === "");
+  const environmentAbsent = environmentId === "" && defaultEnvironment.isError;
+  const showEnvironmentChooser = environmentChooserOpen || environmentAbsent;
+  const environments = useQuery({ queryKey: ["playbooks", "execution-environments"], queryFn: () => listExecutionEnvironments({ limit: 100, offset: 0 }), enabled: sourceSection && canFetchRevision && showEnvironmentChooser });
+  const enabledEnvironments = (environments.data?.items ?? []).filter(env => env.enabled);
+  const chosenEnvironment = environmentId ? enabledEnvironments.find(env => env.id === environmentId) ?? null : null;
+  const serverEnvironment = environmentId === "" && defaultEnvironment.data
+    ? { id: defaultEnvironment.data.id, name: defaultEnvironment.data.name } : null;
+  const effectiveEnvironment = chosenEnvironment ?? serverEnvironment;
+  const effectiveEnvironmentId = effectiveEnvironment?.id ?? "";
+  const usingServerDefault = environmentId === "" && serverEnvironment !== null;
+  const canUseEnvironment = effectiveEnvironment !== null && !defaultEnvironment.isPending && !environments.isFetching;
+  const verifiedRevision = can("READ", "PLAYBOOK_PROJECT_REVISION") && revision?.project_id === project.id && revision.revision_id === baseRevision
+    ? revision : null;
+  const entrypoints = useMemo(() => sourceSection && gitSource && verifiedRevision
+    ? playbookEntrypoints(verifiedRevision.entries) : [], [sourceSection, gitSource, verifiedRevision]);
+  const settingsDestinationChanged = gitSource !== null && settings.sourceKind === "git" && settings.url.trim() !== gitSource.url;
+  const settingsUsesHttpsCredential = settings.sourceKind === "git" && (settings.authKind === "https_basic" || settings.authKind === "https_bearer");
+  const settingsNeedsReplacement = settingsDestinationChanged && settingsUsesHttpsCredential && !settings.newCredentialValue.trim();
+  const settingsMutation = useMutation({
+    mutationFn: (submitted: ProjectForm) => {
+      const newCredential = newProjectCredential(submitted);
+      return updateProject(project.id, {
+        name: submitted.name.trim(),
+        description: submitted.description.trim() || null,
+        source: projectUpdateSource(submitted),
+        ...(newCredential && { new_credential: newCredential }),
+      });
+    },
+    onSuccess: (updated, submitted) => {
+      queryClient.setQueryData(["playbooks", "project", project.id], updated);
+      void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] });
+      if (!projectSettingsApplied(submitted, updated)) {
+        setSettings((current) => current === submitted ? { ...current, newCredentialValue: "" } : current);
+        setActionError(t("playbooks.page.projects.workspace.settingsNotApplied", { defaultValue: "Some project settings were not applied. Your changes are preserved." }));
+        return;
+      }
+      setSettings((current) => current === submitted ? projectFormFromProject(updated) : current);
+      if ((updated.current_revision_id ?? null) !== baseRevision) {
+        setBaseRevision(updated.current_revision_id ?? null);
+        setBaseline([]);
+        setDraft([]);
+        setSelectedId(null);
+        setOpenIds([]);
+        setFolders([]);
+        setSaveError(null);
+      }
+      setActionError("");
+    },
+    onError: (_, submitted) => {
+      setActionError(t("playbooks.page.projects.workspace.settingsFailed", { defaultValue: "Could not update project settings." }));
+      setSettings((current) => current === submitted ? { ...current, newCredentialValue: "" } : current);
+    },
+  });
   /** Names the acquisition failure the operator can fix; the captured revision stays untouched. */
   const describeSyncFailure = (error: unknown) => {
     if (error instanceof ApiError) {
+      if (error.status === 502 && error.reasonCode === "endpoint_runner_unavailable") {
+        return t("playbooks.page.projects.workspace.syncRunnerUnavailable");
+      }
+      if (error.status === 400 && error.reasonCode === "endpoint_runner_disabled") {
+        return t("playbooks.page.projects.workspace.syncRunnerDisabled");
+      }
+      if (error.reasonCode === "acquisition_image_unavailable") return t("playbooks.gitSource.imageUnavailable");
+      if (error.reasonCode === "acquisition_revision_rejected") return t("playbooks.gitSource.revisionRejected");
+      if (error.status === 403) return t("playbooks.gitSource.fetchForbidden");
+      if (error.status === 409) return t("playbooks.gitSource.conflict");
       if (error.reasonCode === "authentication_failed") return t("playbooks.page.projects.workspace.syncAuthFailed", { defaultValue: "Git rejected the credentials. Check the login, token or key." });
-      if (error.reasonCode === "host_key_rejected") return t("playbooks.page.projects.workspace.syncHostKeyRejected", { defaultValue: "Git rejected the host key. Check the known host keys." });
-      if (error.reasonCode === "reference_not_found") return t("playbooks.page.projects.workspace.syncReferenceNotFound", { defaultValue: "The branch or commit was not found in the repository." });
+      if (error.reasonCode === "host_key_rejected") return t("playbooks.page.projects.workspace.syncHostKeyRejected");
+      if (error.reasonCode === "reference_not_found") return t("playbooks.page.projects.workspace.syncReferenceNotFound", { defaultValue: "Check the branch, tag or commit: it is invalid or was not found." });
+      if (error.reasonCode === "transport_unavailable") return t("playbooks.page.projects.workspace.syncTransportUnavailable");
+      if (error.reasonCode === "unsupported_repository_tree") return t("playbooks.page.projects.workspace.syncUnsupportedTree");
+      if (error.reasonCode === "snapshot_limit_exceeded") return t("playbooks.page.projects.workspace.syncSnapshotLimit");
     }
     return t("playbooks.page.projects.workspace.syncFailed", { defaultValue: "Sync failed. Reload the project before retrying if it changed." });
   };
-  const sync = useMutation({ mutationFn: () => syncProject(project.id, { base_revision_id: baseRevision, execution_environment_id: environmentId }), onSuccess: (result) => { const files = filesToDraft(result.entries); setBaseRevision(result.revision_id); setBaseline(files); setDraft(files); setSelectedId(files[0]?.id ?? null); setOpenIds(files[0] ? [files[0].id] : []); setActionError(""); queryClient.setQueryData(FILES_QUERY_KEY(project.id, result.revision_id), result); queryClient.setQueryData(["playbooks", "project", project.id], { ...project, current_revision_id: result.revision_id }); void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] }); }, onError: (error) => setActionError(describeSyncFailure(error)) });
+  const sync = useMutation({
+    retry: false,
+    mutationFn: (runner: SiteRunnerSelection | null) => syncProject(project.id, {
+      base_revision_id: baseRevision,
+      execution_environment_id: effectiveEnvironmentId,
+      ...(runner && { outbound_runner: runner }),
+    }),
+    onSuccess: (result) => {
+      const files = filesToDraft(result.entries);
+      setBaseRevision(result.revision_id);
+      setBaseline(files);
+      setDraft(files);
+      setSelectedId(files[0]?.id ?? null);
+      setOpenIds(files[0] ? [files[0].id] : []);
+      setActionError("");
+      queryClient.setQueryData(FILES_QUERY_KEY(project.id, result.revision_id), result);
+      queryClient.setQueryData(["playbooks", "project", project.id], { ...project, current_revision_id: result.revision_id });
+      void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["playbooks", "catalog"] });
+    },
+    onError: (error, runner) => {
+      if (runner && error instanceof ApiError && [401, 403, 404, 409].includes(error.status)) {
+        void runnerChoices.refetch();
+      }
+    },
+  });
   const fork = useMutation({ mutationFn: (name: string) => forkProject(project.id, { revision_id: baseRevision!, name }), onSuccess: (result) => { void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] }); void navigate(projectSectionHref(result.id, "files")); }, onError: () => setActionError(t("playbooks.page.projects.workspace.forkFailed", { defaultValue: "Could not fork this revision." })) });
   const save = useMutation({
+    retry: false,
     mutationFn: ({ submitted, base }: { submitted: ProjectFileDraft[]; base: string }) => changeProjectRevision(project.id, { base_revision_id: base, changes: revisionChanges(baseline, submitted) }),
     onSuccess: (result, { submitted }) => {
       const saved = filesToDraft(result.entries).map((file) => ({ ...file, id: submitted.find((item) => item.path === file.path)?.id ?? file.id }));
@@ -231,6 +401,7 @@ function ProjectFilesEditor({
       queryClient.setQueryData(FILES_QUERY_KEY(project.id, result.revision_id), result);
       queryClient.setQueryData(["playbooks", "project", project.id], { ...project, current_revision_id: result.revision_id });
       void queryClient.invalidateQueries({ queryKey: ["playbooks", "projects"] });
+      void queryClient.invalidateQueries({ queryKey: ["playbooks", "catalog"] });
     },
     onError: setSaveError,
   });
@@ -252,15 +423,25 @@ function ProjectFilesEditor({
     onError: setSaveError,
   });
   const isManual = project.source.kind === "editable";
-  const editable = isManual && can("UPDATE", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT_REVISION") && !save.isPending && !reload.isPending;
+  const canEditFiles = isManual && can("UPDATE", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT_REVISION");
+  const editable = canEditFiles && !save.isPending && !reload.isPending;
   const dirty = isManual && (!filesEqual(draft, baseline) || folders.length > 0);
-  const { allowExit, confirmExit, discardDialog } = useUnsavedChangesGuard(dirty);
+  const { allowExit, confirmExit, discardDialog } = useUnsavedChangesGuard(dirty, save.isPending);
   const issue = draftIssue(draft);
   const selected = draft.find((file) => file.id === selectedId) ?? null;
+  const saveStatus = saveError instanceof ApiError ? saveError.status : null;
+  const canCreateJob = can("CREATE", "PLAYBOOK_JOB_TEMPLATE");
+  const canForkProject = baseRevision !== null && can("READ", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_PROJECT_REVISION");
+  const savedPlaybookHref = isManual && canCreateJob && !dirty && verifiedRevision && selected &&
+    selected.symlinkTarget === undefined && selected.bytes === undefined &&
+    isPlaybookFilePath(selected.path) && isPlaybookDocument(selected.content)
+    ? jobTemplateEditorNewForProjectHref(project.id, {
+      revisionId: verifiedRevision.revision_id,
+      entrypoint: selected.path,
+      returnHref: location.pathname + location.search,
+    }) : null;
 
-  const back = () => {
-    void navigate(PLAYBOOK_TAB_ROUTES.projects);
-  };
+  const back = usePlaybookReturnBack(returnHref);
 
   const selectFile = (id: string) => {
     setSelectedId(id);
@@ -355,6 +536,7 @@ function ProjectFilesEditor({
   };
   const closeTab = (id: string) => {
     const remaining = openIds.filter((item) => item !== id);
+    restoreTabFocus.current = true;
     setOpenIds(remaining);
     if (selectedId === id) setSelectedId(remaining.at(-1) ?? null);
   };
@@ -380,58 +562,160 @@ function ProjectFilesEditor({
   const guardedBack = () => { if (dirty && !allowExit.current) confirmExit(back); else back(); };
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col gap-2 overflow-hidden">
-      <PageChrome title={project.name} description={`${project.source.kind === "git" ? project.source.url : project.source.kind} · ${baseRevision || t("playbooks.page.projects.noRevision", { defaultValue: "No revision" })}`} actions={<Button type="button" variant="ghost" size="sm" onClick={guardedBack}><ArrowLeft aria-hidden="true" />{t("back")}</Button>} />
+      <PageChrome title={project.name} description={sourceSection ? undefined : gitSource?.url ?? t(`playbooks.catalog.source.${project.source.kind}`)} actions={<Button type="button" variant="ghost" size="sm" disabled={save.isPending} onClick={guardedBack}><ArrowLeft aria-hidden="true" />{t("back")}</Button>} />
       {discardDialog}
       {entry ? <ProjectFilesEntryDialog request={entry} onSubmit={submitEntry} onOpenChange={(open) => { if (!open) setEntry(null); }} /> : null}
-      <AlertDialog open={deletePath !== null} onOpenChange={(open) => { if (!open) setDeletePath(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.deleteTitle", { defaultValue: "Delete project files?" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.confirmDelete", { defaultValue: "Delete {{path}} and everything inside it?", path: deletePath ?? "" })}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => { if (deletePath) onDelete(deletePath); }}>{t("delete")}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
-      <AlertDialog open={reloadConfirm} onOpenChange={setReloadConfirm}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.discardReload", { defaultValue: "Discard your draft and reload the current revision?" })}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => reload.mutate()}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
-      <SectionLinks label={t("playbooks.page.projects.title")} activeValue={location.pathname.split("/").at(-1) || "files"} items={PROJECT_WORKSPACE_SECTIONS.map((definition) => ({ value: definition.section, label: t(definition.labelKey, { defaultValue: definition.section }), to: projectSectionHref(project.id, definition.section) }))} />
+      <AlertDialog open={deletePath !== null} onOpenChange={(open) => { if (!open) setDeletePath(null); }}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.deleteTitle", { defaultValue: "Delete project files?" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.confirmDelete", { defaultValue: "Delete {{path}} and everything inside it?", path: deletePath ?? "" })}</AlertDialogDescription></AlertDialogHeader><DialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => { if (deletePath) onDelete(deletePath); }}>{t("delete")}</AlertDialogAction></DialogFooter></AlertDialogContent></AlertDialog>
+      <AlertDialog open={reloadConfirm} onOpenChange={setReloadConfirm}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogTitle><AlertDialogDescription>{t("playbooks.page.projects.workspace.discardReload", { defaultValue: "Discard your draft and reload the current revision?" })}</AlertDialogDescription></AlertDialogHeader><DialogFooter><AlertDialogCancel>{t("cancel")}</AlertDialogCancel><AlertDialogAction onClick={() => reload.mutate()}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</AlertDialogAction></DialogFooter></AlertDialogContent></AlertDialog>
+      <SectionLinks label={t("playbooks.page.projects.title")} activeValue={activeSection} linkOptions={sectionNavigation}
+        items={PROJECT_WORKSPACE_SECTIONS.map(({ section, labelKey }) => {
+          const href = projectSectionHref(project.id, section);
+          return { value: section, label: t(labelKey), to: returnHref === PLAYBOOK_TAB_ROUTES.projects ? href : withPlaybookReturn(href, returnHref) };
+        })} />
       {actionError && <div role="alert" className="flex items-center gap-2 text-destructive">{actionError}<Button variant="outline" onClick={() => setReloadConfirm(true)}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</Button></div>}
-      {location.pathname.endsWith("/jobs") ? <div className="flex flex-col gap-3"><Button asChild variant="outline"><Link to={`/playbooks/jobs/new?project_id=${encodeURIComponent(project.id)}`}>{t("playbooks.page.projects.workspace.createJob", { defaultValue: "Create job" })}</Link></Button></div> : location.pathname.endsWith("/source") ? <div className="flex flex-col items-start gap-3">
-        <p>{project.source.kind === "git" ? `${project.source.url} · ${project.source.reference}` : t("playbooks.page.projects.manualSource")}</p><p>{baseRevision ?? t("playbooks.page.projects.noRevision", { defaultValue: "No revision" })}</p>
+      {activeSection === "jobs" ? canCreateJob && <ActionGroup><Button asChild variant="outline"><Link to={jobTemplateEditorNewForProjectHref(project.id)}>{t("playbooks.page.projects.workspace.createJob")}</Link></Button></ActionGroup> : sourceSection ? <div className="flex min-w-0 flex-col items-start gap-3">
+        {gitSource ? <>
+          <p className="min-w-0 [overflow-wrap:anywhere]">{gitSource.url} · {gitSource.reference}</p>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+            {verifiedRevision?.source_commit_oid && <>
+              <span className="text-muted-foreground">{t("playbooks.gitSource.commit")}</span>
+               <code className="font-mono" title={verifiedRevision.source_commit_oid}>{shortGitCommit(verifiedRevision.source_commit_oid)}</code>
+              <CopyCommitButton commit={verifiedRevision.source_commit_oid} />
+              <span className="text-muted-foreground">{t("playbooks.gitSource.lastSync")}</span>
+              <time dateTime={verifiedRevision.created_at}>{formatDateTime(verifiedRevision.created_at, i18n.language)}</time>
+            </>}
+          </div>
+          {!baseRevision && <p className="text-sm text-muted-foreground">{t("playbooks.page.projects.noRevision")}</p>}
+        </> : <p className="text-sm text-muted-foreground">{t("playbooks.page.projects.manualSource")}</p>}
         {IS_DEMO && <p role="note">{t("playbooks.page.projects.workspace.syntheticSourceNotice", { defaultValue: "Demo only: sync and fork use synthetic content and do not contact Git." })}</p>}
-        {project.source.kind === "git" && can("UPDATE", "PLAYBOOK_PROJECT") && can("EXECUTE_NATIVE", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_EXECUTION_ENVIRONMENT") && (project.source.auth.kind === "anonymous" || can("EXECUTE", "SECRET_VARIABLE") && can("DELEGATE_CREDENTIALS", "SECRET_VARIABLE")) && <><FormSelect label={t("playbooks.page.fields.executionEnvironment")} value={environmentId} onValueChange={setEnvironmentId} options={(environments.data?.items ?? []).filter((env) => env.enabled).map((env) => ({ value: env.id, label: env.name }))} /><Button disabled={!environmentId || sync.isPending} onClick={() => sync.mutate()}>{t("playbooks.page.projects.workspace.sync", { defaultValue: "Sync" })}</Button></>}
-        {baseRevision && can("READ", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_PROJECT_REVISION") && <Button disabled={fork.isPending} onClick={() => setEntry({ kind: "fork", value: "" })}>{t("playbooks.page.projects.workspace.fork", { defaultValue: "Fork revision" })}</Button>}
-      </div> : location.pathname.endsWith("/settings") ? <fieldset disabled={builtinReadOnly || !can("UPDATE", "PLAYBOOK_PROJECT")} className="grid max-w-xl gap-3">
+        {gitSource && (canFetchRevision ? (
+          <div className="flex w-full max-w-xl flex-col gap-2">
+            {showSiteRunner && <SiteRunnerField
+              value={selectedRunner}
+              enabled={canChooseSiteRunner}
+              disabled={sync.isPending}
+              hint={t("playbooks.gitSource.siteRunnerHint")}
+              onChange={(runner) => {
+                setSelectedRunner(runner && { runner_id: runner.runner_id, generation: runner.generation });
+                sync.reset();
+              }}
+            />}
+            {environmentAbsent && <p role="status" className="text-sm text-status-warning">
+              {t("playbooks.managedLaunch.environmentAbsent")}
+            </p>}
+            {showEnvironmentChooser
+              ? environments.isError ? <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-status-warning">
+                {t("playbooks.gitSource.environmentLoadFailed")}<Button variant="outline" onClick={() => void environments.refetch()}>{t("retry")}</Button>
+              </div> : environments.isPending ? <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p>
+                : enabledEnvironments.length === 0 ? <p role="status" className="text-sm text-muted-foreground">{t("playbooks.gitSource.environmentEmpty")}</p>
+                  : <div className="min-w-0 flex-1 basis-56 max-sm:basis-full">
+                    <FormSelect label={t("playbooks.page.fields.executionEnvironment")} value={chosenEnvironment?.id ?? ""}
+                      onValueChange={setEnvironmentId} disabled={sync.isPending} options={enabledEnvironments.map(env => ({ value: env.id, label: env.name }))} />
+                  </div>
+              : <div className="flex flex-wrap items-center gap-2">
+                {effectiveEnvironment ? <>
+                  <span className="text-sm text-foreground">{effectiveEnvironment.name}</span>
+                  {usingServerDefault && <span className="text-xs text-muted-foreground">{t("playbooks.managedLaunch.environmentDefault")}</span>}
+                  <Button type="button" variant="outline" size="sm" disabled={sync.isPending}
+                    onClick={() => setEnvironmentChooserOpen(true)}>{t("playbooks.managedLaunch.environmentChoose")}</Button>
+                </> : <p role="status" className="text-sm text-muted-foreground">{t("playbooks.managedLaunch.environmentLoading")}</p>}
+              </div>}
+          </div>
+        ) : checkSourceAuthority && sourceAuthority.isPending
+          ? <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p>
+          : sourceAuthorityUnavailable
+            ? <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-status-warning">
+              {t("playbooks.gitSource.credentialAuthorityFailed")}
+              <Button variant="outline" onClick={() => void sourceAuthority.refetch()}>{t("retry")}</Button>
+            </div>
+            : <p className="text-sm text-muted-foreground">{t("playbooks.gitSource.fetchForbidden")}</p>)}
+        {gitSource && sync.isError && <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+          {describeSyncFailure(sync.error)}
+          {sync.error instanceof ApiError && sync.error.status === 409 && sync.error.reasonCode !== "acquisition_revision_rejected" && <Button variant="outline" disabled={reload.isPending} onClick={() => { sync.reset(); reload.mutate(); }}>{t("refresh")}</Button>}
+        </div>}
+        {verifiedRevision?.source_commit_oid && entrypoints.length === 0 && <p className="text-sm text-muted-foreground">{t("playbooks.gitSource.noEntrypoint")}</p>}
+        <div className="flex flex-wrap items-center gap-2">
+          {verifiedRevision?.source_commit_oid && entrypoints.length > 0 && canCreateJob
+            ? <Button asChild><Link to={jobTemplateEditorNewForProjectHref(project.id, {
+              revisionId: verifiedRevision.revision_id, environmentId: canUseEnvironment ? effectiveEnvironmentId : "", returnHref: location.pathname + location.search,
+            })}>{t("playbooks.gitSource.chooseEntrypoint")}</Link></Button>
+            : gitSource && canFetchRevision && <Button type="button" disabled={!canUseEnvironment || !canUseRunner || sync.isPending} onClick={() => sync.mutate(selectedRunner)}>
+              {t(sync.isPending ? "playbooks.gitSource.fetchingRevision" : "playbooks.gitSource.fetchRevision")}
+            </Button>}
+          {verifiedRevision?.source_commit_oid && entrypoints.length > 0 && canCreateJob && canFetchRevision && <Button type="button" variant="outline" disabled={!canUseEnvironment || !canUseRunner || sync.isPending} onClick={() => sync.mutate(selectedRunner)}>
+            {t(sync.isPending ? "playbooks.gitSource.fetchingRevision" : "playbooks.gitSource.fetchRevision")}
+          </Button>}
+          {canForkProject && <Button variant="outline" disabled={fork.isPending} onClick={() => setEntry({ kind: "fork", value: "" })}>{t("playbooks.page.projects.workspace.fork", { defaultValue: "Fork revision" })}</Button>}
+        </div>
+      </div> : activeSection === "settings" ? <fieldset disabled={builtinReadOnly || !can("UPDATE", "PLAYBOOK_PROJECT")} className="grid max-w-xl gap-3">
         {builtinReadOnly && <p className="text-xs text-muted-foreground">{t("playbooks.page.projects.workspace.builtinReadOnly", { defaultValue: "This is the built-in catalog project. Its source, files and job definitions are product-owned; configure targets and the execution environment on a job instead." })}</p>}
         <FormField label={t("name")} htmlFor={`${settingsFieldId}-name`}><Input id={`${settingsFieldId}-name`} value={settings.name} onChange={(e) => setSettings((p) => ({ ...p, name: e.target.value }))} /></FormField>
         <FormField label={t("playbooks.page.fields.description")} htmlFor={`${settingsFieldId}-description`}><Input id={`${settingsFieldId}-description`} value={settings.description} onChange={(e) => setSettings((p) => ({ ...p, description: e.target.value }))} /></FormField>
         {settings.sourceKind === "git" && <>
-          <FormField label={t("playbooks.page.projects.scmUrl")} htmlFor={`${settingsFieldId}-scm-url`}><Input id={`${settingsFieldId}-scm-url`} value={settings.url} onChange={(e) => setSettings((p) => ({ ...p, url: e.target.value }))} /></FormField>
+          <FormField label={t("playbooks.page.projects.scmUrl")} htmlFor={`${settingsFieldId}-scm-url`} error={settingsNeedsReplacement ? t("playbooks.page.projects.workspace.destinationChangeRequiresToken", { defaultValue: "A host or repository change requires a new access token." }) : undefined}><Input id={`${settingsFieldId}-scm-url`} value={settings.url} onChange={(e) => setSettings((p) => ({ ...p, url: e.target.value }))} /></FormField>
           <FormField label={t("playbooks.page.projects.ref")} htmlFor={`${settingsFieldId}-ref`}><Input id={`${settingsFieldId}-ref`} value={settings.reference} onChange={(e) => setSettings((p) => ({ ...p, reference: e.target.value }))} /></FormField>
-          <ProjectAuthFields form={settings} onChange={setSettings} options={authOptions} disabled={!can("UPDATE", "PLAYBOOK_PROJECT")} />
+          <ProjectAuthFields form={settings} onChange={setSettings} options={authOptions} disabled={!can("UPDATE", "PLAYBOOK_PROJECT")} credentialMode="edit" />
         </>}
-        {!builtinReadOnly && can("UPDATE", "PLAYBOOK_PROJECT") && <Button disabled={settingsMutation.isPending || !validProjectForm(settings)} onClick={() => settingsMutation.mutate(settings)}>{t("save")}</Button>}
+        {!builtinReadOnly && can("UPDATE", "PLAYBOOK_PROJECT") && <Button disabled={settingsMutation.isPending || !validProjectForm(settings) || settingsNeedsReplacement} onClick={() => settingsMutation.mutate(settings)}>{t("save")}</Button>}
       </fieldset> : <>
-      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <ActionGroup className="text-xs text-muted-foreground">
         <Sheet open={treeOpen} onOpenChange={setTreeOpen}>
           <SheetTrigger asChild><Button variant="outline" size="sm" className="md:hidden">{t("playbooks.page.projects.workspace.browseFiles", { defaultValue: "Browse files" })}</Button></SheetTrigger>
-          <SheetContent side="left" className="flex flex-col gap-2 overflow-hidden"><SheetTitle>{t("playbooks.page.projects.workspace.files", { defaultValue: "Files" })}</SheetTitle>{treeToolbar}{treeError && <p role="alert" className="text-sm text-destructive">{treeError}</p>}<ul className="min-h-0 flex-1 overflow-y-auto">{treeNodes}</ul></SheetContent>
+          <SheetContent side="left" className="flex w-full flex-col gap-2" aria-describedby={undefined}>
+            <DialogHeader><SheetTitle>{t("playbooks.page.projects.workspace.files", { defaultValue: "Files" })}</SheetTitle></DialogHeader>
+            {treeToolbar}
+            {treeError && <p role="alert" className="text-sm text-destructive">{treeError}</p>}
+            <ul>{treeNodes}</ul>
+          </SheetContent>
         </Sheet>
-        {isManual && can("UPDATE", "PLAYBOOK_PROJECT") && can("CREATE", "PLAYBOOK_PROJECT_REVISION") ? <Button type="button" size="sm" disabled={!editable || !dirty || !!issue || !baseRevision || revisionChanges(baseline, draft).length === 0 || saveError instanceof ApiError && saveError.status === 409} onClick={() => { if (baseRevision) save.mutate({ submitted: draft, base: baseRevision }); }}>{t("save")}</Button> : <span role="status">{t("playbooks.page.projects.workspace.readOnly", { defaultValue: "Read only" })}</span>}
-      </div>
-      {saveError != null && <div role="alert" className="flex flex-wrap items-center gap-2 text-destructive"><span>{saveError instanceof ApiError && saveError.status === 409 ? t("playbooks.page.projects.workspace.conflict", { defaultValue: "The project changed on the server. Your draft is preserved." }) : t("playbooks.page.projects.workspace.saveFailed", { defaultValue: "Could not save. Your draft is preserved." })}</span><Button type="button" variant="outline" disabled={reload.isPending} onClick={() => setReloadConfirm(true)}>{t("playbooks.page.projects.workspace.reloadDiscard", { defaultValue: "Discard and reload" })}</Button></div>}
+        {canEditFiles ? <Button type="button" size="sm" disabled={!editable || !dirty || !!issue || !baseRevision || revisionChanges(baseline, draft).length === 0 || saveStatus === 409} onClick={() => { if (baseRevision) save.mutate({ submitted: draft, base: baseRevision }); }}>{t(save.isPending ? "saving" : "save")}</Button> : <span role="status">{t("playbooks.page.projects.workspace.readOnly")}</span>}
+        {savedPlaybookHref && <Button asChild variant="outline" size="sm"><Link to={savedPlaybookHref}>{t("playbooks.page.projects.workspace.createJob")}</Link></Button>}
+      </ActionGroup>
+      {saveError != null && <ActionGroup role="alert" className="text-sm text-destructive">
+        <span>{t(saveStatus === 409 ? "playbooks.page.projects.workspace.conflict"
+          : saveStatus === 403 ? "playbooks.author.saveForbidden" : "playbooks.page.projects.workspace.saveFailed")}</span>
+        {saveStatus === 409 && <Button type="button" variant="outline" disabled={reload.isPending} onClick={() => setReloadConfirm(true)}>{t("playbooks.page.projects.workspace.reloadDiscard")}</Button>}
+      </ActionGroup>}
       {treeError && !treeOpen && <p role="alert" className="text-sm text-destructive">{treeError}</p>}
       <div className="flex min-h-0 min-w-0 flex-1 gap-2 overflow-hidden">
         <aside className="hidden min-h-0 w-60 shrink-0 flex-col gap-2 border-r border-border pr-2 md:flex" aria-label={t("playbooks.page.projects.workspace.files", { defaultValue: "Files" })}>
           {treeToolbar}
           <ul className="min-h-0 flex-1 overflow-y-auto">{treeNodes}</ul>
         </aside>
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-1">
-          <div className="flex min-w-0 gap-1 overflow-x-auto" aria-label={t("playbooks.page.projects.workspace.openFiles", { defaultValue: "Open files" })}>{openIds.map((id) => { const file = draft.find((item) => item.id === id); return file ? <div key={id} className="flex shrink-0 items-center"><Button type="button" size="sm" variant={id === selectedId ? "secondary" : "ghost"} onClick={() => selectFile(id)}>{file.path.split("/").at(-1)}</Button><Button type="button" size="icon-sm" variant="ghost" aria-label={t("playbooks.page.projects.workspace.closeFile", { defaultValue: "Close {{path}}", path: file.path })} onClick={() => closeTab(id)}>×</Button></div> : null; })}</div>
-          {selected ? <>
-            <div className="flex min-w-0 items-center gap-2 border-b border-border pb-1">
-              <TooltipText className="flex-1 font-mono text-xs text-muted-foreground">{selected.path}</TooltipText>
-              <DropdownMenu><DropdownMenuTrigger asChild><Button type="button" size="icon-sm" variant="ghost" aria-label={t("playbooks.page.projects.workspace.fileActions", { defaultValue: "File actions" })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
-                <DropdownMenuContent align="end">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <div ref={tabFallback} tabIndex={-1} aria-label={t("playbooks.page.projects.workspace.openFiles", { defaultValue: "Open files" })} className="flex min-w-0 items-center">
+            <Tabs value={selectedId ?? ""} onValueChange={selectFile} className="min-w-0 flex-1">
+              <TabStrip className="min-w-0">
+                <TabsList aria-label={t("playbooks.page.projects.workspace.openFiles", { defaultValue: "Open files" })}>
+                  {openIds.map((id) => {
+                    const file = draft.find((item) => item.id === id);
+                    return file ? <div key={id} className="relative flex shrink-0 items-center">
+                      <TabsTrigger value={id} id={`file-tab-${id}`} ref={(node) => { if (node) tabNodes.current.set(id, node); else tabNodes.current.delete(id); }} aria-controls={`file-panel-${id}`} className="!max-w-[min(16rem,calc(100cqi-16px))] !pr-[48px]">
+                        <span className="truncate" data-tab-label title={file.path}>{file.path}</span>
+                      </TabsTrigger>
+                      <Button type="button" variant="ghost" size="icon-sm" className="absolute right-0 z-10 !h-[44px] !w-[44px] !min-h-[44px] !min-w-[44px] rounded-sm hover:text-destructive" aria-label={t("playbooks.page.projects.workspace.closeFile", { defaultValue: "Close {{path}}", path: file.path })} onClick={() => closeTab(id)}><X aria-hidden="true" /></Button>
+                    </div> : null;
+                  })}
+                </TabsList>
+              </TabStrip>
+            </Tabs>
+            {selected && (
+              <DropdownMenu><DropdownMenuTrigger asChild><Button ref={fileActions} type="button" size="icon-sm" variant="ghost" className="max-h-[44px] max-w-[44px]" aria-label={t("playbooks.page.projects.workspace.fileActions", { defaultValue: "File actions" })}><MoreHorizontal aria-hidden="true" /></Button></DropdownMenuTrigger>
+                <DropdownMenuContent align="end" onCloseAutoFocus={(event) => {
+                  if (document.activeElement && document.activeElement !== document.body) return;
+                  event.preventDefault();
+                  fileActions.current?.focus();
+                }}>
                   {selected.symlinkTarget === undefined && <DropdownMenuItem onSelect={() => download(selected)}>{t("playbooks.page.projects.workspace.download", { defaultValue: "Download file" })}</DropdownMenuItem>}
-                  {editable && <><DropdownMenuItem onSelect={() => onRename(selected.path)}>{t("playbooks.page.projects.workspace.rename", { defaultValue: "Rename" })}</DropdownMenuItem>{selected.symlinkTarget === undefined && <DropdownMenuCheckboxItem checked={selected.executable} onCheckedChange={(checked) => setDraft((current) => updateFile(current, selected.id, { executable: checked }))}>{t("playbooks.page.projects.workspace.executableFile", { defaultValue: "Executable file" })}</DropdownMenuCheckboxItem>}<DropdownMenuItem variant="destructive" onSelect={() => setDeletePath(selected.path)}>{t("delete")}</DropdownMenuItem></>}
+                  {editable && <><DropdownMenuItem onSelect={() => onRename(selected.path)}>{t("playbooks.page.projects.workspace.rename", { defaultValue: "Rename" })}</DropdownMenuItem>{selected.symlinkTarget === undefined && <DropdownMenuCheckboxItem checked={selected.executable} onCheckedChange={(checked) => setDraft((current) => updateFile(current, selected.id, { executable: checked }))}>{t("playbooks.page.projects.workspace.executableFile", { defaultValue: "Executable file" })}</DropdownMenuCheckboxItem>}<DropdownMenuItem data-variant="destructive" onSelect={() => setDeletePath(selected.path)}>{t("delete")}</DropdownMenuItem></>}
                 </DropdownMenuContent>
               </DropdownMenu>
-            </div>
+            )}
+          </div>
+          {selected ? <div role="tabpanel" id={`file-panel-${selected.id}`} aria-labelledby={`file-tab-${selected.id}`} className="flex min-h-0 flex-1 flex-col">
             {issueMessage && <p role="alert" className="text-xs text-destructive">{issueMessage}</p>}
             {selected.symlinkTarget !== undefined ? <p>{t("playbooks.page.projects.workspace.symlink", { defaultValue: "Symbolic link" })}: {selected.symlinkTarget}</p> : selected.bytes ? <p>{t("playbooks.page.projects.workspace.binaryFile", { defaultValue: "Binary file ({{size}} bytes)", size: selected.bytes.length })}</p> : <div className="min-h-0 flex-1"><CodeEditor documentId={`${project.id}:${selected.id}`} fileName={selected.path} value={selected.content} readOnly={!editable} height="100%" minHeight="0" aria-label={t("playbooks.page.projects.files.content", { defaultValue: "Content" })} onChange={(value) => setDraft((current) => updateFile(current, selected.id, { content: value }))} /></div>}
-          </> : <EmptyState icon={FileCode2} title={t("playbooks.page.projects.files.empty", { defaultValue: "No files yet." })} />}
+          </div> : <EmptyState icon={FileCode2} title={draft.length ? t("playbooks.page.projects.workspace.noOpenFile", { defaultValue: "Select a file to open" }) : t("playbooks.page.projects.files.empty", { defaultValue: "No files yet." })} />}
         </div>
       </div>
       </>}
@@ -443,7 +727,9 @@ export default function ProjectFilesPage() {
   const { projectId: id = "" } = useParams();
   const { t } = useTranslation();
   const { can } = usePermissions();
-  const navigate = useNavigate();
+  const location = useLocation();
+  const returnHref = playbookReturnHref(new URLSearchParams(location.search).get(PLAYBOOK_RETURN_PARAM), PLAYBOOK_TAB_ROUTES.projects);
+  const back = usePlaybookReturnBack(returnHref);
 
   const projectQuery = useQuery({
     queryKey: ["playbooks", "project", id],
@@ -457,11 +743,12 @@ export default function ProjectFilesPage() {
     enabled: !!id && !!revisionId && can("READ", "PLAYBOOK_PROJECT") && can("READ", "PLAYBOOK_PROJECT_REVISION"),
   });
 
-  if (!id || !projectQuery.data || (!!revisionId && !filesQuery.data)) {
+  const sourceSection = location.pathname.endsWith("/source");
+  const sourceReadFailed = sourceSection && (projectQuery.isError || filesQuery.isError);
+  if (!id || !projectQuery.data || (!!revisionId && !filesQuery.data) || sourceReadFailed) {
     const pending = Boolean(id) && (projectQuery.fetchStatus === "fetching" || filesQuery.fetchStatus === "fetching");
     const failed = projectQuery.isError || filesQuery.isError;
     const missing = [projectQuery.error, filesQuery.error].some((error) => error instanceof ApiError && error.status === 404);
-    const back = () => void navigate(PLAYBOOK_TAB_ROUTES.projects);
     return (
       <EntityEditorPage scope="routed"
         title={projectQuery.data?.name ?? t("playbooks.page.projects.files.title")}
@@ -488,6 +775,7 @@ export default function ProjectFilesPage() {
       project={projectQuery.data}
       initialFiles={filesToDraft(filesQuery.data?.entries ?? [])}
       revision={filesQuery.data ?? null}
+      returnHref={returnHref}
     />
   );
 }

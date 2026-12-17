@@ -39,45 +39,41 @@ export const CommandPickerInline = ({
   placement = "block",
 }: CommandPickerInlineProps) => {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const wasOpenRef = useRef(false);
+  const restoreFocus = useRef(false);
 
   useEffect(() => {
-    if (!open) return;
+    const root = rootRef.current;
+    if (!open || !root) return;
 
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" || document.activeElement?.closest("[data-picker-root]") !== root) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       onOpenChange(false);
     };
 
-    const handlePointerDown = (event: PointerEvent) => {
-      const root = rootRef.current;
-      if (!root || !event.target) return;
-      if (!root.contains(event.target as Node)) {
-        onOpenChange(false);
-      }
+    const dismissOutside = (event: Event) => {
+      if (event.composedPath().includes(root)) return;
+      restoreFocus.current = false;
+      onOpenChange(false);
     };
 
     window.addEventListener("keydown", handleKeyDown, { capture: true });
-    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
     return () => {
       window.removeEventListener("keydown", handleKeyDown, { capture: true });
-      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
     };
   }, [open, onOpenChange]);
 
-  // Return focus to the trigger when the panel closes (Radix Popover did this
-  // for free; an inline panel must do it manually). Only fires on a genuine
-  // open->close transition, not on initial mount.
+  // Escape and selection return to the trigger. Tab and outside clicks keep their destination.
   useEffect(() => {
-    if (open) {
-      wasOpenRef.current = true;
-      return;
+    if (!open && restoreFocus.current) {
+      rootRef.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
     }
-    if (!wasOpenRef.current) return;
-    wasOpenRef.current = false;
-    rootRef.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+    restoreFocus.current = open;
   }, [open]);
 
   return (

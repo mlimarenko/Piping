@@ -103,7 +103,7 @@ async fn delete_group(pool: &sqlx::PgPool, group_id: Uuid) -> TestResult {
 #[ignore = "requires isolated PostgreSQL"]
 async fn timeout_stuck_runs_fails_overdue_run_and_rolls_up_group() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
     let (group_id, run_id) =
         seed_running_run(&pool, &workspace, Utc::now() - Duration::seconds(120), 5).await?;
@@ -149,7 +149,7 @@ async fn timeout_stuck_runs_fails_overdue_run_and_rolls_up_group() -> TestResult
 #[ignore = "requires isolated PostgreSQL"]
 async fn timeout_stuck_runs_leaves_within_timeout_runs_alone() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
     let (group_id, run_id) = seed_running_run(&pool, &workspace, Utc::now(), 1800).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
@@ -174,7 +174,7 @@ async fn timeout_stuck_runs_leaves_within_timeout_runs_alone() -> TestResult {
 #[ignore = "requires isolated PostgreSQL"]
 async fn timeout_reaper_batches_groups_in_stable_order_and_skips_locked() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
     let mut groups = Vec::new();
     for _ in 0..3 {
@@ -240,7 +240,7 @@ fn assignment_update() -> UpdateAssignmentInput {
 #[ignore = "requires isolated PostgreSQL"]
 async fn assignment_update_and_delete_round_trip() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = Arc::new(SqlxPlaybookRepository::new(pool.clone()));
     let service = PlaybookService::new(repo.clone());
     let suffix = common::unique_suffix();
@@ -354,7 +354,7 @@ async fn assignment_update_and_delete_round_trip() -> TestResult {
 #[ignore = "requires isolated PostgreSQL"]
 async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
     let suffix = common::unique_suffix();
@@ -364,6 +364,7 @@ async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResu
         .bind(format!("schedule-{suffix}@test.local")).execute(&pool).await?;
     let schedule = repo
         .create_schedule(CreateScheduleRecord {
+            outbound_runner: None,
             overrides: Default::default(),
             template_id: workspace.template.id,
             targets: ScheduleTargets::Fixed {
@@ -386,6 +387,7 @@ async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResu
     assert!(schedule.enabled);
     let disabled = repo
         .update_schedule(UpdateScheduleRecord {
+            outbound_runner: None,
             overrides: None,
             id: schedule.id,
             targets: None,
@@ -404,6 +406,7 @@ async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResu
     assert!(!disabled.enabled);
     let re_enabled = repo
         .update_schedule(UpdateScheduleRecord {
+            outbound_runner: None,
             overrides: None,
             id: schedule.id,
             targets: None,
@@ -442,7 +445,7 @@ async fn schedule_update_toggles_enabled_and_updates_configuration() -> TestResu
 #[ignore = "requires isolated PostgreSQL"]
 async fn project_revision_files_round_trip_and_escape_rejection() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let workspace = project_workspace::seed_workspace(&pool, native_inventory()).await?;
     let service = PlaybookService::new(Arc::new(SqlxPlaybookRepository::new(pool.clone())));
     let entry = ProjectEntry {
@@ -518,7 +521,7 @@ async fn project_revision_files_round_trip_and_escape_rejection() -> TestResult 
 #[ignore = "requires isolated PostgreSQL"]
 async fn target_set_update_replaces_members_and_rejects_empty_static() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let suffix = Uuid::now_v7().to_string();
     let first = StaticTargetMemberRecord {

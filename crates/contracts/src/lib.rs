@@ -13,6 +13,7 @@ pub mod connection_timeout;
 pub mod execution_image;
 pub mod license_issuer;
 pub mod nullable_patch;
+pub mod outbound_runner;
 pub mod ssh_forward;
 pub mod ssh_options;
 
@@ -47,11 +48,13 @@ pub mod playbook_runner {
     /// `protocol_version` is not exactly this value. Bump it on any
     /// non-additive wire change.
     ///
-    /// Version 7 adds [`RunnerJobRequest::sandbox_run_tokens`], the writeback
-    /// credentials delivered into the job sandbox. Backend and runner must
-    /// upgrade as a pair: a v6 runner rejects the new field, and a v7 backend
-    /// would otherwise dispatch a job without the tokens its playbook needs.
-    pub const RUNNER_CONTRACT_VERSION: u16 = 7;
+    /// Version 8 gives the outbound control channel one tagged envelope for
+    /// ordinary runs and project acquisition.
+    pub const RUNNER_CONTRACT_VERSION: u16 = 8;
+
+    /// Reserved by the execution bootstrap when ansible-galaxy install fails.
+    /// A native ansible-playbook exit must not use this bootstrap code.
+    pub const DEPENDENCY_INSTALL_EXIT_CODE: i32 = 79;
 
     /// Maximum number of symlink hops followed while proving that a snapshot
     /// symlink stays inside the tree. Mirrors the Linux `MAXSYMLINKS` ceiling so
@@ -335,10 +338,11 @@ pub mod playbook_runner {
     /// [`snapshot_tree_sha256`] for `entries`, so the backend verifies the same
     /// bytes it will later dispatch.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
     pub struct AcquireProjectResponse {
         /// Acquisition identity echoed from the request.
         pub acquisition_id: Uuid,
-        /// Acquired destination, normalized by the runner.
+        /// Exact destination from the validated acquisition request.
         pub destination: String,
         /// Authentication kind used, without any credential material.
         pub auth_kind: AcquireAuthKind,
@@ -379,6 +383,12 @@ pub mod playbook_runner {
         HostKeyRejected,
         /// The configured branch, tag or commit is absent from the remote.
         ReferenceNotFound,
+        /// The remote could not be reached.
+        TransportUnavailable,
+        /// The repository contains entries the acquisition cannot support.
+        UnsupportedRepositoryTree,
+        /// The repository snapshot exceeds an acquisition limit.
+        SnapshotLimitExceeded,
         /// Git itself or the isolated sandbox failed without a narrower category.
         GitFailed,
     }
@@ -391,6 +401,9 @@ pub mod playbook_runner {
                 Self::AuthenticationFailed => "authentication_failed",
                 Self::HostKeyRejected => "host_key_rejected",
                 Self::ReferenceNotFound => "reference_not_found",
+                Self::TransportUnavailable => "transport_unavailable",
+                Self::UnsupportedRepositoryTree => "unsupported_repository_tree",
+                Self::SnapshotLimitExceeded => "snapshot_limit_exceeded",
                 Self::GitFailed => "git_failed",
             }
         }
@@ -402,6 +415,9 @@ pub mod playbook_runner {
                 "authentication_failed" => Some(Self::AuthenticationFailed),
                 "host_key_rejected" => Some(Self::HostKeyRejected),
                 "reference_not_found" => Some(Self::ReferenceNotFound),
+                "transport_unavailable" => Some(Self::TransportUnavailable),
+                "unsupported_repository_tree" => Some(Self::UnsupportedRepositoryTree),
+                "snapshot_limit_exceeded" => Some(Self::SnapshotLimitExceeded),
                 "git_failed" => Some(Self::GitFailed),
                 _ => None,
             }
@@ -704,6 +720,40 @@ pub mod playbook_runner {
         Ok(())
     }
 
+    /// Validate acquisition-only limits and return the canonical snapshot digest.
+    ///
+    /// Editable snapshots are not subject to these Git acquisition restrictions.
+    pub fn validate_acquired_snapshot(entries: &[SnapshotEntry]) -> Result<String, String> {
+        if entries.len() > 2048 {
+            return Err("too many acquired entries".into());
+        }
+        let mut total = 0usize;
+        for entry in entries {
+            if entry
+                .path
+                .split('/')
+                .any(|part| part == ".git" || part == ".gitmodules")
+            {
+                return Err("unsupported repository tree".into());
+            }
+            if let SnapshotContent::File { bytes, .. } = &entry.content {
+                if bytes.len() > 2 * 1024 * 1024 {
+                    return Err("acquired file too large".into());
+                }
+                total = total
+                    .checked_add(bytes.len())
+                    .ok_or("acquisition too large")?;
+                if total > 64 * 1024 * 1024 {
+                    return Err("acquisition too large".into());
+                }
+                if bytes.starts_with(b"version https://git-lfs.github.com/spec/v1") {
+                    return Err("unsupported repository tree".into());
+                }
+            }
+        }
+        snapshot_tree_sha256(entries).map_err(|_| "invalid acquired snapshot".into())
+    }
+
     /// Canonical tree digest for [`ProjectSnapshot::entries`].
     ///
     /// Both the backend and the runner call this function, so a digest mismatch
@@ -917,6 +967,44 @@ pub mod playbook_runner {
             ]
         }
 
+        #[test]
+        fn acquired_snapshots_enforce_git_limits_without_restricting_editable_trees() {
+            let entries: Vec<_> = (0..2048)
+                .map(|index| file(&format!("f{index}"), b"", false))
+                .collect();
+            assert!(validate_acquired_snapshot(&entries).is_ok());
+            let mut over_count = entries;
+            over_count.push(file("extra", b"", false));
+            assert!(validate_acquired_snapshot(&over_count).is_err());
+            assert!(snapshot_tree_sha256(&over_count).is_ok());
+
+            let mut large = file("large", &vec![0; 2 * 1024 * 1024], false);
+            assert!(validate_acquired_snapshot(&[large.clone()]).is_ok());
+            if let SnapshotContent::File { bytes, .. } = &mut large.content {
+                bytes.push(0);
+            }
+            assert!(validate_acquired_snapshot(&[large]).is_err());
+            for entry in [
+                file("dir/.git/config", b"x", false),
+                file(".gitmodules", b"x", false),
+                file(
+                    "asset",
+                    b"version https://git-lfs.github.com/spec/v1\n",
+                    false,
+                ),
+            ] {
+                assert!(snapshot_tree_sha256(&[entry.clone()]).is_ok());
+                assert!(validate_acquired_snapshot(&[entry]).is_err());
+            }
+            let block = vec![0; 2 * 1024 * 1024];
+            let mut aggregate: Vec<_> = (0..32)
+                .map(|index| file(&format!("block{index}"), &block, false))
+                .collect();
+            assert!(validate_acquired_snapshot(&aggregate).is_ok());
+            aggregate.push(file("extra", b"x", false));
+            assert!(validate_acquired_snapshot(&aggregate).is_err());
+        }
+
         fn sample_snapshot() -> ProjectSnapshot {
             let entries = sample_entries();
             let tree_sha256 = snapshot_tree_sha256(&entries).expect("digest sample entries");
@@ -1007,7 +1095,7 @@ pub mod playbook_runner {
 
         #[test]
         fn runner_contract_version_pins_the_wire_version() {
-            assert_eq!(RUNNER_CONTRACT_VERSION, 7);
+            assert_eq!(RUNNER_CONTRACT_VERSION, 8);
         }
 
         #[test]
@@ -1016,6 +1104,9 @@ pub mod playbook_runner {
                 AcquireFailureCode::AuthenticationFailed,
                 AcquireFailureCode::HostKeyRejected,
                 AcquireFailureCode::ReferenceNotFound,
+                AcquireFailureCode::TransportUnavailable,
+                AcquireFailureCode::UnsupportedRepositoryTree,
+                AcquireFailureCode::SnapshotLimitExceeded,
                 AcquireFailureCode::GitFailed,
             ] {
                 assert_eq!(

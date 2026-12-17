@@ -11,8 +11,10 @@ import type { Capability, CurrentUser } from "@/features/auth/api";
 import type * as SettingsApi from "@/shared/settings/api";
 import type * as AssistantApi from "@/features/assistant/api";
 import type * as AuthApi from "@/features/auth/api";
+import type * as CustomFieldsApi from "@/features/inventory/custom-fields-api";
 import type * as ReactI18next from "react-i18next";
 import { writeConnectionWindowDevice } from "@/shared/settings/local-cache";
+import { HOST_CARD_LAYOUT_KEYS } from "@/shared/settings/hostCardLayout";
 import { normalizeConnectionWindowDevice } from "@/shared/settings/registry";
 import SettingsCatalog from "./SettingsCatalog";
 import { AssistantProvider } from "@/features/assistant/AssistantProvider";
@@ -25,14 +27,23 @@ const api = vi.hoisted(() => ({
   upsertAdminSettingDefault: vi.fn(),
   deleteAdminSettingDefault: vi.fn(),
   fetchSecretFieldStates: vi.fn(),
+  setSecretField: vi.fn(),
+  clearSecretField: vi.fn(),
   fetchEffectiveSetting: vi.fn(),
   upsertUserSetting: vi.fn(),
   deleteUserSetting: vi.fn(),
   fetchAssistantBootstrap: vi.fn(),
+  listContentTypes: vi.fn<typeof CustomFieldsApi.listContentTypes>(),
+  listCustomFields: vi.fn<typeof CustomFieldsApi.listCustomFields>(),
 }));
 vi.mock("@/shared/settings/api", async original => ({ ...(await original<typeof SettingsApi>()), ...api }));
 vi.mock("@/features/assistant/api", async original => ({ ...(await original<typeof AssistantApi>()), fetchAssistantBootstrap: api.fetchAssistantBootstrap }));
 vi.mock("@/features/auth/api", async original => ({ ...(await original<typeof AuthApi>()), me: () => Promise.resolve({ id: "device-user" }) }));
+vi.mock("@/features/inventory/custom-fields-api", async original => ({
+  ...(await original<typeof CustomFieldsApi>()),
+  listContentTypes: api.listContentTypes,
+  listCustomFields: api.listCustomFields,
+}));
 vi.mock("react-i18next", async original => ({
   ...(await original<typeof ReactI18next>()),
   useTranslation: () => ({ t: (key: string) => key }),
@@ -138,6 +149,43 @@ describe("settings section drafts", () => {
     fireEvent.change(field("assistantModel"), { target: { value: "discarded" } });
     fireEvent.click(screen.getByRole("button", { name: "cancel" }));
     await waitFor(() => expect(field("assistantModel")).toHaveValue("model-b"));
+  });
+
+  it.each([
+    ["device", "dcim.device", "Device asset code", "VM pool code"],
+    ["virtual_machine", "virtualization.virtualmachine", "VM pool code", "Device asset code"],
+  ] as const)("configures a %s custom field before any host value is loaded", async (kind, token, label, otherLabel) => {
+    const key = HOST_CARD_LAYOUT_KEYS[kind];
+    const typeId = `type:${kind}`;
+    api.listContentTypes.mockResolvedValue([
+      { id: typeId, token, label, app_label: token.split(".")[0]!, model: token.split(".")[1]!,
+        supported_for_custom_fields: true, capabilities: { custom_fields: true, tags: true, change_dates: true } },
+    ]);
+    const field = (name: string, label: string, objectType: string, uiVisible: string) => ({
+      name, label, ui_visible: uiVisible, object_types: [objectType], weight: 100,
+    }) as CustomFieldsApi.CustomFieldDefinition;
+    api.listCustomFields.mockResolvedValue({ items: [
+      field("visible", label, typeId, "if-set"),
+      field("other", otherLabel, "other-type", "always"),
+      field("hidden", "Hidden field", typeId, "hidden"),
+    ], total: 3, limit: 100, offset: 0 });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    routed(client, <AllPermissions><SettingsCatalog mode="admin" keys={[key]} /></AllPermissions>);
+    const fields = await screen.findByRole("button", { name: "hostCardLayout.fields customFields.entity.section" });
+    fireEvent.click(fields);
+    const name = `hostCardLayout.visibility ${label}`;
+    const visibility = await screen.findByRole("combobox", { name });
+    expect(api.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 0, object_type_id: typeId, ui_visible: "always,if-set" });
+    expect(screen.queryByText(otherLabel)).not.toBeInTheDocument();
+    expect(screen.queryByText("Hidden field")).not.toBeInTheDocument();
+    fireEvent.keyDown(visibility, { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "hostCardLayout.always" }));
+    fireEvent.click(screen.getByRole("button", { name: "save" }));
+    await waitFor(() => expect(api.upsertAdminSettingDefault).toHaveBeenCalledWith(key, expect.objectContaining({
+      sections: expect.arrayContaining([expect.objectContaining({
+        id: "custom-fields", fields: [{ id: "custom:visible", visibility: "always" }],
+      })]),
+    })));
   });
 
   it("drops a draft changed back to its current value without writing", async () => {
@@ -507,15 +555,20 @@ describe("settings section drafts", () => {
     server = [{ key: "assistant.instance.model", value: "private-model-name", updated_at: "1" }];
     renderCatalog();
     await screen.findByRole("textbox", { name: "settingsRegistry.assistantModel.title" });
-    fireEvent.change(screen.getByRole("textbox", { name: "settingsCatalog.search" }), { target: { value: "private-model-name" } });
-    expect(screen.getByText("settingsCatalog.empty")).toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "settingsCatalog.search" });
+    fireEvent.change(search, { target: { value: "private-model-name" } });
+    expect(screen.getByRole("status")).toHaveTextContent("noResults");
     expect(screen.queryByText("private-model-name")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "settingsCatalog.clearSearch" }));
+    expect(search).toHaveValue("");
+    expect(search).toHaveFocus();
+    expect(field("assistantModel")).toBeInTheDocument();
   });
 
   it("does not clear a filtered section while it contains a draft", async () => {
     renderCatalog();
     await screen.findByRole("textbox", { name: "settingsRegistry.assistantModel.title" });
-    const search = screen.getByRole("textbox", { name: "settingsCatalog.search" });
+    const search = screen.getByRole("searchbox", { name: "settingsCatalog.search" });
     fireEvent.change(search, { target: { value: "assistantModel" } });
     fireEvent.change(field("assistantModel"), { target: { value: "unsaved" } });
     expect(search).toBeDisabled();
@@ -587,14 +640,71 @@ describe("settings section drafts", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("/settings");
   });
 
-  function renderDeepLink(entry: string) {
+  function renderDeepLink(entry: string, keys = ["assistant.instance.model", "assistant.instance.base_url"]) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const memoryRouter = createMemoryRouter([{ path: "*", element: <AllPermissions>
-      <SettingsCatalog mode="admin" keys={["assistant.instance.model", "assistant.instance.base_url"]} />
+      <SettingsCatalog mode="admin" keys={keys} />
       <NavigationProbe />
     </AllPermissions> }], { initialEntries: [entry] });
     render(<QueryClientProvider client={client}><RouterProvider router={memoryRouter} /></QueryClientProvider>);
   }
+
+  it("keeps the URL section and its navigation when a query has no matches there", async () => {
+    const url = "/administration/settings?category=assistant";
+    renderDeepLink(url, ["app.theme", "assistant.instance.model"]);
+    await screen.findByRole("textbox", { name: "settingsRegistry.assistantModel.title" });
+    const search = screen.getByRole("searchbox");
+    const current = () => screen.getByRole("link", { current: "page" });
+    fireEvent.change(search, { target: { value: "admin" } });
+    expect(screen.getByText("noResults")).toHaveAttribute("role", "status");
+    expect(current()).toHaveTextContent("settingsCatalog.category.assistant (0)");
+    expect(screen.getByTestId("location")).toHaveTextContent(url);
+    fireEvent.change(search, { target: { value: "theme" } });
+    expect(screen.getByText("settingsCatalog.matchesElsewhere")).toHaveAttribute("role", "status");
+    fireEvent.click(screen.getByRole("link", { name: "settingsCatalog.category.appearance (1)" }));
+    await waitFor(() => expect(current()).toHaveTextContent("settingsCatalog.category.appearance (1)"));
+    expect(screen.getByTestId("location").textContent).toBe("/administration/settings");
+    fireEvent.change(search, { target: { value: "assistantModel" } });
+    expect(current()).toHaveTextContent("settingsCatalog.category.appearance (0)");
+  });
+
+  it("only mounts the API key input in its own editor, never in the settings search", async () => {
+    renderDeepLink("/administration/settings?category=assistant", ["assistant.instance.api_key"]);
+    const edit = await screen.findByRole("button", { name: "settingsCatalog.setKey" });
+    const search = screen.getByRole("searchbox");
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(search.closest("form")).toBe(screen.getByRole("search"));
+    fireEvent.click(edit);
+    const dialog = screen.getByRole("dialog");
+    const key = within(dialog).getByLabelText("settingsRegistry.assistantApiKey.title");
+    expect(key.closest("form")).not.toBe(search.closest("form"));
+    expect(key).toHaveAttribute("type", "password");
+    expect(key).toHaveAttribute("autocomplete", "new-password");
+    fireEvent.change(key, { target: { value: "discarded draft" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "cancel" }));
+    await waitFor(() => expect(edit).toHaveFocus());
+    fireEvent.click(edit);
+    expect(within(screen.getByRole("dialog")).getByLabelText("settingsRegistry.assistantApiKey.title")).toHaveValue("");
+    expect(search).toHaveValue("");
+    expect(api.setSecretField).not.toHaveBeenCalled();
+    expect(api.clearSecretField).not.toHaveBeenCalled();
+    const reopened = screen.getByRole("dialog");
+    fireEvent.change(within(reopened).getByLabelText("settingsRegistry.assistantApiKey.title"), { target: { value: "replacement draft" } });
+    fireEvent.click(within(reopened).getByRole("button", { name: "save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(api.setSecretField).toHaveBeenCalledOnce();
+  });
+
+  it("keeps settings readable if the key state fails and allows retry without changing it", async () => {
+    api.fetchSecretFieldStates.mockRejectedValueOnce(new Error("unavailable"));
+    renderDeepLink("/administration/settings?category=assistant", ["assistant.instance.model", "assistant.instance.api_key"]);
+    await screen.findByText("managedSecret.stateFailed");
+    expect(field("assistantModel")).toBeInTheDocument();
+    expect(screen.queryByText("settingsRegistry.assistantApiKey.missing")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "retry" }));
+    await screen.findByText("settingsRegistry.assistantApiKey.missing");
+    expect(api.setSecretField).not.toHaveBeenCalled();
+  });
 
   it("reveals the setting named by the URL without changing router state", async () => {
     renderDeepLink("/administration/settings?category=assistant&setting=assistant.instance.model");

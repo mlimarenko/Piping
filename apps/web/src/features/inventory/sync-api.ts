@@ -1,4 +1,4 @@
-import { apiClient, ApiError, unwrap } from "@/shared/api/client";
+import { apiClient, ApiError, noReplayFetch, unwrap } from "@/shared/api/client";
 import type { components, operations } from "@/shared/api/schema.gen";
 import { isUuid } from "@/shared/lib/ids";
 import type {
@@ -11,6 +11,40 @@ import type {
 } from "@/shared/api/types";
 
 // ── Providers ────────────────────────────────────────────
+
+/**
+ * Every write against one source and its inspector/detail actions goes through
+ * this one gateway. All of them are no-replay: a session refresh may recover the
+ * cookie, but the write is never resent under it automatically. A caller cannot
+ * reach a provider write with the default fetch by accident.
+ */
+type SourceWrite =
+  | { kind: "create"; body: components["schemas"]["CreateSourceRequest"] }
+  | { kind: "update"; id: string; body: components["schemas"]["UpdateSourceRequest"] }
+  | { kind: "delete"; id: string }
+  | { kind: "run"; body: { provider_id: string; mapping_version: string } }
+  | { kind: "principal"; id: string; body: UpdateSourceServicePrincipalRequest };
+
+async function sourceWrite(request: SourceWrite, signal?: AbortSignal): Promise<unknown> {
+  const init = { fetch: noReplayFetch, ...(signal ? { signal } : {}) };
+  switch (request.kind) {
+    case "create":
+      return unwrap(await apiClient.POST("/api/v1/providers", { body: request.body, ...init }));
+    case "update":
+      return unwrap(await apiClient.PATCH("/api/v1/providers/{id}", {
+        params: { path: { id: request.id } }, body: request.body, ...init,
+      }));
+    case "delete":
+      await apiClient.DELETE("/api/v1/providers/{id}", { params: { path: { id: request.id } }, ...init });
+      return undefined;
+    case "run":
+      return unwrap(await apiClient.POST("/api/v1/sync/jobs", { body: request.body, ...init }));
+    case "principal":
+      return unwrap(await apiClient.PATCH("/api/v1/providers/{id}/service-principal", {
+        params: { path: { id: request.id } }, body: request.body, ...init,
+      }));
+  }
+}
 
 type BackendProvider = components["schemas"]["SourceResponse"];
 export type SourceServicePrincipal = components["schemas"]["SourceServicePrincipalResponse"];
@@ -30,10 +64,12 @@ export async function getSourcePrincipal(id: string): Promise<SourceServicePrinc
   })));
 }
 
-export async function updateSourcePrincipal(id: string, body: UpdateSourceServicePrincipalRequest): Promise<SourceServicePrincipal> {
-  return validateSourcePrincipal(unwrap(await apiClient.PATCH("/api/v1/providers/{id}/service-principal", {
-    params: { path: { id } }, body,
-  })));
+export async function updateSourcePrincipal(
+  id: string,
+  body: UpdateSourceServicePrincipalRequest,
+  signal?: AbortSignal,
+): Promise<SourceServicePrincipal> {
+  return validateSourcePrincipal(await sourceWrite({ kind: "principal", id, body }, signal) as SourceServicePrincipal);
 }
 type ProviderListQuery = ListQuery & {
   order?: "asc" | "desc";
@@ -46,9 +82,11 @@ function toSyncProvider(raw: BackendProvider): SyncProvider {
     id: raw.id,
     providerId: raw.provider_type,
     name: raw.name,
-    // SourceResponse.config is `unknown` in the contract; the UI provider model
-    // consumes a string-valued config record. Secrets are omitted by the wire.
-    config: raw.config as Record<string, string>,
+    // SourceResponse.config is `unknown` in the contract; the provider definition
+    // owns how each key is read and coerced. Secrets are omitted by the wire.
+    config: raw.config && typeof raw.config === "object" && !Array.isArray(raw.config)
+      ? raw.config as Record<string, unknown>
+      : {},
     enabled: raw.is_enabled,
     secretFields: (raw.secret_fields ?? []).map((secret) => ({
       fieldKey: secret.field_key,
@@ -100,41 +138,39 @@ export async function getProvider(id: string): Promise<SyncProvider> {
 
 export async function createProvider(
   body: Omit<SyncProvider, "id" | "secretFields">,
+  signal?: AbortSignal,
 ): Promise<SyncProvider> {
-  const raw = unwrap(
-    await apiClient.POST("/api/v1/providers", {
-      body: {
-        provider_type: body.providerId,
-        name: body.name,
-        config: body.config,
-        is_enabled: body.enabled,
-      },
-    }),
-  );
-  return toSyncProvider(raw);
+  const raw = await sourceWrite({
+    kind: "create",
+    body: {
+      provider_type: body.providerId,
+      name: body.name,
+      config: body.config,
+      is_enabled: body.enabled,
+    },
+  }, signal);
+  return toSyncProvider(raw as BackendProvider);
 }
 
 export async function updateProvider(
   id: string,
   body: Partial<SyncProvider>,
+  signal?: AbortSignal,
 ): Promise<SyncProvider> {
-  const raw = unwrap(
-    await apiClient.PATCH("/api/v1/providers/{id}", {
-      params: { path: { id } },
-      body: {
-        name: body.name,
-        config: body.config,
-        is_enabled: body.enabled,
-      },
-    }),
-  );
-  return toSyncProvider(raw);
+  const raw = await sourceWrite({
+    kind: "update",
+    id,
+    body: {
+      name: body.name,
+      config: body.config,
+      is_enabled: body.enabled,
+    },
+  }, signal);
+  return toSyncProvider(raw as BackendProvider);
 }
 
-export async function deleteProvider(id: string): Promise<void> {
-  await apiClient.DELETE("/api/v1/providers/{id}", {
-    params: { path: { id } },
-  });
+export async function deleteProvider(id: string, signal?: AbortSignal): Promise<void> {
+  await sourceWrite({ kind: "delete", id }, signal);
 }
 
 export async function validateProvider(id: string): Promise<TestConnectionResult> {
@@ -159,6 +195,7 @@ export async function validateProvider(id: string): Promise<TestConnectionResult
 type BackendSyncJob = components["schemas"]["SyncJobResponse"];
 type BackendRunCensus = components["schemas"]["RunCensusEvidence"];
 type BackendSyncJobList = components["schemas"]["SyncJobListResponse"];
+type RunSelection = NonNullable<BackendSyncJob["selection"]>;
 
 /** Completeness of one run's read, as the API derives it from what the run persisted. */
 export type SyncRunCoverageState = components["schemas"]["SourceCoverage"];
@@ -178,9 +215,56 @@ export interface SyncRunCoverage {
   reasons: SyncRunCoverageReason[];
 }
 
+/**
+ * One recorded full read, reduced to what a surface displays.
+ *
+ * It carries no page or record counts: the counts belong to the response that
+ * proved them, and repeating them under another run or area would present old
+ * numbers as current.
+ */
+export interface SyncRunCensusObservation {
+  observedAt: string;
+  mappingVersion: string;
+  runId: string;
+}
+
+/**
+ * What one response proved about the census of the area it describes.
+ *
+ * `confirmed` is the current area. `unavailable` says nothing about the current
+ * area — its bounds could not be established or its receipt could not be read —
+ * so it is never rendered as `none` or as zero. `historical`, when present, is a
+ * read of an earlier area: a fact about that read, not the current census.
+ */
 export type SyncRunCensus =
-  | { state: "confirmed"; observedAt: string; mappingVersion: string; runId: string }
-  | { state: "none" | "unavailable" };
+  | ({ state: "confirmed" } & SyncRunCensusObservation & { historical?: SyncRunCensusObservation })
+  | { state: "none" }
+  | { state: "unavailable"; historical?: SyncRunCensusObservation };
+
+/**
+ * Narrow one wire observation, or `undefined` when it is not this source's.
+ *
+ * The same bounds guard applies to a historical observation: a recorder run of
+ * another provider or another mapping version is not evidence about this area,
+ * and a malformed timestamp or run id cannot produce a working link.
+ */
+function toRunCensusObservation(
+  raw: BackendRunCensus["observation"],
+  providerId: string,
+  mappingVersion?: string,
+): SyncRunCensusObservation | undefined {
+  if (!raw
+    || raw.provider_id !== providerId
+    || !isUuid(raw.run_id)
+    || typeof raw.mapping_version !== "string" || !raw.mapping_version
+    || (mappingVersion !== undefined && raw.mapping_version !== mappingVersion)
+    || typeof raw.observed_at !== "string" || !Number.isFinite(Date.parse(raw.observed_at))) {
+    return undefined;
+  }
+  return {
+    observedAt: raw.observed_at, mappingVersion: raw.mapping_version, runId: raw.run_id,
+  };
+}
 
 function toRunCensus(
   raw: BackendRunCensus | null | undefined,
@@ -188,20 +272,23 @@ function toRunCensus(
   mappingVersion?: string,
 ): SyncRunCensus | undefined {
   if (raw == null) return undefined;
-  if (raw.state === "none" || raw.state === "unavailable") return { state: raw.state };
-  const observation = raw.observation;
-  if (raw.state !== "confirmed" || !observation
-    || observation.provider_id !== providerId
-    || !isUuid(observation.run_id)
-    || typeof observation.mapping_version !== "string" || !observation.mapping_version
-    || (mappingVersion !== undefined && observation.mapping_version !== mappingVersion)
-    || typeof observation.observed_at !== "string" || !Number.isFinite(Date.parse(observation.observed_at))) {
-    return { state: "unavailable" };
+  const historical = toRunCensusObservation(raw.historical, providerId, mappingVersion);
+  if (raw.state === "confirmed") {
+    const observation = toRunCensusObservation(raw.observation, providerId, mappingVersion);
+    // A confirmed state without a usable observation proves no current census;
+    // it stays unknown rather than borrowing or discarding the past one.
+    if (!observation) return historical ? { state: "unavailable", historical } : { state: "unavailable" };
+    const previous = historical && historical.runId !== observation.runId ? historical : undefined;
+    return previous ? { state: "confirmed", ...observation, historical: previous } : { state: "confirmed", ...observation };
   }
-  return {
-    state: "confirmed", observedAt: observation.observed_at,
-    mappingVersion: observation.mapping_version, runId: observation.run_id,
-  };
+  if (raw.state === "unavailable") {
+    return historical ? { state: "unavailable", historical } : { state: "unavailable" };
+  }
+  // `none` claims a proven absence for the current area; a payload that also
+  // carries a past observation contradicts that claim, so the honest state is
+  // unknown-with-history, not a silent "nothing ever happened".
+  if (raw.state === "none") return historical ? { state: "unavailable", historical } : { state: "none" };
+  return { state: "unavailable" };
 }
 
 const SYNC_JOB_STATUSES: readonly SyncJobStatus[] = ["queued", "running", "completed", "failed"];
@@ -210,6 +297,7 @@ const RUN_COVERAGE_STATES: readonly SyncRunCoverageState[] = ["complete", "parti
 
 const RUN_COVERAGE_REASONS: readonly SyncRunCoverageReason[] = [
   "optional_namespace_withheld",
+  "source_record_not_observed",
   "read_not_completed",
   "access_denied",
   "offline_or_unverified_receipt",
@@ -275,10 +363,12 @@ function toRunReport(
     stats: unknown;
     coverage?: components["schemas"]["SyncRunCoverage"] | null;
     census?: BackendRunCensus | null;
+    selection?: RunSelection | null;
   },
   providerId: string,
   mappingVersion?: string,
 ): LatestSyncJob {
+  const selection = raw.selection;
   return {
     ...toRunSummary(raw),
     stats: raw.stats !== null && typeof raw.stats === "object" && !Array.isArray(raw.stats)
@@ -286,6 +376,9 @@ function toRunReport(
       : {},
     coverage: toRunCoverage(raw.coverage),
     census: toRunCensus(raw.census, providerId, mappingVersion),
+    selection: selection && Object.keys(selection).length === 3
+      && [selection.included, selection.excluded, selection.unknown].every(n => Number.isSafeInteger(n) && n >= 0)
+      ? selection : undefined,
   };
 }
 
@@ -307,16 +400,13 @@ function toSyncJob(raw: BackendSyncJob): SyncJob {
 export async function createSyncJob(
   providerId: string,
   mappingVersion: string,
+  signal?: AbortSignal,
 ): Promise<SyncJob> {
-  const raw = unwrap(
-    await apiClient.POST("/api/v1/sync/jobs", {
-      body: {
-        provider_id: providerId,
-        mapping_version: mappingVersion,
-      },
-    }),
-  );
-  return toSyncJob(raw);
+  const raw = await sourceWrite({
+    kind: "run",
+    body: { provider_id: providerId, mapping_version: mappingVersion },
+  }, signal);
+  return toSyncJob(raw as BackendSyncJob);
 }
 
 /**
@@ -331,6 +421,7 @@ export interface LatestSyncJob extends SyncRunSummary {
   coverage?: SyncRunCoverage;
   /** Historical full read for the provider and mapping version, not current source visibility. */
   census?: SyncRunCensus;
+  selection?: RunSelection;
 }
 
 /**
@@ -427,7 +518,7 @@ export type SyncConflictReceipt = components["schemas"]["DecisionReceipt"];
 export type SyncConflictDecisionRequest = components["schemas"]["DecisionRequest"];
 export type SyncConflictRefusal = components["schemas"]["RefusedDecision"];
 
-/** The one recorded source discrepancy that addresses an inventory object. */
+/** A recorded source discrepancy that addresses an inventory object. */
 export type SyncObjectConflictLink = components["schemas"]["ConflictObjectLink"];
 
 const CONFLICT_DECISIONS: readonly SyncConflictDecision[] = [
@@ -502,6 +593,7 @@ function toObjectConflictLink(
   return {
     provider_id: conflictString(record, "provider_id"),
     conflict_id: conflictString(record, "conflict_id"),
+    provider_name: conflictString(record, "provider_name"),
   };
 }
 
@@ -604,24 +696,27 @@ export async function getSyncConflict(
 }
 
 /**
- * The source and conflict that record one inventory object, when the server has
- * a confirmed pair.
+ * Sources and conflicts that record one inventory object, when the server has
+ * confirmed pairs.
  *
  * The read is address-scoped: it names the canonical content-type token and the
- * object id, and never searches a provider's conflict list. A denied, absent or
- * failed answer rejects, so the caller shows no link and makes no claim about
+ * object id, and never searches a provider's conflict list. A denied or failed
+ * answer rejects, so the caller shows no link and makes no claim about
  * whether discrepancies exist.
  */
 export async function getObjectConflictLink(
   objectType: string,
   objectId: string,
   signal?: AbortSignal,
-): Promise<SyncObjectConflictLink> {
+): Promise<SyncObjectConflictLink[]> {
   const params = { query: { object_type: objectType, object_id: objectId } };
   const raw = unwrap(
     await apiClient.GET("/api/v1/sync/conflicts/object-link", { params, signal }),
   );
-  return toObjectConflictLink(raw);
+  if (!Array.isArray(raw)) {
+    throw new Error("Invalid sync conflict link response");
+  }
+  return raw.map(toObjectConflictLink);
 }
 
 /**

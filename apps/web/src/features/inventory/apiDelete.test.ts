@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const NativeRequest = Request;
 beforeEach(() => {
+  vi.resetModules();
+  vi.stubEnv("VITE_API_BASE_URL", "http://localhost");
   // Browsers resolve relative URLs; Node's Request needs the browser origin.
   vi.stubGlobal("Request", class extends NativeRequest {
     constructor(input: RequestInfo | URL, init?: RequestInit) {
@@ -20,9 +22,19 @@ const bodylessEntities = [
 ] as const;
 
 describe("Inventory bodyless DELETE", () => {
+  it.each([204, 404])("preserves status %s when removing a contact assignment from its object", async status => {
+    const fetch = vi.fn().mockResolvedValue(status === 204 ? new Response(null, { status }) : Response.json({ message: "Not found" }, { status }));
+    vi.stubGlobal("fetch", fetch);
+    const { deleteObjectContact } = await import("./objectResponsibility");
+    const result = deleteObjectContact("assignment");
+    if (status === 204) await expect(result).resolves.toBeUndefined();
+    else await expect(result).rejects.toMatchObject({ status });
+    const request = fetch.mock.calls[0]?.[0] as Request;
+    expect(request.method).toBe("DELETE");
+    expect(new URL(request.url).pathname).toBe("/api/v1/inventory/responsibility/contacts/assignment");
+  });
+
   it.each(bodylessEntities)("accepts a real 204 for %s", async entity => {
-    vi.resetModules();
-    vi.stubEnv("VITE_API_BASE_URL", "http://localhost");
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
     vi.stubGlobal("fetch", fetch);
     const { deleteResource } = await import("./api");
@@ -32,8 +44,6 @@ describe("Inventory bodyless DELETE", () => {
   });
 
   it.each(bodylessEntities)("rejects failed %s deletion and exposes only localized feedback", async entity => {
-    vi.resetModules();
-    vi.stubEnv("VITE_API_BASE_URL", "http://localhost");
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json({ error: { code: "CONFLICT", message: "private SQL detail" } }, { status: 409 })));
     const { deleteResource } = await import("./api");
     const { inventoryErrorMessage } = await import("./inventoryErrors");
@@ -43,8 +53,6 @@ describe("Inventory bodyless DELETE", () => {
   });
 
   it("propagates a forbidden FHRP deletion when the session is still valid", async () => {
-    vi.resetModules();
-    vi.stubEnv("VITE_API_BASE_URL", "http://localhost");
     const fetch = vi.fn()
       .mockResolvedValueOnce(Response.json({ error: { code: "FORBIDDEN", message: "private detail" } }, { status: 403 }))
       .mockResolvedValueOnce(Response.json({ id: "user" }));

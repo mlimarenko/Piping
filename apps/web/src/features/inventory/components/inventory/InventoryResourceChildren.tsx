@@ -43,7 +43,7 @@ function ChildRelationTable({ entity, parent, spec, returnTo }: { entity: Invent
       columns={columns} data={page?.items ?? []} getRowKey={row => row.id}
       emptyState={<p className="p-4 text-sm text-muted-foreground">{t("nestedEditor.empty", { entity: t(spec.title) })}</p>}
       loading={!failed && (needsType && types.isPending || table.query.isPending)}
-      error={failed ? new Error(t("dataTable.errorDescription")) : undefined}
+      error={failed}
       onRetry={() => typeUnavailable ? types.refetch() : table.query.refetch()}
       pagination={page && !failed ? { page: table.page, pageSize: table.pageSize, total: page.total, onPageChange: table.setPage, onPageSizeChange: table.setPageSize } : undefined} />
   </section>;

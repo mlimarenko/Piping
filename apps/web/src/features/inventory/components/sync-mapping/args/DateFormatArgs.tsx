@@ -1,49 +1,47 @@
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 import { z } from "zod";
 import { Input } from "@/shared/ui-primitives/input";
-import { Button } from "@/shared/ui-primitives/button";
-import { cn } from "@/shared/lib/utils";
 import FormField from "@/shared/ui-shared/FormField";
 import type { ArgsFormProps } from "../OperatorArgsForm";
 
-/**
- * date_format(field, fmt) — format date field.
- * Args: { field: string, format: string }
- * Common formats as quick-pick chips.
- */
+const hasFieldSegment = (path: string) =>
+  path.split(".").some((segment) => segment.trim().length > 0);
 
-const QUICK_FORMATS = [
-  { label: "ISO8601", value: "%Y-%m-%dT%H:%M:%SZ" },
-  { label: "YYYY-MM-DD", value: "%Y-%m-%d" },
-  { label: "Unix timestamp", value: "%s" },
-] as const;
+const isNotBlank = (value: string) => value.trim().length > 0;
 
 const schema = z.object({
-  field: z.string().min(1, "Field path is required"),
-  format: z.string().min(1, "Format string is required"),
+  field: z.string().refine(hasFieldSegment),
+  fmt_in: z.string().refine(isNotBlank),
+  fmt_out: z.string().refine(isNotBlank),
 });
 
 const DateFormatArgs = ({ args, onChange, disabled }: ArgsFormProps) => {
   const { t } = useTranslation();
+  const id = useId();
+  const fieldId = `${id}-field`;
+  const fmtInId = `${id}-fmt-in`;
+  const fmtOutId = `${id}-fmt-out`;
   const field = (args.field as string | undefined) ?? "";
-  const format = (args.format as string | undefined) ?? "%Y-%m-%dT%H:%M:%SZ";
+  const fmtIn = typeof args.fmt_in === "string" ? args.fmt_in : "";
+  const fmtOut = typeof args.fmt_out === "string" ? args.fmt_out : "";
 
-  const result = schema.safeParse({ field, format });
+  const result = schema.safeParse({ field, fmt_in: fmtIn, fmt_out: fmtOut });
   const err = (path: string) =>
-    !result.success
-      ? result.error.issues.find((i) => i.path[0] === path)?.message
+    !result.success && result.error.issues.some((i) => i.path[0] === path)
+      ? t("required")
       : undefined;
 
   return (
     <div className="space-y-2">
       <FormField
-        htmlFor="datefmt-field"
+        htmlFor={fieldId}
         label={t("sync.mapping.args.fieldPath", "Field path")}
         required
         error={err("field")}
       >
         <Input
-          id="datefmt-field"
+          id={fieldId}
           className="h-9 text-sm font-mono border-input/30 mt-1"
           placeholder="created_at"
           value={field}
@@ -52,38 +50,34 @@ const DateFormatArgs = ({ args, onChange, disabled }: ArgsFormProps) => {
         />
       </FormField>
       <FormField
-        htmlFor="datefmt-format"
-        label={t("sync.mapping.args.format", "Format")}
+        htmlFor={fmtInId}
+        label={t("sync.mapping.args.inputFormat", "Input format")}
         required
-        error={err("format")}
+        error={err("fmt_in")}
       >
         <Input
-          id="datefmt-format"
+          id={fmtInId}
           className="h-9 text-sm font-mono border-input/30 mt-1"
-          placeholder="%Y-%m-%dT%H:%M:%SZ"
-          value={format}
+          placeholder="%Y-%m-%d"
+          value={fmtIn}
           disabled={disabled}
-          onChange={(e) => onChange({ ...args, format: e.target.value })}
+          onChange={(e) => onChange({ ...args, fmt_in: e.target.value })}
         />
-        {/* Quick-pick chips */}
-        {!disabled && (
-          <div className="flex gap-1 mt-1.5 flex-wrap">
-            {QUICK_FORMATS.map((qf) => (
-              <Button
-                key={qf.value}
-                variant="outline"
-                size="sm"
-                className={cn(
-                  "h-5 text-sm px-1.5",
-                  format === qf.value && "border-primary/50 text-primary",
-                )}
-                onClick={() => onChange({ ...args, format: qf.value })}
-              >
-                {qf.label}
-              </Button>
-            ))}
-          </div>
-        )}
+      </FormField>
+      <FormField
+        htmlFor={fmtOutId}
+        label={t("sync.mapping.args.outputFormat", "Output format")}
+        required
+        error={err("fmt_out")}
+      >
+        <Input
+          id={fmtOutId}
+          className="h-9 text-sm font-mono border-input/30 mt-1"
+          placeholder="%d.%m.%Y"
+          value={fmtOut}
+          disabled={disabled}
+          onChange={(e) => onChange({ ...args, fmt_out: e.target.value })}
+        />
       </FormField>
     </div>
   );

@@ -12,7 +12,7 @@ export function InspectorAction({ label, className, ...props }: ComponentProps<t
     <TooltipProvider delayDuration={300}>
       <Tooltip>
         <TooltipTrigger asChild>
-          <Button {...props} type={props.asChild ? undefined : "button"} variant="ghost" size="icon" aria-label={label} className={cn(
+          <Button {...props} type={props.asChild ? undefined : "button"} variant="ghost" size="icon-xs" aria-label={label} className={cn(
             "size-9 shrink-0 [@media(pointer:fine)]:size-7 [&_svg]:size-3",
             "[@media(hover:hover)_and_(pointer:fine)]:opacity-0 [@media(hover:hover)_and_(pointer:fine)]:group-hover/inspector-row:opacity-100 [@media(hover:hover)_and_(pointer:fine)]:group-focus-within/inspector-row:opacity-100",
             className,

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useState, useCallback, useRef, useEffect, useLayoutEffect, useMemo, type ReactNode } from "react";
 import { Link, NavigationType, useLocation, useNavigate, useNavigationType, useSearchParams } from "react-router";
 import { promoteInventoryOrdering } from "@/shared/settings/inventoryOrdering";
 import { AUTO_PREFERRED_ORDER } from "@/shared/settings/treeConfig";
@@ -38,12 +38,15 @@ import SessionLaunchDialog from "@/features/connections/components/connections/S
 import { useSessionLaunch } from "@/features/connections/hooks/useSessionLaunch";
 import type { ConnectionTarget, OpenSessionResponse, ViewerSessionStatus } from "@/shared/api/types";
 import { Button } from "@/shared/ui-primitives/button";
-import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
+import { Hint } from "@/shared/ui-shared/Hint";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 import { Dialog, DialogContent } from "@/shared/ui-primitives/dialog";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { MatchHighlight } from "@/shared/ui-shared/MatchHighlight";
 import DataTable from "@/shared/ui-shared/DataTable";
+import { TablePagination, type TablePaginationProps } from "@/shared/ui-shared/Pagination";
 import type { Column, DataTableSortState } from "@/shared/ui-shared/DataTable";
 import { useTableColumnVisibility } from "@/shared/ui-shared/useTableColumnVisibility";
 import {
@@ -63,7 +66,6 @@ import { getTauriInvoke, isPipingDesktopShell } from "@/app/desktop/runtime";
 import { notify } from "@/shared/lib/notifications";
 import { sshCloseMessage } from "@/features/connections/sshCloseMessage";
 import InspectorPane from "@/shared/ui-shared/InspectorPane";
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { connectionTargetFallbackIcon } from "@/shared/entity-icon-utils";
 import { EntityIcon } from "@/shared/entity-icons";
 import ConnectionsFilters from "@/features/connections/components/connections/ConnectionsFilters";
@@ -84,7 +86,6 @@ import {
   deletePublicConnectionFilterPreset,
   listPublicConnectionFilterPresets,
 } from "@/features/connections/filter-presets-api";
-import ConnectionInspector from "@/features/connections/components/connections/ConnectionInspector";
 import ConnectionsPanel, { type DockPosition } from "@/features/connections/components/connections/ConnectionsPanel";
 import { preloadLiveSessionProtocol } from "@/features/connections/components/connections/liveSessionLoaders";
 import TreeView from "@/features/connections/components/connections/TreeView";
@@ -111,18 +112,17 @@ import {
   listProjects,
   type PlaybookRunGroup,
   type PlaybookRunGroupCreated,
-  type PlaybookTargetAssignment,
-  type JobTemplateVarsSchema,
-  getJobTemplateVarsSchema,
 } from "@/features/playbooks/api";
 import PlaybookLaunchDialog, { type PlaybookLaunchIntent } from "@/features/playbooks/PlaybookLaunchDialog";
+import { ManagedLaunchDialog, type HostLaunchContext } from "@/features/playbooks/ManagedLaunchPreparation";
+import { canPrepareHostPlaybooks, isRunnableHostPlaybookAssignment, type PrepareHostPlaybook } from "@/features/playbooks/hostPlaybookActions";
 import {
   toPlaybookLaunchTarget,
+  toSelectedHost,
   type PlaybookLaunchTargetProjection,
 } from "@/features/playbooks/hostSelection";
 import { launchJobOnTargets } from "@/features/playbooks/launchJobOnTargets";
-import { effectiveParameters, jobVarsSchema, missingRequiredParameters, parseParameterValues, type Extravars } from "@/features/playbooks/varsSchema";
-import { jobVarsSchemaQueryKey, useJobVarsSchema } from "@/features/playbooks/useJobVarsSchema";
+import { useJobVarsSchema } from "@/features/playbooks/useJobVarsSchema";
 import { launchResourceFromQuery } from "@/features/playbooks/launchReadiness";
 import { AUTOMATION_SECRETS_QUERY_KEY, listAutomationSecrets } from "@/features/automation-secrets/api";
 import { type RunDetailTarget } from "@/features/playbooks/RunDetailPanel";
@@ -589,7 +589,10 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const [savedViewMode, setViewModeState] = useState<ViewMode>(() =>
     persistedWorkspace.viewMode,
   );
-  const viewMode = searchParams.get(CONNECTIONS_VIEW_PARAM) === "tree" ? "tree" : savedViewMode;
+  // A shared /connections link may name any catalogue view. The requested view
+  // wins for that entry; the saved preference remains the ordinary default.
+  const requestedViewMode = searchParams.get(CONNECTIONS_VIEW_PARAM);
+  const viewMode = isViewMode(requestedViewMode) ? requestedViewMode : savedViewMode;
   const [filterState, setFilterStateRaw] = useState<FilterState>(() =>
     toFilterState(persistedWorkspace),
   );
@@ -645,7 +648,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   });
   const publicFilterPresets = publicFilterPresetsQuery.data ?? [];
   const isMobileSession = useSessionTouchLayout();
-  const { can } = usePermissions();
+  const { can, scopeKey } = usePermissions();
   const staticTableColumnKeys = useMemo(
     () => new Set<string>(CONNECTION_TARGETS_TABLE_CONFIG.viewColumns),
     [],
@@ -789,27 +792,23 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       void queryClient.cancelQueries({ queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "ranked-search"] });
     }
   }, [revealNavigationKey, setTablePage, setSearchQuery, normalizedSearch, queryClient]);
-  const clearSearch = useCallback(() => {
-    setSearchInput({ navigationKey: revealNavigationKey, value: "" });
-    setTablePage(0);
-    setSearchQuery("");
-    window.requestAnimationFrame(() => searchInputRef.current?.focus());
-  }, [revealNavigationKey, setTablePage, setSearchQuery]);
   const setViewMode = (mode: ViewMode) => {
     setTablePage(0);
-    if (searchParams.has(CONNECTIONS_VIEW_PARAM)) {
+    setWorkspaceInitialized(true);
+    viewModeRef.current = mode;
+    setViewModeState(mode);
+    setPersistedWorkspace(toPersistedFilters(mode, filterStateRef.current));
+    // Keep the chosen view shareable and authoritative for this entry: the
+    // catalogue link, a reload and a browser return resolve the same view.
+    if (searchParams.get(CONNECTIONS_VIEW_PARAM) !== mode) {
       setSearchParams((prev) => {
         const next = new URLSearchParams(prev);
-        next.delete(CONNECTIONS_VIEW_PARAM);
+        next.set(CONNECTIONS_VIEW_PARAM, mode);
         if (searchInputValue) next.set(CONNECTIONS_QUERY_PARAM, searchInputValue);
         else next.delete(CONNECTIONS_QUERY_PARAM);
         return next;
       }, { replace: true });
     }
-    setWorkspaceInitialized(true);
-    viewModeRef.current = mode;
-    setViewModeState(mode);
-    setPersistedWorkspace(toPersistedFilters(mode, filterStateRef.current));
   };
   const [selectedIdentity, setSelectedIdentity] = useState<{ host: string } | { group: ConnectionsGroupIdentity } | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -868,6 +867,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const [sessionFocusRequest, setSessionFocusRequest] = useState(0);
   const inspectorOpenerRef = useRef<{ element: HTMLElement | null; session: boolean }>({ element: null, session: false });
   const inspectorFocusFrameRef = useRef<number | null>(null);
+  const inspectorContentRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     if (!visible) {
       if (inspectorFocusFrameRef.current !== null) window.cancelAnimationFrame(inspectorFocusFrameRef.current);
@@ -919,17 +919,61 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     if (!opener.session || isMobileSession) {
       inspectorFocusFrameRef.current = window.requestAnimationFrame(() => {
         inspectorFocusFrameRef.current = null;
+        if (document.activeElement !== document.body) return;
         if (opener.element?.isConnected) opener.element.focus();
         else searchInputRef.current?.focus();
       });
     }
   }, [dismissInspector, focusSession, isMobileSession]);
+  // Entering the inspector moves focus into it; the opener stays remembered so
+  // closing returns focus to the row, card or marker that started the visit.
+  useEffect(() => {
+    if (!visible || !inspectorOpen) return;
+    const content = inspectorContentRef.current;
+    const pane = content?.closest<HTMLElement>('aside, [role="dialog"]');
+    if (!pane) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (!pane.isConnected || pane.contains(document.activeElement)) return;
+      pane.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [inspectorOpen, visible]);
+  // One Escape owner for the connections inspector on every viewport. It runs
+  // in the window capture phase so a focused header icon tooltip (InspectorAction
+  // opens on focus, and its Radix layer otherwise consumes Escape first) cannot
+  // leave the mobile Sheet open. Focus inside a nested dialog is outside this
+  // content, and an open menu/listbox/alert dialog keeps its own Escape.
+  useEffect(() => {
+    if (!visible || !inspectorOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      const content = inspectorContentRef.current;
+      const target = event.target;
+      if (!content || !(target instanceof Node)) return;
+      const pane = content.closest<HTMLElement>('aside, [role="dialog"]');
+      if (!content.contains(target) && !pane?.contains(target)) return;
+      if (target instanceof Element && target.closest("select")) return;
+      if (document.querySelector('[role="menu"][data-state="open"], [role="listbox"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
+      // A nested dialog (credentials, filters, metrics) owns Escape while open;
+      // the inspector's own Sheet contains this content and is not blocking.
+      if ([...document.querySelectorAll('[role="dialog"][data-state="open"]')].some(dialog => !dialog.contains(content))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeInspector();
+    };
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  }, [closeInspector, inspectorOpen, visible]);
+
   // Ad-hoc credentials dialog context (mounted once at the workspace level so
   // its portal never competes with the session panel).
   const [bulkSelectionMode, setBulkSelectionMode] = useState(false);
   const [bulkSelectedHostIds, setBulkSelectedHostIds] = useState<Set<string>>(() => new Set());
   const [bulkLaunchDialogOpen, setBulkLaunchDialogOpen] = useState(false);
-  const [pendingHostLaunch, setPendingHostLaunch] = useState<{ host: ConnectionTarget; item: PlaybookTargetAssignment; varsSchema?: JobTemplateVarsSchema } | null>(null);
+  const [pendingHostLaunch, setPendingHostLaunch] = useState<(HostLaunchContext & { contextKey: string }) | null>(null);
+  const hostLaunchContextKey = JSON.stringify([scopeKey, location.key, viewMode, selectedIdentity]);
+  const activeHostLaunch = pendingHostLaunch?.contextKey === hostLaunchContextKey && visible ? pendingHostLaunch : null;
+  if (pendingHostLaunch && !activeHostLaunch) setPendingHostLaunch(null);
   const [bulkLaunchJobId, setBulkLaunchJobId] = useState("");
   const [showFilters, setShowFilters] = useState(false);
   const [tableColumnFilterRequested, setTableColumnFilterRequested] = useState(false);
@@ -1379,6 +1423,8 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const orderingIdentity = JSON.stringify({ ordering: explicitOrdering ?? null, groupOrder: activeGroupOrder });
   const workspaceFacets = useMemo(() => serializeFilterState(filterState), [filterState]);
   const catalogueEnabled = visible && cataloguePreferencesReady;
+  // Avoid fetching the full catalogue twice while the grouping loads.
+  const groupingReady = !treeConfigLoading || (selectedIdentity !== null && "host" in selectedIdentity);
   const inventoryTableFilters = useMemo(
     () => sanitizeDataTableColumnFilters(tableColumnFilters, staticTableColumnKeys),
     [staticTableColumnKeys, tableColumnFilters],
@@ -1475,7 +1521,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     // The full inventory supplies tree/card views, filter options, group
     // inspectors and cross-page selection. In table mode, defer this heavy
     // full-catalogue fetch until an actual consumer requests it.
-    enabled: query => catalogueEnabled && fullCatalogueNeeded && (viewCatalogueReady || query.state.data !== undefined),
+    enabled: query => catalogueEnabled && groupingReady && fullCatalogueNeeded && (viewCatalogueReady || query.state.data !== undefined),
     refetchInterval: CONNECTION_WORKSPACE_REFRESH_MS,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
@@ -1505,17 +1551,16 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const demoTableQuery = demoTableIsFiltered ? filteredDemoTableQuery : hostsQuery;
 
   // Measure the workspace, not a column that changes width when details open.
-  const workspaceRef = useRef<HTMLDivElement>(null);
   const [workspaceBounds, setWorkspaceBounds] = useState({ width: 1200, height: 600 });
-  useEffect(() => {
-    if (!workspaceRef.current) return;
-    const ro = new ResizeObserver((entries) => {
-      for (const e of entries) {
-        setWorkspaceBounds({ width: e.contentRect.width, height: e.contentRect.height });
+  const observeWorkspace = useCallback((element: HTMLDivElement | null) => {
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry?.contentRect.width) {
+        setWorkspaceBounds({ width: entry.contentRect.width, height: entry.contentRect.height });
       }
     });
-    ro.observe(workspaceRef.current);
-    return () => ro.disconnect();
+    observer.observe(element);
+    return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
@@ -2003,7 +2048,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const bulkProjectsQuery = useQuery({
     queryKey: ["playbooks", "projects", "connections-bulk-launch"],
     queryFn: () => listProjects({ limit: 100, offset: 0 }),
-    enabled: bulkLaunchDialogOpen || pendingHostLaunch !== null,
+    enabled: bulkLaunchDialogOpen,
   });
   const bulkLaunchJobs = useMemo(
     () => bulkJobsQuery.data?.items ?? [],
@@ -2014,7 +2059,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const bulkSecretsQuery = useQuery({
     queryKey: AUTOMATION_SECRETS_QUERY_KEY,
     queryFn: listAutomationSecrets,
-    enabled: bulkLaunchDialogOpen || pendingHostLaunch !== null,
+    enabled: bulkLaunchDialogOpen,
   });
   const bulkLaunchIntent: PlaybookLaunchIntent | null = bulkLaunchDialogOpen
     ? { jobTemplateId: bulkLaunchJobId }
@@ -2073,35 +2118,30 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       return true;
     });
   };
-  const bulkQueryIdentity = JSON.stringify([viewMode, tableQueryIdentity, searchInputValue.trim()]);
-  const bulkQueryIdentityRef = useRef(bulkQueryIdentity);
-  useLayoutEffect(() => { bulkQueryIdentityRef.current = bulkQueryIdentity; }, [bulkQueryIdentity]);
-  const selectVisibleMutation = useMutation({
-    mutationFn: async () => {
-      if (!normalizedSearch) {
-        const page = await listConnectionTargets({
-          ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets,
-          filters: viewMode === "table" ? tableServerFilters : undefined,
-        });
-        return { page, identity: bulkQueryIdentity };
-      }
-      const items: ConnectionTarget[] = [];
-      let total: number;
-      do {
-        const page = await listConnectionTargetPage({ limit: 50000, offset: items.length, search: normalizedSearch, ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets, filters: effectiveSearchFilters });
-        items.push(...page.items);
-        total = page.total;
-        if (page.items.length === 0) break;
-      } while (items.length < total);
-      return { page: { items }, identity: bulkQueryIdentity };
+  const matchRequest = useRef<AbortController | null>(null);
+  const { mutate: selectMatches, isPending: selectingMatches, reset: resetMatches } = useMutation({
+    mutationFn: async (signal: AbortSignal) => {
+      if (demoTableReady) return demoFilteredRows;
+      const { items } = await listConnectionTargets({
+        search: normalizedSearch || undefined,
+        ordering: explicitOrdering, groupOrder: activeGroupOrder, facets: workspaceFacets,
+        filters: effectiveSearchFilters,
+      }, signal);
+      return items;
     },
-    onSuccess: ({ page, identity }) => {
-      if (identity !== bulkQueryIdentityRef.current) return;
-      setBulkSelectionMode(true);
-      setBulkSelectedHostIds(current => new Set([...current, ...page.items.map(host => host.id)]));
+    onSuccess: (items, signal) => {
+      if (!signal.aborted) setBulkSelectedHostIds(current => new Set([...current, ...items.map(host => host.id)]));
     },
-    onError: () => notify("error", t("unknownError")),
+    onError: (_, signal) => {
+      if (!signal.aborted) notify("error", t("unknownError"));
+    },
   });
+  useLayoutEffect(() => () => {
+    if (!matchRequest.current) return;
+    matchRequest.current.abort();
+    matchRequest.current = null;
+    resetMatches();
+  }, [visible, bulkSelectionMode, viewMode, tableQueryIdentity, searchInputValue, bulkSelectedHostIds, resetMatches]);
   const handleBulkLaunchSelectedTargets = () => {
     if (bulkSelectedHosts.length === 0) {
       notify("warning", t("connections.bulkLaunch.noSelection"));
@@ -2197,12 +2237,6 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         openDeviceConsole(host);
         return;
       }
-      if (protocol === "vnc") {
-        void preloadLiveSessionProtocol("vnc").catch(() => {
-          // Keep connect authoritative; preload only moves chunk evaluation out
-          // of the post-API attach path in slower desktop WebViews.
-        });
-      }
       const openInNewTab = shouldOpenConnectionInNewTab(openInNewTabSetting, protocol);
       const reservedWindow = openInNewTab ? reserveDetachedBrowserWindow(connectionWindowWidth, connectionWindowHeight) : null;
       // Reuse an existing session for the same host+protocol (only when no specific account is chosen).
@@ -2225,6 +2259,10 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           activatePanelSession(existing, { showPanel: true, expanded: true });
           return;
         }
+      }
+      if (!reservedWindow) {
+        // Fetch the viewer alongside the session request. Lazy loading still handles errors.
+        void preloadLiveSessionProtocol(protocol).catch(() => {});
       }
       void sessionLaunch.launch({ hostId: host.id, protocol, entryId }, { kind: "new", host, openInNewTab, reservedWindow }, username).catch((error: unknown) => {
         closeReservedBrowserWindow(reservedWindow);
@@ -2270,51 +2308,34 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     );
   };
 
-  const hostJobLaunch = useApiMutation({
-    retry: false,
-    mutationFn: ({ host, item, extraVars }: { host: ConnectionTarget; item: PlaybookTargetAssignment; extraVars?: Extravars }) => {
-      if (!can("EXECUTE", "PLAYBOOK_JOB_TEMPLATE") || !can("EXECUTE_NATIVE", "PLAYBOOK_JOB_TEMPLATE") || !item.assignment.enabled || !item.assignment.executable || item.assignment.job_template_id !== item.job_template.id || item.job_template.inventory.kind !== "managed") {
-        throw new Error(t("playbooks.page.errors.jobTemplateRequired"));
-      }
-      return launchJobOnTargets(item.assignment.job_template_id, [host], "connections.host_assignment", extraVars);
-    },
-    onSuccess: (created, { item }) => {
-      setPendingHostLaunch(null);
-      void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
-      handleRunStarted(created, item.assignment.name || item.job_template.name);
-    },
-    onError: (error) => notify("error", t([400, 422].includes(error.status)
-      ? "connections.bulkLaunch.selectionRejected"
-      : error.status === 403 ? "connections.bulkLaunch.forbidden" : "connections.bulkLaunch.launchFailed"), { source: "playbooks" }),
-  });
-  const launchHostJob = useCallback(async (host: ConnectionTarget, item: PlaybookTargetAssignment) => {
-    try {
-      const varsSchema = item.job_template.vars_schema?.kind === "project_file" ? await queryClient.fetchQuery({ queryKey: jobVarsSchemaQueryKey(item.job_template), queryFn: () => getJobTemplateVarsSchema(item.job_template.id) }) : undefined;
-      const schema = jobVarsSchema(item.job_template.vars_schema, varsSchema);
-      const values = effectiveParameters(schema, parseParameterValues(JSON.stringify(item.job_template.options.extra_vars)), {});
-      if (missingRequiredParameters(schema, values).length) { setPendingHostLaunch({ host, item, varsSchema }); return; }
-      hostJobLaunch.mutate({ host, item });
-    } catch { notify("error", t("playbooks.parameters.schemaFailed"), { source: "playbooks" }); }
-  }, [hostJobLaunch, queryClient, t]);
-
+  const prepareHostPlaybook = useCallback<PrepareHostPlaybook>((host, item, getOpener) => {
+    const job = item.job_template;
+    if (!canPrepareHostPlaybooks(can) || !isRunnableHostPlaybookAssignment(item) || item.assignment.job_template_id !== job.id) return;
+    const inspectorOpener = selectedIdentity && "host" in selectedIdentity && selectedIdentity.host === host.id
+      ? inspectorOpenerRef.current.element
+      : null;
+    setPendingHostLaunch({
+      contextKey: hostLaunchContextKey,
+      target: toSelectedHost(host),
+      templateId: job.id,
+      projectId: job.project_id,
+      revisionId: job.revision.kind === "fixed" ? job.revision.revision_id : undefined,
+      returnFocus: () => {
+        const opener = getOpener();
+        return opener?.isConnected ? opener : inspectorOpener?.isConnected ? inspectorOpener : searchInputRef.current;
+      },
+    });
+  }, [can, hostLaunchContextKey, selectedIdentity]);
 
   const renderTableQuickAccess = useCallback(
     (host: ConnectionTarget) => (
       <div className="flex flex-nowrap items-center gap-1">
-        <Button
-          variant="ghost"
-          size="sm"
-          className="shrink-0 whitespace-nowrap"
-          onClick={(event) => { event.stopPropagation(); inspectHost(host); }}
-        >
-          {t("connections.details")}
-        </Button>
         <QuickAccessButtons
           host={host}
           config={catalogueTreeConfig.quickAccess}
           onConnect={openSession}
           onOpenAdHoc={setAdHocContext}
-          onPlaybookQuickAction={launchHostJob}
+          onPlaybookQuickAction={prepareHostPlaybook}
           variant="table"
           intent={tableIntentFor(host.id)}
           intentExplicit={tableIntentExplicit(host.id)}
@@ -2322,14 +2343,12 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       </div>
     ),
     [
-      inspectHost,
       openSession,
       setAdHocContext,
-      launchHostJob,
+      prepareHostPlaybook,
       catalogueTreeConfig.quickAccess,
       tableIntentFor,
       tableIntentExplicit,
-      t,
     ],
   );
 
@@ -2447,24 +2466,24 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         sortable: true,
         getSortValue: (r) => r.name,
         render: (r) => (
-            <div className="flex items-center gap-2">
+            <div className="flex w-max min-w-[min(12rem,var(--table-name-width))] max-w-(--table-name-width) items-center gap-[min(.5rem,8px)]">
               <EntityIcon
                 fallback={connectionTargetFallbackIcon(r)}
                 iconName={r.roleIconName}
                 customDataUrl={r.roleIconDataUrl}
-                className="h-6 w-6 rounded-md bg-accent text-primary"
-                iconClassName="h-3.5 w-3.5"
+                className="size-6 rounded-md bg-accent text-primary @max-[24rem]:hidden"
+                iconClassName="size-3.5"
               />
               <HostListStatus
                 status={r.status}
                 selection={hostSelectionsError ? undefined : hostSelectionsByHost.get(r.id)}
                 entry={hostLabelsByHost.get(r.id)}
               />
-              <div className="min-w-0">
-                <TooltipText className="block max-w-48 font-medium text-foreground">
-                  <MatchHighlight text={r.name} query={normalizedSearch} />
-                </TooltipText>
-                <span className="block max-w-48 truncate text-xs text-muted-foreground">
+              <div className="min-w-0 max-w-48">
+                <CatalogNameButton onClick={() => inspectHost(r)}>
+                  <span><MatchHighlight text={r.name} query={normalizedSearch} /></span>
+                </CatalogNameButton>
+                <span className="block whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {hostSubtitle([r.platform, r.deviceType])}
                 </span>
                 {r.searchHit && <ConnectionSearchHitDetails host={r} query={normalizedSearch} showsAddress={tableShowsPrimaryIp} />}
@@ -2574,7 +2593,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         render: (r) => renderTableQuickAccess(r),
       },
     }),
-    [normalizedSearch, renderTableQuickAccess, t, tableFilterOptions, hostLabelsByHost, hostSelectionsByHost, hostSelectionsError, tableShowsPrimaryIp],
+    [inspectHost, normalizedSearch, renderTableQuickAccess, t, tableFilterOptions, hostLabelsByHost, hostSelectionsByHost, hostSelectionsError, tableShowsPrimaryIp],
   );
   const columns = useMemo(
     () => CONNECTION_TARGETS_TABLE_CONFIG.viewColumns
@@ -2631,7 +2650,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
   const catalogueHasConstraints = searchActive || activeFilterCount > 0 ||
     (viewMode === "table" && Object.values(sanitizedTableColumnFilters).some(values => values.length > 0));
   const resetCatalogue = () => {
-    clearSearch();
+    changeSearchInput("");
     setFilterState(deserializeFilterState({}));
     setTableColumnFilters({});
     searchInputRef.current?.focus();
@@ -2682,9 +2701,9 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       // narrows when a session panel docks beside it, and the view labels must
       // collapse to icons on the container's width, not the viewport's.
     >
-      <div className="flex w-full min-w-0 flex-wrap items-center gap-2 @[600px]:flex-nowrap">
+      <div data-slot="workspace-toolbar" className="flex w-full min-w-0 flex-wrap items-center gap-x-[6px] gap-y-[8px] @[600px]:flex-nowrap @[600px]:gap-2">
         {!persistedLoading && (
-          <div role="group" aria-label={t("connections.viewSelection")} className="flex shrink-0 items-center gap-1.5">
+          <div role="group" aria-label={t("connections.viewSelection")} className="flex min-w-0 flex-wrap items-center gap-[6px]">
             {(["tree", "cards", "table", "map"] as ViewMode[]).filter(mode => mode !== "map" || can("READ", "INVENTORY")).map(mode => {
               const label = t(`connections.views.${mode}`);
               return <TogglePill key={mode} active={viewMode === mode} onClick={() => setViewMode(mode)} shape="md"
@@ -2708,9 +2727,8 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
                 setSearchQuery(searchInputValue);
               }
             }}
-            onClear={clearSearch}
             clearLabel={t("connections.clearSearch")}
-            placeholder={isMobile ? t("connections.searchShort") : t("connections.searchPlaceholder")}
+            placeholder={t("connections.searchPlaceholder")}
             containerClassName="sm:w-full"
             className="pl-8 focus:bg-accent"
           />
@@ -2718,7 +2736,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         {persistedLoading ? (
           <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground shrink-0" />
         ) : (
-          <>
+          <div className="flex shrink-0 items-center gap-[6px]">
             <Hint content={t("connections.filters")}><Button variant="ghost" size="sm"
               ref={filtersButtonRef}
               type="button"
@@ -2765,37 +2783,39 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
                 )}
               </DropdownMenuContent>
             </DropdownMenu>
-          </>
+          </div>
         )}
       </div>
       {!persistedLoading && bulkSelectionMode && (
-        <div className="flex w-full min-w-0 flex-wrap items-center gap-1 rounded-md border border-border bg-card px-1.5 py-1 text-xs text-muted-foreground">
-          <span className="shrink-0 px-1 font-medium text-foreground/80">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-1 rounded-md bg-card px-[6px] py-1 text-xs">
+          <span className="min-w-0 px-1 font-medium [overflow-wrap:anywhere]">
             {t("connections.bulkLaunch.selectedCount", { count: bulkSelectedHosts.length })}
           </span>
           <Button variant="ghost" size="sm"
             type="button"
-            onClick={() => selectVisibleMutation.mutate()}
-            disabled={selectVisibleMutation.isPending || searchPending}
-            className="h-9 rounded px-3 text-sm font-medium hover:bg-accent hover:text-foreground"
+            onClick={() => {
+              matchRequest.current = new AbortController();
+              selectMatches(matchRequest.current.signal);
+            }}
+            loading={selectingMatches}
+            disabled={catalogueUnavailable || catalogueError || (tableMetricsRequested && !demoTableReady && !tableMetricsLimited)}
           >
-            {t("connections.bulkLaunch.selectVisible")}
+            {t("connections.bulkLaunch.selectMatches")}
           </Button>
-          <Button variant="ghost" size="sm"
+          <Button size="sm"
             type="button"
             onClick={handleBulkLaunchSelectedTargets}
-            disabled={bulkSelectedHosts.length === 0}
-            className="inline-flex h-9 items-center gap-2 rounded bg-primary px-3 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-45"
+            disabled={!bulkSelectedHosts.length || selectingMatches}
           >
             <PlayCircle className="h-3 w-3" />
             <span>{t("connections.bulkLaunch.launchSelected")}</span>
           </Button>
-          <Hint content={t("connections.bulkLaunch.clearSelection")}><Button variant="ghost" size="sm"
+          <Hint content={t("connections.bulkLaunch.clearSelection")}><Button variant="ghost" size="icon-sm"
             type="button"
             onClick={clearBulkSelection}
             disabled={bulkSelectedHosts.length === 0}
             aria-label={t("connections.bulkLaunch.clearSelection")}
-            className="inline-flex h-9 w-9 items-center justify-center rounded hover:bg-accent hover:text-foreground disabled:cursor-not-allowed disabled:opacity-45"
+            className="size-[44px]"
           >
             <X className="h-3 w-3" />
           </Button></Hint>
@@ -2820,10 +2840,18 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
         : null
     : null;
 
+  const pagination: TablePaginationProps = {
+    page: effectiveTablePage,
+    pageSize: tablePageSize,
+    total: tableTotal,
+    onPageChange: page => setTablePagination({ query: tableQueryIdentity, page }),
+    onPageSizeChange: size => { setTablePageSize(size); setTablePage(0); },
+  };
+
   /** One frame for every view: the toolbar row and the content inset must not
       differ between tree, cards, table and map. */
   const catalogueFrame = (content: ReactNode) => (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto scroll-py-2">
       <div className="flex w-full min-w-0 shrink-0 flex-col gap-1">
         <div className="flex w-full min-w-0 items-center">
           {renderToolbar()}
@@ -2834,36 +2862,34 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           </p>
         )}
       </div>
-      <div className="flex min-h-0 flex-1 flex-col gap-4">
+      <div className={`flex flex-1 flex-col gap-4 ${viewMode === "map" || viewMode === "table" ? "min-h-min" : "min-h-[180px]"}`}>
         {content}
       </div>
-      {searchActive && viewMode !== "table" && !catalogueUnavailable && !catalogueError && searchHostsQuery.data && filtered.length > 0 && (
-        <div className="flex items-center justify-between gap-2 text-sm">
-          <Button variant="outline" size="sm" disabled={pageForQuery === 0} onClick={() => setTablePagination({ query: tableQueryIdentity, page: pageForQuery - 1 })}>{t("inventorySearch.previous")}</Button>
-          <span>{pageForQuery * tablePageSize + 1}–{pageForQuery * tablePageSize + filtered.length} / {tableTotal}</span>
-          <Button variant="outline" size="sm" disabled={(pageForQuery + 1) * tablePageSize >= tableTotal} onClick={() => setTablePagination({ query: tableQueryIdentity, page: pageForQuery + 1 })}>{t("inventorySearch.next")}</Button>
-        </div>
+      {searchActive && viewMode !== "table" && !catalogueUnavailable && !catalogueError && (tableTotal > tablePageSize || pageForQuery > 0) && (
+        <TablePagination compact {...pagination} />
       )}
     </div>
   );
 
   const renderMainContent = () => {
-    if (catalogueUnavailable && viewMode !== "table") {
-      return catalogueFrame(catalogueFeedback);
-    }
     if (viewMode === "map") {
       return catalogueFrame(<>
         {catalogueFeedback}
-        {!can("READ", "INVENTORY") ? <div role="status" className="p-8 text-center text-sm text-muted-foreground">{t("connections.map.permission")}</div> : filtered.length === 0 ? catalogueEmpty :
+        {!can("READ", "INVENTORY") ? <div role="status" className="p-8 text-center text-sm text-muted-foreground">{t("connections.map.permission")}</div> : !catalogueUnavailable && filtered.length === 0 ? catalogueEmpty :
+          <Activity mode={catalogueUnavailable ? "hidden" : "visible"}>
           <Suspense fallback={<div role="status" className="p-8 text-sm text-muted-foreground">{t("connections.map.loading")}</div>}>
             <WorkspaceMap targets={filtered} selectedTarget={effectiveSelectedHost} onSelect={inspectHost}
               renderActions={(host, intent, intentExplicit) => <>
                 {host.searchHit && <ConnectionSearchHitDetails host={host} query={normalizedSearch} />}
                 <QuickAccessButtons host={host} config={catalogueTreeConfig.quickAccess} intent={intent} intentExplicit={intentExplicit}
-                  onConnect={openSession} onOpenAdHoc={setAdHocContext} onPlaybookQuickAction={launchHostJob} variant="table" />
+                   onConnect={openSession} onOpenAdHoc={setAdHocContext} onPlaybookQuickAction={prepareHostPlaybook} variant="table" />
               </>} />
-          </Suspense>}
+          </Suspense>
+          </Activity>}
       </>);
+    }
+    if (catalogueUnavailable && viewMode !== "table") {
+      return catalogueFrame(catalogueFeedback);
     }
     if (viewMode === "table") {
       return catalogueFrame(<>
@@ -2881,7 +2907,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
                   : t("connections.tableMetrics.targets")}
           </p> : undefined}
           columns={columns} data={tablePageRows} getRowKey={r => r.id}
-          selectedRow={effectiveSelectedHost} onRowClick={(row) => inspectHost(row)} className="flex-1"
+          selectedRow={effectiveSelectedHost} rowViewport="fill"
           rowIntentHandlers={(row) => tableRowIntentHandlers(row.id)}
           sortState={demoTableReady && effectiveMetricSort ? effectiveMetricSort : sanitizedTableSortState}
           onSortChange={handleTableSortChange}
@@ -2890,16 +2916,11 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           onColumnFilterOpenChange={(_key, open) => {
             if (open) setTableColumnFilterRequested(true);
           }}
-          selectable={bulkSelectionMode}
+          getSelectionLabel={bulkSelectionMode ? row => row.name : undefined}
           selectedKeys={bulkSelectedHostIds}
-          onSelectionChange={(keys) => {
-            const pageIds = new Set<string>(tablePageRows.map((row) => row.id));
-            const merged = new Set([...bulkSelectedHostIds].filter((id) => !pageIds.has(id)));
-            for (const id of keys) if (pageIds.has(id)) merged.add(id);
-            replaceBulkSelectedHostIds(merged);
-          }}
+          onSelectionChange={replaceBulkSelectedHostIds}
           virtualizeRows={{ threshold: 100, estimateSize: 37, overscan: 16 }}
-          pagination={{ page: effectiveTablePage, pageSize: tablePageSize, total: tableTotal, onPageChange: page => setTablePagination({ query: tableQueryIdentity, page }), onPageSizeChange: (size) => { setTablePageSize(size); setTablePage(0); } }}
+          pagination={pagination}
           emptyState={catalogueUnavailable || catalogueError ? <></> : catalogueEmpty}
         />
       </>);
@@ -2917,7 +2938,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             revealNavigationKey={revealNavigationKey}
             onConnect={openSession}
             onOpenAdHoc={setAdHocContext}
-            onPlaybookQuickAction={launchHostJob}
+             onPlaybookQuickAction={prepareHostPlaybook}
             quickAccessConfig={catalogueTreeConfig.quickAccess}
             bulkSelectionMode={bulkSelectionMode}
             bulkSelectedHostIds={bulkSelectedHostIds}
@@ -2942,7 +2963,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           revealReady={!treeConfigLoading}
           onConnect={openSession}
           onOpenAdHoc={setAdHocContext}
-          onPlaybookQuickAction={launchHostJob}
+           onPlaybookQuickAction={prepareHostPlaybook}
           selectedNode={effectiveSelectedNode}
           onSelectNode={inspectNode}
           config={catalogueTreeConfig}
@@ -2980,19 +3001,26 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     rememberPanelVisibility,
   ]);
 
-  const inspectorTarget = viewMode === "tree" ? effectiveSelectedNode : effectiveSelectedHost;
+  // One host card serves tree, table, cards and map: a tree node when the tree
+  // owns the selection, otherwise the selected catalogue host projected into
+  // the same node shape.
+  const inspectorNode: TreeNode | null = viewMode === "tree"
+    ? effectiveSelectedNode
+    : effectiveSelectedHost
+      ? { type: "host", id: effectiveSelectedHost.id, name: effectiveSelectedHost.name, host: effectiveSelectedHost, hosts: [effectiveSelectedHost] }
+      : null;
   const inspectorAlerts = inspectedMonitoringHostId && !hostSelectionsError &&
     resolvedSelectedMetrics(hostSelectionsByHost.get(inspectedMonitoringHostId)).length > 0
     ? hostLabelsByHost.get(inspectedMonitoringHostId)
     : undefined;
-  const inspector = visible && inspectorOpen && inspectorTarget ? (
+  const inspector = visible && inspectorOpen && inspectorNode ? (
     <InspectorPane
       width={inspectorWidth}
       onResize={rememberInspectorWidth}
       overlay={inspectorOverlay}
       mobile={isMobile}
       onClose={closeInspector}
-      title={inspectorTarget.name}
+      title={inspectorNode.name}
       outsideFilter={!!effectiveSelectedHost && (viewMode === "table"
         ? demoTableReady
           ? !demoFilteredRows.some(host => host.id === effectiveSelectedHost.id)
@@ -3001,32 +3029,23 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             && !viewCatalogueQuery.isFetching && tableTotal <= tablePageRows.length
         : !filtered.some(host => host.id === effectiveSelectedHost.id))}
     >
-      {viewMode === "tree" && effectiveSelectedNode ? (
+      <div ref={inspectorContentRef} className="contents">
         <TreeNodeInspector
-          node={effectiveSelectedNode}
+          node={inspectorNode}
+          playbookPlacement={viewMode === "cards" ? "card" : "inspector"}
           monitoringEntry={inspectorAlerts}
           onClose={closeInspector}
           onConnect={openSession}
-          onPlaybookQuickAction={launchHostJob}
+          onPlaybookQuickAction={prepareHostPlaybook}
           onOpenAdHoc={setAdHocContext}
           stacked
         />
-      ) : effectiveSelectedHost ? (
-        <ConnectionInspector
-          host={effectiveSelectedHost}
-          monitoringEntry={inspectorAlerts}
-          onClose={closeInspector}
-          onConnect={openSession}
-          onPlaybookQuickAction={launchHostJob}
-          onOpenAdHoc={setAdHocContext}
-          stacked
-        />
-      ) : null}
+      </div>
     </InspectorPane>
   ) : null;
 
   const renderWorkspace = () => (
-    <div ref={workspaceRef} className={workspaceRootClass(isMobile, isBottomDock)}>
+    <div ref={observeWorkspace} className={workspaceRootClass(isMobile, isBottomDock)}>
       <PageChrome title={t("routeTitles./connections")} visible={visible} />
       <div
         style={!isMobile && !isBottomDock && showPanel && hasOpenTabs ? { display: "contents" } : undefined}
@@ -3043,7 +3062,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
       <Dialog open={showFilters} onOpenChange={setShowFilters}>
         <DialogContent
           onCloseAutoFocus={event => { event.preventDefault(); filtersButtonRef.current?.focus(); }}
-          className="surface flex max-h-[85dvh] w-[min(42rem,calc(100vw-2rem))] flex-col overflow-hidden border-border/40 p-0 sm:max-w-2xl"
+          className="surface flex max-h-[calc(var(--app-overlay-height)-32px)] w-[min(42rem,calc(100vw-32px))] flex-col border-border/40 p-0 sm:max-w-2xl sm:p-0 [&>button]:right-2 [&>button]:top-2 [&>button]:size-[44px]"
           description={t("connections.filtersPanel.dialogDescription")}
         >
           <ConnectionsFilters
@@ -3087,6 +3106,7 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
             activePlaybookTabId={activePlaybookTabId}
             onSelectPlaybookTab={selectPlaybookTab}
             onClosePlaybookTab={closePlaybookTab}
+            onPlaybookLaunchCreated={handleRunStarted}
             onReorderSessions={(fromIndex, toIndex) => {
               setSessions((prev) => {
                 if (
@@ -3221,26 +3241,20 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
           : undefined}
         canLaunch={can("EXECUTE", "PLAYBOOK_JOB_TEMPLATE") && can("EXECUTE_NATIVE", "PLAYBOOK_JOB_TEMPLATE") && !bulkJobsQuery.isError && !bulkProjectsQuery.isError}
       />
-      {pendingHostLaunch && <PlaybookLaunchDialog
-        open quick intent={{ jobTemplateId: pendingHostLaunch.item.job_template.id }}
-        varsSchema={pendingHostLaunch.varsSchema ? { status: "ready", data: pendingHostLaunch.varsSchema } : undefined}
-        onOpenChange={(open) => { if (!open) setPendingHostLaunch(null); }}
-        onConfirm={(intent) => hostJobLaunch.mutate({ ...pendingHostLaunch, extraVars: intent.extraVars })}
-        jobTemplates={[pendingHostLaunch.item.job_template]} projects={bulkProjectsQuery.data?.items ?? []}
-        fixedTargets={[toPlaybookLaunchTarget(pendingHostLaunch.host)]}
-        secrets={launchResourceFromQuery(bulkSecretsQuery)}
-        onSelectedJobTemplateIdChange={() => undefined}
-        loading={bulkProjectsQuery.isPending} isSubmitting={hostJobLaunch.isPending}
-        referenceError={bulkProjectsQuery.isError ? t("connections.bulkLaunch.referenceFailed", { defaultValue: "Could not load jobs or projects." }) : undefined}
-        onRetry={() => { void bulkProjectsQuery.refetch(); void bulkSecretsQuery.refetch(); }}
-        launchError={hostJobLaunch.error ? t("connections.bulkLaunch.launchFailed") : undefined}
-        canLaunch={can("EXECUTE", "PLAYBOOK_JOB_TEMPLATE") && can("EXECUTE_NATIVE", "PLAYBOOK_JOB_TEMPLATE")}
+      {activeHostLaunch && <ManagedLaunchDialog
+        hostContext={activeHostLaunch}
+        onClose={() => setPendingHostLaunch(null)}
+        onCreated={(created, name) => {
+          setPendingHostLaunch(null);
+          void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
+          handleRunStarted(created, name);
+        }}
       />}
       <TreeSettingsDialog
         open={treeSettingsOpen && treeConfigConfirmed}
         onOpenChange={setTreeSettingsOpen}
         config={treeConfigData}
-        autoOrder={computeAutoOrder(hosts as unknown as Record<string, unknown>[])}
+        autoOrder={treeSettingsOpen ? computeAutoOrder(hosts as unknown as Record<string, unknown>[]) : []}
         setConfig={setTreeConfig}
         resetConfig={resetTreeConfig}
       />
@@ -3248,14 +3262,11 @@ const ConnectionsWorkspace = ({ visible = true }: { visible?: boolean }) => {
     </div>
   );
 
-  const workspace = (
+  return (
     <MonitoringDisplayPolicyContext.Provider value={monitoringDisplayPolicy}>
-      {renderWorkspace()}
+      <PageLayout fill className="h-full">{renderWorkspace()}</PageLayout>
     </MonitoringDisplayPolicyContext.Provider>
   );
-  return !hasOpenTabs && viewMode !== "map"
-    ? <PageLayout fill className="h-full">{workspace}</PageLayout>
-    : workspace;
 };
 
 export default ConnectionsWorkspace;

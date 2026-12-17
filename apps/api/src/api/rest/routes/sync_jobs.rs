@@ -14,19 +14,19 @@ use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::error_mapping::build_error_response;
 use crate::api::rest::request_context::build_request_context;
-use crate::api::rest::routes::sources::ensure_source_resource;
+use crate::api::rest::routes::sources::load_readable_source;
 use crate::api::sync_helpers::build_inventory_pull_runner;
 use crate::app::AppState;
-use crate::contexts::sync::domain::{
-    MappingConfigurationStatus, MappingRef, Provider, ProviderType, SyncJob, SyncRunCensus,
-    SyncRunCoverage,
-};
-use crate::contexts::sync::infrastructure::persistence::{
-    MappingConfigurationRepository, SyncJobRepository,
-};
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_sync::domain::inventory_sync::PullSelectionStats;
+use piping_sync::domain::{
+    MappingConfigurationStatus, MappingRef, ProviderType, SyncJob, SyncRunCensus, SyncRunCoverage,
+};
+use piping_sync::infrastructure::persistence::{
+    CensusGenerationScope, MappingConfigurationRepository, SyncJobRepository,
+};
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 pub struct CreateSyncJobRequest {
@@ -100,7 +100,7 @@ pub async fn list_sync_jobs(
     if !(1..=100).contains(&limit) || offset < 0 {
         return handle_app_error(AppError::Validation("Invalid pagination".into()));
     }
-    if let Err(error) = load_readable_job_source(&state, &request_context, provider_id).await {
+    if let Err(error) = load_readable_source(&state, &request_context, provider_id).await {
         return handle_app_error(error);
     }
     match state
@@ -135,33 +135,51 @@ pub async fn list_sync_jobs(
 ///
 /// The field is present exactly when the caller may see run evidence, so an
 /// absent `census` never means "no observation": [`CensusEvidenceState`] carries
-/// the difference between a confirmed observation, none at all, and evidence
-/// that could not be read for this response.
+/// the difference between a confirmed observation of the currently configured
+/// area, none at all, and evidence that could not be read for this response.
+/// An observation made under other source bounds is never published as
+/// `observation`; it is carried separately by `historical`.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RunCensusEvidence {
     pub state: CensusEvidenceState,
-    /// The confirmed observation, present exactly when `state` is `confirmed`.
+    /// The confirmed observation of the currently configured area, present
+    /// exactly when `state` is `confirmed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation: Option<SyncRunCensus>,
+    /// The newest confirmed observation under bounds other than the currently
+    /// configured area.
+    ///
+    /// It states what that run observed then; it is not evidence that the area
+    /// is unchanged and never authority for a new apply. Absent when the
+    /// observation is current or when no observation survived.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub historical: Option<SyncRunCensus>,
 }
 
 /// How much the census field of one response proves.
 #[derive(Debug, Clone, Copy, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CensusEvidenceState {
-    /// A confirmed full observation is carried in `observation`.
+    /// A confirmed full observation of the currently configured area is carried
+    /// in `observation`.
     Confirmed,
-    /// The receipts were read and no run of the area proves a census.
+    /// The currently configured area has no confirmed full observation at all,
+    /// and the receipts were readable. This is a proven absence of census for
+    /// that area, not a zero count and not a removed source.
     None,
-    /// The receipts could not be read for this response; nothing is asserted.
+    /// The currently configured area's census could not be established for this
+    /// response — its bounds are unknown, or only a historical observation under
+    /// other bounds exists. Nothing about the current area is asserted; the
+    /// historical observation, when present, is carried separately.
     Unavailable,
 }
 
 impl RunCensusEvidence {
-    fn confirmed(observation: SyncRunCensus) -> Self {
+    fn confirmed(observation: SyncRunCensus, historical: Option<SyncRunCensus>) -> Self {
         Self {
             state: CensusEvidenceState::Confirmed,
             observation: Some(observation),
+            historical,
         }
     }
 
@@ -169,13 +187,15 @@ impl RunCensusEvidence {
         Self {
             state: CensusEvidenceState::None,
             observation: None,
+            historical: None,
         }
     }
 
-    fn unavailable() -> Self {
+    fn unavailable(historical: Option<SyncRunCensus>) -> Self {
         Self {
             state: CensusEvidenceState::Unavailable,
             observation: None,
+            historical,
         }
     }
 }
@@ -201,6 +221,9 @@ pub struct SyncJobResponse {
     /// observation, none, and evidence that could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub census: Option<RunCensusEvidence>,
+    /// Outcomes of the committed selector, not a census or evidence of absence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PullSelectionStats>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -222,6 +245,54 @@ pub struct SyncJobReportResponse {
     /// observation, none, and evidence that could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub census: Option<RunCensusEvidence>,
+    /// Outcomes of the committed selector, not a census or evidence of absence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PullSelectionStats>,
+}
+
+struct AuthorizedRunEvidence {
+    coverage: SyncRunCoverage,
+    census: RunCensusEvidence,
+    selection: Option<PullSelectionStats>,
+}
+
+impl SyncJobResponse {
+    fn from_job(job: SyncJob, evidence: Option<AuthorizedRunEvidence>) -> Self {
+        let (stats, coverage, census, selection) = match evidence {
+            Some(evidence) => (
+                published_stats(job.stats),
+                Some(evidence.coverage),
+                Some(evidence.census),
+                evidence.selection,
+            ),
+            None => (denied_run_stats(), None, None, None),
+        };
+        Self {
+            id: job.id.to_string(),
+            provider_id: job.provider_id.to_string(),
+            mapping_version: job.mapping_version,
+            status: format!("{:?}", job.status).to_lowercase(),
+            started_at: job.started_at.map(|time| time.to_rfc3339()),
+            finished_at: job.finished_at.map(|time| time.to_rfc3339()),
+            stats,
+            coverage,
+            census,
+            selection,
+        }
+    }
+
+    fn into_report(self) -> SyncJobReportResponse {
+        SyncJobReportResponse {
+            id: self.id,
+            status: self.status,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            stats: self.stats,
+            coverage: self.coverage,
+            census: self.census,
+            selection: self.selection,
+        }
+    }
 }
 
 /// Coarse Inventory gate; it does not authorize a particular job's source.
@@ -230,29 +301,6 @@ pub(crate) async fn ensure_job_read(
     context: &RequestContext,
 ) -> Result<(), AppError> {
     ensure_access(state, context, Action::Read, ResourceType::Inventory).await
-}
-
-/// After the collection gate, resolve the persisted source before reading its jobs.
-pub(super) async fn load_readable_job_source(
-    state: &AppState,
-    context: &RequestContext,
-    provider_id: Uuid,
-) -> Result<Provider, AppError> {
-    let provider = state
-        .services
-        .source_service
-        .get_source(provider_id)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
-    ensure_source_resource(
-        state,
-        context,
-        provider.id,
-        Action::Read,
-        Some(provider.domain_id),
-    )
-    .await?;
-    Ok(provider)
 }
 
 async fn read_sync_job(
@@ -268,17 +316,14 @@ async fn read_sync_job(
         .get_job(job_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Sync job not found".into()))?;
-    load_readable_job_source(state, context, job.provider_id).await?;
+    load_readable_source(state, context, job.provider_id).await?;
     Ok(job)
 }
 
 /// The run evidence this caller may see for one run.
 ///
-/// A run's coverage and census are read evidence for the provider it
-/// synchronises, so they are published only to a caller who can read the
-/// inventory collection as a whole. An object-scoped or partial inventory grant
-/// does not reach them: the canonical global-inventory guard decides, and a
-/// refusal withholds both fields instead of widening the grant.
+/// Run totals describe the whole selection, not just objects visible to a
+/// caller with a narrower grant.
 ///
 /// This gate does not replace the address check on the job's persisted source:
 /// the collection check carries no source attributes.
@@ -286,7 +331,7 @@ async fn run_evidence(
     state: &AppState,
     request_context: &RequestContext,
     job: &SyncJob,
-) -> Result<(Option<SyncRunCoverage>, Option<RunCensusEvidence>), AppError> {
+) -> Result<Option<AuthorizedRunEvidence>, AppError> {
     if crate::api::permission_helpers::ensure_inventory_collection_access(
         state,
         request_context,
@@ -295,50 +340,110 @@ async fn run_evidence(
     .await
     .is_err()
     {
-        return Ok((None, None));
+        return Ok(None);
     }
     let coverage = SyncRunCoverage::from_job(job);
-    let census = match latest_census(state, job).await? {
-        CensusLookup::Confirmed(observation) => RunCensusEvidence::confirmed(observation),
-        CensusLookup::None => RunCensusEvidence::none(),
-        CensusLookup::Unavailable => RunCensusEvidence::unavailable(),
+    let evidence = latest_census(state, job).await?;
+    let census = if let Some(current) = evidence.current {
+        RunCensusEvidence::confirmed(current, evidence.historical)
+    } else if !evidence.bounds_known || evidence.current_unreadable || evidence.historical.is_some()
+    {
+        // The current area cannot be established, the matching receipt cannot be
+        // read, or only a prior observation under other bounds exists. Report
+        // unknown, never "nothing ever was".
+        RunCensusEvidence::unavailable(evidence.historical)
+    } else {
+        // The exact current area has no observation at all: "none" is a proven
+        // absence of census, not a guess.
+        RunCensusEvidence::none()
     };
-    Ok((Some(coverage), Some(census)))
+    let selection = state.repositories.sync_jobs.selection_for_run(job).await?;
+    Ok(Some(AuthorizedRunEvidence {
+        coverage,
+        census,
+        selection,
+    }))
 }
 
 /// What the area's receipts prove about its last full observation.
-enum CensusLookup {
-    Confirmed(SyncRunCensus),
-    /// Every qualifying receipt of the area was read and none proves one.
-    None,
-    /// A bounded window was saturated without proving an observation, so
-    /// absence is not asserted.
-    Unavailable,
+struct CensusEvidence {
+    /// A confirmed observation whose recorded source generation equals the one
+    /// the currently configured area seals.
+    current: Option<SyncRunCensus>,
+    /// The newest confirmed observation under other bounds than the current
+    /// area's generation.
+    historical: Option<SyncRunCensus>,
+    /// Whether the currently configured bounds could be sealed from owner data.
+    /// False means their absence is unknown, not that nothing was observed.
+    bounds_known: bool,
+    /// A receipt matched the current generation but could not be projected as a
+    /// census; its failure is not proof that no census exists.
+    current_unreadable: bool,
 }
 
 /// The last confirmed full observation of one run's area.
 ///
-/// Candidates are the newest qualifying receipts of the area, ordered by
-/// observation time, and the canonical typed projection decides which one proves
-/// a census. Once the collector writes counted receipts the newest candidate
-/// always proves one; the window only has to skip corrupted or manually written
-/// receipts. A saturated window without a proven observation is reported as
-/// unavailable, never as "no census", and a lookup error is returned to the
-/// caller.
-async fn latest_census(state: &AppState, job: &SyncJob) -> Result<CensusLookup, AppError> {
-    const CANDIDATES: usize = 32;
+/// The area is the provider, the immutable mapping reference and the source
+/// generation the worker applied. The current observation is selected in SQL by
+/// the exact generation before the bound, so a census of another credential
+/// revision, origin, capability or mapping digest cannot fill the window. The
+/// newest observation under any other bounds is returned as historical instead
+/// of being borrowed by the new area.
+///
+/// When the current bounds cannot be sealed from owner data, a matching receipt
+/// cannot be read, or only a historical observation exists, the caller must
+/// report unknown rather than "no census".
+async fn latest_census(state: &AppState, job: &SyncJob) -> Result<CensusEvidence, AppError> {
+    let current_generation = crate::api::sync_helpers::current_source_generation(
+        state,
+        job.provider_id,
+        &job.mapping_version,
+    )
+    .await?;
+    let generation = current_generation.as_ref().map(|value| value.as_str());
+    let current_batch = match generation {
+        Some(generation) => Some(
+            state
+                .repositories
+                .sync_jobs
+                .confirmed_census_candidates(
+                    job.provider_id,
+                    &job.mapping_version,
+                    Some(generation),
+                    CensusGenerationScope::Exact,
+                    4,
+                )
+                .await?,
+        ),
+        None => None,
+    };
+    let current = current_batch
+        .as_ref()
+        .and_then(|batch| batch.jobs.iter().find_map(SyncRunCensus::from_job));
+    let current_unreadable = current_batch
+        .as_ref()
+        .is_some_and(|batch| batch.scanned > 0 && current.is_none());
+    // A historical observation is genuinely of another applied area: when the
+    // current generation is known the query excludes it (including legacy rows
+    // that recorded no generation); when the bounds are unknown every census is
+    // historical. The exact current observation above does not depend on it.
     let batch = state
         .repositories
         .sync_jobs
-        .confirmed_census_candidates(job.provider_id, &job.mapping_version, CANDIDATES as i64)
+        .confirmed_census_candidates(
+            job.provider_id,
+            &job.mapping_version,
+            generation,
+            CensusGenerationScope::Other,
+            8,
+        )
         .await?;
-    if let Some(observation) = batch.jobs.iter().find_map(SyncRunCensus::from_job) {
-        return Ok(CensusLookup::Confirmed(observation));
-    }
-    Ok(if batch.scanned < CANDIDATES {
-        CensusLookup::None
-    } else {
-        CensusLookup::Unavailable
+    let historical = batch.jobs.iter().filter_map(SyncRunCensus::from_job).next();
+    Ok(CensusEvidence {
+        current,
+        historical,
+        bounds_known: current_generation.is_some(),
+        current_unreadable,
     })
 }
 
@@ -352,6 +457,9 @@ pub(crate) fn published_stats(mut stats: serde_json::Value) -> serde_json::Value
     if let Some(object) = stats.as_object_mut() {
         object.remove("entities_extracted");
         object.remove("entities_committed");
+        // The applied source generation is server-side comparison metadata; the
+        // wire carries the census observation and its capability, not the digest.
+        object.remove("source_generation");
     }
     if let Some(receipt) = stats
         .get_mut("origin")
@@ -424,14 +532,18 @@ pub async fn create_sync_job(
         )));
     }
 
-    // Custom providers do not support automated sync; use the manual import API.
-    if provider.provider_type == ProviderType::Custom {
-        return build_error_response(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "VALIDATION_ERROR",
-            "custom providers do not support automated sync yet; use manual import API",
-            "VALIDATION_ERROR",
-        );
+    // Custom providers do not support automated sync. Proxmox uses the
+    // bounded, no-census read source and never authorizes absence.
+    match provider.provider_type {
+        ProviderType::Custom => {
+            return build_error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "VALIDATION_ERROR",
+                "custom providers do not support automated sync yet; use manual import API",
+                "VALIDATION_ERROR",
+            );
+        }
+        ProviderType::Netbox | ProviderType::Proxmox => {}
     }
 
     // `mapping_version` is the immutable `<logical_uuid>:<version>` reference
@@ -496,57 +608,45 @@ pub async fn create_sync_job(
             "sync task failed to run to completion: {join_error}"
         ))),
     };
+    // One source-read decision serves both outcomes. The pull has already run,
+    // so an executor denied the source's read must not learn from a returned
+    // error what that pull observed; the success branch already uses the same
+    // decision to withhold run evidence.
+    let source_readable = load_readable_source(&state, &visibility_context, provider_id)
+        .await
+        .is_ok();
     match outcome {
         Ok(job) => {
             // The pull may commit for a caller allowed to execute the sync but
             // denied the source's own read: the addressed GET refuses that
             // source, so the write endpoint must not publish its coverage or
             // census either. The committed job id is still returned.
-            let source_readable =
-                load_readable_job_source(&state, &visibility_context, job.provider_id)
-                    .await
-                    .is_ok();
-            let (coverage, census) = if !source_readable {
-                (None, None)
+            let evidence = if !source_readable {
+                None
             } else {
                 match run_evidence(&state, &visibility_context, &job).await {
                     Ok(evidence) => evidence,
-                    // The pull already committed. Reporting an error here would
-                    // hide the written job id and invite a duplicate retry, so
-                    // only the census is withheld; coverage needs no database and
-                    // the caller still receives the committed job.
-                    Err(_) => (
-                        Some(SyncRunCoverage::from_job(&job)),
-                        Some(RunCensusEvidence::unavailable()),
-                    ),
+                    // This error is after both read guards. The pull committed;
+                    // return its id and in-memory coverage, not an invitation to retry.
+                    Err(_) => Some(AuthorizedRunEvidence {
+                        coverage: SyncRunCoverage::from_job(&job),
+                        census: RunCensusEvidence::unavailable(None),
+                        selection: None,
+                    }),
                 }
             };
-            let stats = if source_readable {
-                published_stats(job.stats)
-            } else {
-                denied_run_stats()
-            };
-            (
-                StatusCode::OK,
-                Json(SyncJobResponse {
-                    id: job.id.to_string(),
-                    provider_id: job.provider_id.to_string(),
-                    mapping_version: job.mapping_version,
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job
-                        .started_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    finished_at: job
-                        .finished_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    stats,
-                    coverage,
-                    census,
-                }),
-            )
-                .into_response()
+            Json(SyncJobResponse::from_job(job, evidence)).into_response()
         }
-        Err(error) => map_error(error),
+        Err(error) => {
+            // Any error returned by the completed detached pull is normalized
+            // for a caller who cannot read the source. The authorized reader
+            // keeps the pull's own mapping, including the specific Site marker.
+            if source_readable {
+                map_error(error)
+            } else {
+                map_error(AppError::Validation(GENERIC_PULL_FAILED.into()))
+            }
+        }
     }
 }
 
@@ -576,31 +676,10 @@ pub async fn get_sync_job(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
     match read_sync_job(&state, &request_context, &job_id).await {
-        Ok(job) => {
-            let (coverage, census) = match run_evidence(&state, &request_context, &job).await {
-                Ok(evidence) => evidence,
-                Err(error) => return handle_app_error(error),
-            };
-            (
-                StatusCode::OK,
-                Json(SyncJobResponse {
-                    id: job.id.to_string(),
-                    provider_id: job.provider_id.to_string(),
-                    mapping_version: job.mapping_version,
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job
-                        .started_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    finished_at: job
-                        .finished_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    stats: published_stats(job.stats),
-                    coverage,
-                    census,
-                }),
-            )
-                .into_response()
-        }
+        Ok(job) => match run_evidence(&state, &request_context, &job).await {
+            Ok(evidence) => Json(SyncJobResponse::from_job(job, evidence)).into_response(),
+            Err(error) => handle_app_error(error),
+        },
         Err(error) => map_error(error),
     }
 }
@@ -641,7 +720,7 @@ pub async fn get_latest_sync_job(
         Ok(value) => value,
         Err(error) => return handle_app_error(AppError::ValidationUuid(error)),
     };
-    if let Err(error) = load_readable_job_source(&state, &request_context, provider_id).await {
+    if let Err(error) = load_readable_source(&state, &request_context, provider_id).await {
         return handle_app_error(error);
     }
 
@@ -651,29 +730,7 @@ pub async fn get_latest_sync_job(
         .latest_for_provider(provider_id)
         .await
     {
-        Ok(Some(job)) => {
-            let (coverage, census) = match run_evidence(&state, &request_context, &job).await {
-                Ok(evidence) => evidence,
-                Err(error) => return handle_app_error(error),
-            };
-            (
-                StatusCode::OK,
-                Json(SyncJobReportResponse {
-                    id: job.id.to_string(),
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job
-                        .started_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    finished_at: job
-                        .finished_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    stats: published_stats(job.stats),
-                    coverage,
-                    census,
-                }),
-            )
-                .into_response()
-        }
+        Ok(Some(job)) => run_report(&state, &request_context, job).await,
         Ok(None) => handle_app_error(AppError::NotFound("No sync job for provider".to_string())),
         Err(error) => map_error(error),
     }
@@ -705,33 +762,59 @@ pub async fn get_sync_job_report(
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
     match read_sync_job(&state, &request_context, &job_id).await {
-        Ok(job) => {
-            let (coverage, census) = match run_evidence(&state, &request_context, &job).await {
-                Ok(evidence) => evidence,
-                Err(error) => return handle_app_error(error),
-            };
-            (
-                StatusCode::OK,
-                Json(SyncJobReportResponse {
-                    id: job.id.to_string(),
-                    status: format!("{:?}", job.status).to_lowercase(),
-                    started_at: job
-                        .started_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    finished_at: job
-                        .finished_at
-                        .map(|value: chrono::DateTime<chrono::Utc>| value.to_rfc3339()),
-                    stats: published_stats(job.stats),
-                    coverage,
-                    census,
-                }),
-            )
-                .into_response()
-        }
+        Ok(job) => run_report(&state, &request_context, job).await,
         Err(error) => map_error(error),
     }
 }
 
+async fn run_report(
+    state: &AppState,
+    context: &RequestContext,
+    job: SyncJob,
+) -> axum::response::Response {
+    match run_evidence(state, context, &job).await {
+        Ok(evidence) => {
+            Json(SyncJobResponse::from_job(job, evidence).into_report()).into_response()
+        }
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// Generic REST failure for a pull whose specific refusal must stay behind a
+/// readable source. Same `Validation` class as the refusal it replaces.
+const GENERIC_PULL_FAILED: &str = "sync.pull_failed";
+
 fn map_error(error: AppError) -> axum::response::Response {
     handle_app_error(error)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::published_stats;
+
+    #[test]
+    fn published_stats_hides_the_server_side_source_generation() {
+        let generation = "a".repeat(64);
+        let stats = json!({
+            "source_generation": generation,
+            "source_capability": "absent",
+            "origin": {
+                "kind": "live_traversal",
+                "receipt": { "counts": [1], "withheld": [] }
+            }
+        });
+        let published = published_stats(stats);
+        assert!(
+            published.get("source_generation").is_none(),
+            "the applied-generation digest is comparison metadata, not a wire field"
+        );
+        assert!(
+            published["origin"]["receipt"].get("counts").is_none(),
+            "raw receipt counts stay behind the typed census"
+        );
+        assert_eq!(published["source_capability"], json!("absent"));
+        assert_eq!(published["origin"]["kind"], json!("live_traversal"));
+    }
 }

@@ -261,6 +261,9 @@ pub struct PlaybookSchedule {
     pub id: Uuid,
     pub template_id: Uuid,
     pub targets: super::workspace::ScheduleTargets,
+    /// Explicit site runner, or `None` for the bundled runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_runner: Option<super::workspace::ScheduleOutboundRunner>,
     /// Exactly one of the user and service principal owns the schedule.
     pub owner_user_id: Option<Uuid>,
     pub service_principal_id: Option<Uuid>,
@@ -491,10 +494,33 @@ impl fmt::Display for PlaybookRunEventKind {
     }
 }
 
+pub const PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT: &str = "run_group_pre_dispatch_refused";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybookPreDispatchRefusal {
+    RevisionUnavailable,
+    AccessDenied,
+    CredentialsUnavailable,
+    PreparationFailed,
+    /// The explicitly selected outbound runner is unavailable, stale, revoked,
+    /// outside the bound target scope, or its transport is not enabled.
+    RunnerUnavailable,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PlaybookRunGroup {
     pub id: Uuid,
-    pub template_id: Uuid,
+    /// Template anchor; absent for a one-off explicit project launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<Uuid>,
+    /// Current job-template name, projected by the read handler only for callers
+    /// that pass the addressed job-template Read gate. Not persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_name: Option<String>,
+    /// Project anchor for a one-off explicit launch; absent for template runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<Uuid>,
     pub launch_spec: super::workspace::LaunchSpec,
     pub target_set_id: Option<Uuid>,
     pub schedule_id: Option<Uuid>,

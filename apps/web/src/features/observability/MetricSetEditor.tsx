@@ -1,19 +1,20 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ArrowDown, ArrowUp, Loader2, Plus, Trash2 } from "lucide-react";
+import { Loader2, Plus, Trash2 } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
-import { Hint } from "@/shared/ui-shared/Hint";
 import { Input } from "@/shared/ui-primitives/input";
+import { Hint } from "@/shared/ui-shared/Hint";
+import ReorderControls from "@/shared/ui-shared/ReorderControls";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
@@ -101,11 +102,14 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
   );
   const usedQueryIds = useMemo(() => new Set(items.map((i) => i.metric_query_id)), [items]);
   const availableQueries = metricQueries.filter((q) => !usedQueryIds.has(q.id));
+  const availabilityIds = new Set(metricQueries.filter((q) => q.enabled && q.semantic === "availability").map((q) => q.id));
+  const activeAvailabilityId = items.find((entry) => entry.show_in_list && availabilityIds.has(entry.metric_query_id))?.id;
 
   const invalidateSets = () => {
     invalidateInspectorMetricCaches(qc);
     return qc.invalidateQueries({ queryKey: METRIC_SETS_KEY });
   };
+  const reportFailure = () => notify("error", t("observability.set.writeFailed"));
 
   const setMutation = useApiMutation({
     mutationFn: (body: MetricSetRequest) => {
@@ -128,7 +132,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
           : t("observability.set.created", { defaultValue: "Set created" }),
       );
     },
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: reportFailure,
   });
 
   const addItemMutation = useApiMutation({
@@ -147,7 +151,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
       await invalidateSets();
       setAddQueryId("");
     },
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: reportFailure,
   });
 
   const patchItemMutation = useApiMutation({
@@ -176,7 +180,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
       });
     },
     onSuccess: () => invalidateSets(),
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: reportFailure,
   });
 
   const removeItemMutation = useApiMutation({
@@ -185,10 +189,24 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
       return deleteMetricSetItem(item!.id, itemId);
     },
     onSuccess: () => invalidateSets(),
-    onError: (err: ApiError) => notify("error", err.message),
+    onError: reportFailure,
   });
 
   const busy = reorderPending || setMutation.isPending || addItemMutation.isPending || patchItemMutation.isPending || removeItemMutation.isPending;
+  const itemTrigger = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (busy) return;
+    const target = itemTrigger.current;
+    itemTrigger.current = null;
+    if (!target?.isConnected || document.activeElement !== document.body) return;
+    target.focus();
+  }, [busy]);
+  const changeVisibility = (entry: MetricSetItemEntry, patch: Partial<Pick<MetricSetItemEntry, "show_in_inspector" | "show_in_list" | "show_in_hover">>) => {
+    if (busy) return;
+    const active = document.activeElement;
+    if (active instanceof HTMLButtonElement && active.role === "switch") itemTrigger.current = active;
+    patchItemMutation.mutate({ entry, patch });
+  };
   const saveSet = () => {
     if (!canSaveSet) return;
     setMutation.mutate({
@@ -296,82 +314,58 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
               onChange={(e) => { if (!busy) setDescription(e.target.value); }}
             />
           </FormField>
-          <label className="flex items-center justify-between gap-4 py-2">
-            <span className="text-sm font-medium">
-              {t("observability.set.enabled", { defaultValue: "Enabled" })}
-            </span>
-            <Switch checked={enabled} onCheckedChange={(value) => { if (!busy) setEnabled(value); }} />
-          </label>
+          <SwitchRow label={t("observability.set.enabled")} checked={enabled} disabled={busy} onCheckedChange={setEnabled} />
         </div>
 
         {/* Items can only be managed once the set exists (needs an id). */}
         {item ? (
-          <div className="grid gap-2 border-t border-border pt-3">
-            <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground/80">
-              {t("observability.set.items", { defaultValue: "Metrics in this set" })}
-            </p>
+          <div className="grid min-w-0 gap-2 border-t border-border pt-3">
+            <h2 className="text-sm font-semibold">{t("observability.set.items")}</h2>
+            <p className="text-xs text-muted-foreground">{t("observability.set.itemsAutosave")}</p>
+            <p className="text-xs text-muted-foreground">{t("observability.set.availabilityHint")}</p>
 
             {items.length === 0 && (
-              <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+              <p className="py-3 text-sm text-muted-foreground">
                 {t("observability.set.noItems", { defaultValue: "No metrics yet." })}
               </p>
             )}
             <div
               role="list"
-              aria-label={t("observability.set.items", { defaultValue: "Metrics in this set" })}
-              className="space-y-1.5"
+              aria-label={t("observability.set.items")}
+              className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-4 @[62rem]:grid-cols-[auto_minmax(10rem,1fr)_auto_auto_8rem_auto_auto]"
             >
-              {items.map((entry, index) => {
-                // Keep membership writes locked through the cache refresh so
-                // the next patch uses the persisted row, not its old snapshot.
-                const itemBusy = busy;
-                const moveUpLabel = t("observability.set.moveUp", { defaultValue: "Move metric up" });
-                const moveDownLabel = t("observability.set.moveDown", { defaultValue: "Move metric down" });
-                return (
+              {items.map((entry, index) => (
                 <div
                   key={entry.id}
                   role="listitem"
-                  className="flex flex-wrap items-center gap-2.5 rounded-md border border-input/30 bg-accent px-3 py-2"
+                  aria-labelledby={`metric-${entry.id}`}
+                  className="col-span-full grid min-w-0 grid-cols-subgrid items-center gap-y-1 border-b border-border py-2 last:border-b-0"
                 >
-                  <span className="w-8 text-center font-mono text-xs text-muted-foreground tabular-nums">
-                    {entry.sort_order}
+                  <span className="text-right text-xs text-muted-foreground tabular-nums">
+                    {index + 1}
                   </span>
-                  <div className="min-w-0 flex-1 basis-40">
-                    <p className="truncate text-xs font-medium">
+                  <div className="min-w-0 [overflow-wrap:anywhere]">
+                    <p id={`metric-${entry.id}`} className="text-sm font-medium">
                       {entry.label_override || entry.metric_query_name}
                     </p>
-                    <p className="truncate text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       {entry.metric_query_slug}
                     </p>
+                    {availabilityIds.has(entry.metric_query_id) && (
+                      <p className="text-xs text-muted-foreground">
+                        {t(entry.id === activeAvailabilityId ? "observability.set.availabilityActive" : "observability.set.availabilityMetric")}
+                      </p>
+                    )}
                   </div>
-                  <label className="flex items-center gap-1.5">
-                    <span className="text-xs text-muted-foreground">
-                      {t("observability.set.show", { defaultValue: "Show" })}
-                    </span>
-                    <Switch
-                      checked={entry.show_in_inspector}
-                      disabled={itemBusy}
-                      onCheckedChange={(v) =>
-                        !busy && patchItemMutation.mutate({ entry, patch: { show_in_inspector: v } })
-                      }
-                    />
-                  </label>
-                  <label className="flex items-center gap-1.5">
-                    <span className="text-xs text-muted-foreground">
-                      {t("observability.metric.showInList", { defaultValue: "List" })}
-                    </span>
-                    <Switch
-                      checked={entry.show_in_list}
-                      disabled={itemBusy}
-                      onCheckedChange={(v) =>
-                        !busy && patchItemMutation.mutate({ entry, patch: { show_in_list: v } })
-                      }
-                    />
-                  </label>
-                  {entry.show_in_list && (
+                  <div className="col-span-full flex min-w-0 flex-col gap-x-4 gap-y-1 @[32rem]:flex-row @[32rem]:flex-wrap @[32rem]:items-center @[62rem]:col-span-4 @[62rem]:grid @[62rem]:grid-cols-subgrid">
+                    <SwitchRow label={t("observability.set.inspector")} checked={entry.show_in_inspector} disabled={busy}
+                      onCheckedChange={show_in_inspector => changeVisibility(entry, { show_in_inspector })} />
+                    <SwitchRow label={t("observability.set.list")} checked={entry.show_in_list} disabled={busy}
+                      onCheckedChange={show_in_list => changeVisibility(entry, { show_in_list })} />
+                    {entry.show_in_list && (
                     <FormSelect
                       value={entry.list_render || "auto"}
-                      disabled={itemBusy}
+                      disabled={busy}
                       onValueChange={(v) =>
                         !busy && patchItemMutation.mutate({ entry, patch: { list_render: v } })
                       }
@@ -383,68 +377,42 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
                           }),
                         }),
                       )}
-                      triggerClassName="h-8 w-24"
+                      aria-label={t("observability.metric.listRender")}
+                      className="max-w-full @[62rem]:w-full"
+                      triggerClassName="w-[min(8rem,100%)]"
                     />
-                  )}
-                  <label className="flex items-center gap-1.5">
-                    <span className="text-xs text-muted-foreground">
-                      {t("observability.metric.showInHover", { defaultValue: "Hover" })}
-                    </span>
-                    <Switch
-                      checked={entry.show_in_hover}
-                      disabled={itemBusy}
-                      onCheckedChange={(v) =>
-                        !busy && patchItemMutation.mutate({ entry, patch: { show_in_hover: v } })
-                      }
-                    />
-                  </label>
-                  <span className="inline-flex items-center gap-0.5">
-                    <Hint content={moveUpLabel}>
+                    )}
+                    <div className="min-w-0 @[62rem]:col-start-4">
+                      <SwitchRow label={t("observability.set.hover")} checked={entry.show_in_hover} disabled={busy}
+                        onCheckedChange={show_in_hover => changeVisibility(entry, { show_in_hover })} />
+                    </div>
+                  </div>
+                  <div className="col-span-full flex min-w-0 flex-wrap items-center gap-2 @[62rem]:col-span-1">
+                    <ReorderControls index={index} total={items.length} disabled={busy} descriptionId={`metric-${entry.id}`}
+                      up={t("observability.set.moveUp")} down={t("observability.set.moveDown")}
+                      onMove={delta => void moveItem(entry, delta)} />
+                    <Hint content={t("delete")}>
                       <Button
                         type="button"
                         variant="ghost"
-                        size="icon"
-                        className="h-11 w-11 sm:h-8 sm:w-8"
-                        aria-label={moveUpLabel}
-                        disabled={itemBusy || index === 0}
-                        onClick={() => void moveItem(entry, -1)}
+                        size="icon-sm"
+                        className="ml-auto text-muted-foreground hover:text-destructive"
+                        aria-label={`${t("delete")}: ${entry.label_override || entry.metric_query_name}`}
+                        disabled={busy}
+                        onClick={() => { if (!busy) removeItemMutation.mutate(entry.id); }}
                       >
-                        <ArrowUp className="h-3.5 w-3.5" />
+                        <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     </Hint>
-                    <Hint content={moveDownLabel}>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="h-11 w-11 sm:h-8 sm:w-8"
-                        aria-label={moveDownLabel}
-                        disabled={itemBusy || index === items.length - 1}
-                        onClick={() => void moveItem(entry, 1)}
-                      >
-                        <ArrowDown className="h-3.5 w-3.5" />
-                      </Button>
-                    </Hint>
-                  </span>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-8 w-8 text-destructive hover:text-destructive"
-                    aria-label={t("delete", { defaultValue: "Delete" })}
-                    disabled={busy}
-                    onClick={() => { if (!busy) removeItemMutation.mutate(entry.id); }}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  </div>
                 </div>
-                );
-              })}
+              ))}
             </div>
 
-            <div className="flex items-end gap-2 pt-1">
+            <div className="flex min-w-0 flex-wrap items-end gap-2 pt-1">
               <FormField
                 htmlFor="metric-set-add-query"
-                className="flex-1"
+                className="flex-1 basis-52"
                 label={t("observability.set.addMetric", { defaultValue: "Add a metric query" })}
               >
                 <EntitySelect
@@ -466,6 +434,8 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
                 />
               </FormField>
               <Button
+                type="button"
+                variant="outline"
                 className="gap-1.5"
                 disabled={!addQueryId || busy}
                 onClick={() => { if (!busy) addItemMutation.mutate(addQueryId); }}
@@ -480,7 +450,7 @@ const MetricSetForm = ({ item }: { item: MetricSetDetail | null }) => {
             </div>
           </div>
         ) : (
-          <p className="rounded-md border border-dashed border-border px-3 py-3 text-center text-xs text-muted-foreground">
+          <p className="text-sm text-muted-foreground">
             {t("observability.set.createFirst", {
               defaultValue: "Create the set first, then add metrics to it.",
             })}

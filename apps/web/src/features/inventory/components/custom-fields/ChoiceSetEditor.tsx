@@ -4,8 +4,7 @@ import { Plus, Trash2 } from "lucide-react";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Label } from "@/shared/ui-primitives/label";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormSection from "@/shared/ui-shared/FormSection";
 import type {
@@ -133,16 +132,8 @@ const ChoiceSetEditor = ({ open, onOpenChange, editing, saving, onCreate, onUpda
           /></FormFieldControl>
         </FormField>
 
-        <div className="flex items-center justify-between gap-4">
-          <Label htmlFor="cs-order-alpha" className="text-sm cursor-pointer">
-            {t("customFields.choiceSet.orderAlphabetically")}
-          </Label>
-          <Switch
-            id="cs-order-alpha"
-            checked={draft.orderAlphabetically}
-            onCheckedChange={(v) => setDraft((p) => ({ ...p, orderAlphabetically: v }))}
-          />
-        </div>
+        <SwitchRow label={t("customFields.choiceSet.orderAlphabetically")} checked={draft.orderAlphabetically}
+          onCheckedChange={orderAlphabetically => setDraft(p => ({ ...p, orderAlphabetically }))} />
 
         {/* Choices: (value, label) rows */}
         <FormSection title={t("customFields.choiceSet.choices")} required contentClassName="flex flex-col gap-2" action={

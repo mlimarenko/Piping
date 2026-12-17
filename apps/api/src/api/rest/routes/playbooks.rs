@@ -7,16 +7,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use piping_contracts::playbook_runner::{
-    AcquireAuth, AcquireProjectRequest, RUNNER_CONTRACT_VERSION, RunnerConsoleBatch,
-    SnapshotContent, validate_console_batch,
-};
+use piping_contracts::playbook_runner::{RunnerConsoleBatch, validate_console_batch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::api::access_control_helpers::build_policy_evaluation_service;
-use crate::api::connection_authz_attributes::connection_target_authz_attributes_for;
+use crate::api::connection_authz_attributes::{
+    connection_target_authz_attributes, resolve_connection_target_facets,
+};
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
@@ -24,18 +23,21 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::require_bulk_items;
 use crate::app::AppState;
-use crate::app::playbook_secret_gate::RecordSshDelegation;
-use crate::contexts::playbooks::application::playbook_service::PlaybookRunGroupEventListFilter;
+use crate::contexts::playbooks::application::playbook_service::{
+    ManagedLaunchInput, ManagedLaunchPreview, OutboundRunnerSelection, PlaybookRunGroupCreated,
+    PlaybookRunGroupEventListFilter, RepeatManagedLaunchDraft, normalize_project_scm_url,
+};
 use crate::contexts::playbooks::application::{
     CompleteRunGroupBatchInput, CompleteRunGroupBatchItemInput, CompleteRunInput,
     CreateArtifactInput, CreateAssignmentInput, CreateExecutionEnvironmentInput,
     CreateJobTemplateInput, CreateProjectInput, CreateRunEventInput, CreateRunGroupEventInput,
-    CreateScheduleInput, CreateTargetSetInput, LaunchJobTemplateInput, PlaybookRunCompletion,
-    PlaybookRunGroupCompletionBatch, PlaybookRunGroupDetail, PlaybookTargetAssignments,
-    RunStreamFrame, StaticTargetMemberInput, UpdateAssignmentInput,
+    CreateScheduleInput, CreateTargetSetInput, LaunchJobTemplateInput, NewProjectHttpsCredential,
+    PlaybookRunCompletion, PlaybookRunGroupCompletionBatch, PlaybookRunGroupDetail,
+    PlaybookTargetAssignments, RunStreamFrame, StaticTargetMemberInput, UpdateAssignmentInput,
     UpdateExecutionEnvironmentInput, UpdateJobTemplateInput, UpdateProjectInput,
     UpdateScheduleInput, parse_job_token, selector_keys,
 };
+use crate::contexts::playbooks::domain::catalog::{CatalogSubset, PlaybookCatalogPage};
 use crate::contexts::playbooks::domain::{
     BuiltinJobLookup, PlaybookArtifact, PlaybookAssignment, PlaybookAssignmentScopeKind,
     PlaybookExecutionEnvironment, PlaybookRun, PlaybookRunEvent, PlaybookRunEventKind,
@@ -48,10 +50,16 @@ use crate::contexts::playbooks::domain::{
 use crate::contexts::playbooks::infrastructure::persistence::{
     AppendRunGroupEventBatchOutcome, PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS,
     PLAYBOOK_RUN_GROUP_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter,
-    PlaybookRunListFilter, PlaybookScheduleListFilter, PlaybookTargetSetListFilter,
+    PlaybookRepository, PlaybookRunListFilter, PlaybookScheduleListFilter,
+    PlaybookTargetSetListFilter,
 };
 use piping_contracts::nullable_patch::deserialize_nullable_patch;
-use piping_inventory_domain::access_control::domain::{Action, Principal, ResourceType};
+use piping_inventory_domain::access_control::application::{
+    AccessControlServiceType, PolicyEvaluationServiceType,
+};
+use piping_inventory_domain::access_control::domain::{
+    Action, Policy, Principal, ResourceId, ResourceType,
+};
 use piping_inventory_domain::audit::domain::safe_projection::project_metadata;
 use piping_inventory_domain::audit::domain::{
     AUDIT_ACTOR_KIND_PLAYBOOK_JOB_TOKEN, AuditContext, AuditCorrelation, AuditDecision,
@@ -61,12 +69,14 @@ use piping_inventory_domain::audit::domain::{
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::inventory::domain::search::SearchText;
 use piping_inventory_domain::observability::{EventFields, log_error_event};
-use piping_inventory_domain::secrets::application::{SecretStore, resolve_secret_visibility};
+use piping_inventory_domain::secrets::application::resolve_secret_visibility;
 use piping_inventory_domain::secrets::domain::SECRET_KIND_NAMED;
 use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 use piping_inventory_domain::shared::list_query::{SortSpec, parse_csv_uuids};
 use piping_inventory_domain::shared::pagination::normalize_page;
 use piping_inventory_domain::shared::request_context::RequestContext;
+
+pub(super) mod git_acquisition;
 
 /// Member-run cap when fanning a run-group cancel out to its runs. Matches the
 /// run fan-out ceiling so every member of even the largest group is stamped.
@@ -75,6 +85,15 @@ const PLAYBOOK_RUN_CANCEL_MEMBER_LIMIT: i64 = 50_000;
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
 pub struct ListPlaybooksQuery {
     /// Free-text focus on the record name; omitted means no filter.
+    pub search: Option<String>,
+    pub limit: Option<u32>,
+    pub offset: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct ListPlaybookCatalogQuery {
+    /// The shipped catalogue (default) or the caller's readable job templates.
+    pub source: Option<CatalogSubset>,
     pub search: Option<String>,
     pub limit: Option<u32>,
     pub offset: Option<u32>,
@@ -203,6 +222,30 @@ pub struct CreateProjectRequest {
     pub name: String,
     pub description: Option<String>,
     pub source: crate::contexts::playbooks::domain::ProjectSource,
+    pub initial_entries: Option<Vec<crate::contexts::playbooks::domain::ProjectEntry>>,
+    /// Write-only HTTPS credential created, stored and bound in the same
+    /// transaction as the project. The Git source must use anonymous auth; the
+    /// response carries only the generated named-secret UUID.
+    pub new_credential: Option<CreateProjectNewCredential>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateProjectNewCredential {
+    /// Basic-auth username. Omit for a bearer token.
+    pub username: Option<String>,
+    /// Token or password. Never returned, logged or audited.
+    pub value: String,
+}
+
+impl std::fmt::Debug for CreateProjectNewCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CreateProjectNewCredential")
+            .field("username", &self.username)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -212,6 +255,9 @@ pub struct SyncProjectRequest {
     /// The enabled environment whose image and pull policy are resolved by the
     /// authenticated runner before Git acquisition.
     pub execution_environment_id: Uuid,
+    /// Explicit site runner; absence selects the bundled runner. A refused site
+    /// request is never redirected to another runner.
+    pub outbound_runner: Option<OutboundRunnerSelection>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -239,6 +285,14 @@ pub struct LaunchJobTemplateRequest {
     /// duplicate, foreign IDs and selection with native inventory are rejected.
     pub target_ids: Option<Vec<Uuid>>,
     pub overrides: Option<crate::contexts::playbooks::domain::ParameterOverrides>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmManagedLaunchRequest {
+    pub launch: ManagedLaunchInput,
+    /// Proof returned by preview, not a proof fetched at confirmation time.
+    pub expected_launch_digest: String,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -270,6 +324,7 @@ pub struct CreateScheduleRequest {
     /// Own the schedule with this playbook service principal instead of the authenticated user.
     pub service_principal_id: Option<Uuid>,
     pub targets: crate::contexts::playbooks::domain::ScheduleTargets,
+    pub outbound_runner: Option<crate::contexts::playbooks::domain::ScheduleOutboundRunner>,
     pub overrides: Option<crate::contexts::playbooks::domain::ParameterOverrides>,
     pub name: String,
     pub cron_expression: String,
@@ -278,6 +333,7 @@ pub struct CreateScheduleRequest {
     pub concurrency_policy:
         Option<crate::contexts::playbooks::domain::PlaybookScheduleConcurrencyPolicy>,
     pub enabled: Option<bool>,
+    /// If omitted for an enabled schedule, compute the first firing from cron and timezone.
     pub next_run_at: Option<DateTime<Utc>>,
     pub metadata: Option<Value>,
 }
@@ -286,6 +342,9 @@ pub struct CreateScheduleRequest {
 #[serde(deny_unknown_fields)]
 pub struct UpdateScheduleRequest {
     pub targets: Option<crate::contexts::playbooks::domain::ScheduleTargets>,
+    /// Omitted keeps the stored runner; `null` clears it to the bundled runner.
+    #[serde(default, deserialize_with = "deserialize_nullable_patch")]
+    pub outbound_runner: Option<Option<crate::contexts::playbooks::domain::ScheduleOutboundRunner>>,
     pub overrides: Option<crate::contexts::playbooks::domain::ParameterOverrides>,
     pub name: Option<String>,
     pub cron_expression: Option<String>,
@@ -348,6 +407,11 @@ pub struct UpdateProjectRequest {
     pub description: Option<Option<String>>,
     #[serde(default)]
     pub source: Option<crate::contexts::playbooks::domain::ProjectSource>,
+    /// Write-only replacement credential. The submitted Git source must be
+    /// anonymous; the replacement secret is created and bound in the update
+    /// transaction and only its UUID becomes readable.
+    #[serde(default)]
+    pub new_credential: Option<CreateProjectNewCredential>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -473,6 +537,8 @@ pub struct ListPlaybookRunGroupsQuery {
     pub template_id: Option<String>,
     /// Comma-separated run statuses; matches any (`IN`).
     pub status: Option<String>,
+    /// Restrict history to the run groups of one schedule.
+    pub schedule_id: Option<Uuid>,
     pub limit: Option<i64>,
     pub offset: Option<i64>,
     /// Logical sort column key (allowlisted; unknown keys are rejected).
@@ -756,6 +822,26 @@ async fn record_playbook_audit(
     target_id: Option<Uuid>,
     metadata: Value,
 ) -> Result<(), AppError> {
+    state
+        .services
+        .audit
+        .record_event(playbook_audit_event(
+            request_context,
+            event_type,
+            target_type,
+            target_id,
+            metadata,
+        )?)
+        .await
+}
+
+fn playbook_audit_event(
+    request_context: &RequestContext,
+    event_type: &str,
+    target_type: &str,
+    target_id: Option<Uuid>,
+    metadata: Value,
+) -> Result<AuditEvent, AppError> {
     let context = automation_audit_context(
         event_type,
         target_type,
@@ -765,23 +851,17 @@ async fn record_playbook_audit(
         None,
     );
     let metadata = project_metadata(event_type, &metadata);
-    state
-        .services
-        .audit
-        .record_event(
-            AuditEvent {
-                id: Uuid::now_v7(),
-                event_type: event_type.to_string(),
-                actor_id: request_actor_id(request_context),
-                actor_kind: request_context.audit_actor_kind().to_string(),
-                target_type: Some(target_type.to_string()),
-                target_id,
-                metadata,
-                created_at: Utc::now(),
-            }
-            .with_context(context)?,
-        )
-        .await
+    AuditEvent {
+        id: Uuid::now_v7(),
+        event_type: event_type.to_string(),
+        actor_id: request_actor_id(request_context),
+        actor_kind: request_context.audit_actor_kind().to_string(),
+        target_type: Some(target_type.to_string()),
+        target_id,
+        metadata,
+        created_at: Utc::now(),
+    }
+    .with_context(context)
 }
 
 /// Record an audit row for a sidecar job-token callback. Best-effort by
@@ -1049,32 +1129,130 @@ async fn ensure_assignment_access(
         .await
 }
 
-async fn ensure_connection_target_access(
-    state: &AppState,
+/// One addressed resource check shared by authorization-filtered lists.
+///
+/// The operation must be allowed for the bare UUID it names, and the caller's
+/// token scopes must admit the canonical `type:id` form. A qualified
+/// (`type:id`) Deny is an additional veto, never a new grant: a qualified
+/// Allow alone cannot satisfy the bare check.
+fn addressed_resource_is_allowed(
+    policies: &[Policy],
     request_context: &RequestContext,
     action: Action,
-    target_id: Uuid,
+    resource: &ResourceId,
+) -> Result<bool, AppError> {
+    match PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+        policies,
+        request_context,
+        action.clone(),
+        resource.resource_type.clone(),
+        Some(&resource.resource_id),
+        None,
+    ) {
+        Ok(()) => {}
+        Err(AppError::Forbidden(_)) => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let canonical = resource.canonical();
+    if !AccessControlServiceType::api_token_scope_allows(
+        request_context,
+        &action,
+        &resource.resource_type,
+        Some(&canonical),
+    ) {
+        return Ok(false);
+    }
+    let qualified = AccessControlServiceType::check_access_with_resolved_policies(
+        policies,
+        request_context,
+        action,
+        resource.resource_type.clone(),
+        Some(&canonical),
+        None,
+    )?;
+    Ok(qualified.matched_deny.is_empty())
+}
+
+fn target_assignment_is_eligible(
+    policies: &[Policy],
+    request_context: &RequestContext,
+    assignment_id: Uuid,
+    template_id: Uuid,
+) -> Result<bool, AppError> {
+    let assignment_id = ResourceId {
+        resource_type: ResourceType::PlaybookAssignment,
+        resource_id: assignment_id.to_string(),
+    };
+    let template_id = ResourceId {
+        resource_type: ResourceType::PlaybookJobTemplate,
+        resource_id: template_id.to_string(),
+    };
+    let checks = [
+        (Action::Read, &assignment_id),
+        (Action::Read, &template_id),
+        (Action::Execute, &template_id),
+        (Action::ExecuteNative, &template_id),
+    ];
+    for (action, resource) in checks {
+        if !addressed_resource_is_allowed(policies, request_context, action, resource)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Project the current job-template name onto run groups only for templates
+/// whose addressed Read gate this caller passes, exactly as
+/// `GET /api/v1/playbooks/job-templates/{id}` including the API token scope.
+///
+/// Policies are resolved once and the admitted names come from one bounded
+/// query. A denied or missing template leaves the projection absent; it never
+/// changes which groups are visible.
+async fn project_run_group_template_names(
+    state: &AppState,
+    request_context: &RequestContext,
+    groups: &mut [PlaybookRunGroup],
 ) -> Result<(), AppError> {
-    // Attribute-aware authorization for single-target playbook APIs. Launch
-    // fan-out uses `ensure_authorization_targets_access`, which batches facets
-    // and policy resolution for the entire target set.
-    let attributes = connection_target_authz_attributes_for(state, target_id, None).await?;
-    // Canonical `connection_target:{id}` form like every other per-target site,
-    // so canonically-authored DENY policies match the execute path too. Bare-id
-    // patterns keep matching (the matcher strips the prefix for them), so
-    // existing bare-id policies are unaffected.
-    let resource_id = format!("connection_target:{target_id}");
-    state
+    let ids: std::collections::BTreeSet<Uuid> = groups
+        .iter()
+        .filter_map(|group| group.template_id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let policies = state
         .services
-        .policy_evaluation
-        .ensure_access_with_attributes(
+        .access_control
+        .resolve_policies_for_request(request_context)
+        .await?;
+    let mut authorized = Vec::with_capacity(ids.len());
+    for id in ids {
+        let resource_id = id.to_string();
+        match PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+            &policies,
             request_context,
-            action,
-            ResourceType::ConnectionTarget,
-            Some(resource_id.as_str()),
-            Some(attributes),
-        )
-        .await
+            Action::Read,
+            ResourceType::PlaybookJobTemplate,
+            Some(&resource_id),
+            None,
+        ) {
+            Ok(()) => authorized.push(id),
+            Err(AppError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    if authorized.is_empty() {
+        return Ok(());
+    }
+    let names = state
+        .services
+        .playbooks
+        .job_template_names(&authorized)
+        .await?;
+    for group in groups.iter_mut() {
+        group.template_name = group.template_id.and_then(|id| names.get(&id).cloned());
+    }
+    Ok(())
 }
 
 async fn ensure_execution_environment_access(
@@ -1409,6 +1587,58 @@ pub async fn list_execution_environments(
             offset: page.offset,
         })
         .into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// Get the installation's default execution environment.
+#[utoipa::path(
+    get,
+    path = "/api/v1/playbooks/execution-environments/default",
+    tag = "playbooks",
+    responses(
+        (status = 200, description = "Default execution environment", body = PlaybookExecutionEnvironment),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Not found", body = crate::api::rest::error_mapping::ApiErrorResponse)
+    )
+)]
+pub async fn default_execution_environment(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+) -> Response {
+    let request_context = request_context(&request_id, auth_context, &headers);
+    if let Err(error) = request_context.require_authenticated_user_id() {
+        return handle_app_error(error);
+    }
+    let configured = state
+        .settings
+        .playbook_runtime
+        .default_execution_environment_id;
+    let id = crate::contexts::playbooks::domain::catalog::default_environment_id(configured);
+    let not_found = || AppError::NotFound("Default execution environment not found".into());
+    if let Err(error) = ensure_execution_environment_access(
+        &state,
+        &request_context,
+        Action::Read,
+        Some(&id.to_string()),
+    )
+    .await
+    {
+        return handle_app_error(match error {
+            AppError::Forbidden(_) => not_found(),
+            other => other,
+        });
+    }
+    match state
+        .services
+        .playbooks
+        .default_execution_environment(configured)
+        .await
+    {
+        Ok(Some(item)) => ([(header::CACHE_CONTROL, "no-store")], Json(item)).into_response(),
+        Ok(None) => handle_app_error(not_found()),
         Err(error) => handle_app_error(error),
     }
 }
@@ -1766,6 +1996,74 @@ pub async fn get_project(
     }
 }
 
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ProjectSourceAuthorityResponse {
+    /// True only when the project's canonical binding names the current
+    /// destination and records the credential as project-provisioned.
+    pub credential_provisioned: bool,
+}
+
+/// Get the non-secret authority projection for a Git project's HTTPS source.
+#[utoipa::path(
+    get,
+    path = "/api/v1/playbooks/projects/{id}/source-authority",
+    tag = "playbooks",
+    params(("id" = Uuid, Path, description = "Project ID")),
+    responses(
+        (status = 200, description = "Project source credential authority", body = ProjectSourceAuthorityResponse),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Access denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    )
+)]
+pub async fn get_project_source_authority(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let request_context = request_context(&request_id, auth_context, &headers);
+    if let Err(error) = request_context.require_authenticated_user_id() {
+        return handle_app_error(error);
+    }
+    if let Err(error) = ensure_project_access(
+        &state,
+        &request_context,
+        Action::Read,
+        Some(&id.to_string()),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+    let project = match state.services.playbooks.get_project(id).await {
+        Ok(Some(project)) => project,
+        Ok(None) => {
+            return handle_app_error(AppError::NotFound(format!(
+                "Playbook project '{id}' not found"
+            )));
+        }
+        Err(error) => return handle_app_error(error),
+    };
+    let credential_provisioned = match project_source_secret_id(&project.source) {
+        Some(secret_id) => match state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(id, secret_id)
+            .await
+        {
+            Ok(provisioned) => provisioned,
+            Err(error) => return handle_app_error(error),
+        },
+        None => false,
+    };
+    Json(ProjectSourceAuthorityResponse {
+        credential_provisioned,
+    })
+    .into_response()
+}
+
 /// Create a project.
 #[utoipa::path(
     post,
@@ -1795,6 +2093,16 @@ pub async fn create_project(
     {
         return handle_app_error(error);
     }
+    if payload.initial_entries.is_some()
+        && let Err(error) =
+            ensure_project_revision_access(&state, &request_context, Action::Create, None).await
+    {
+        return handle_app_error(error);
+    }
+    // A new credential is provisioned under the project Create authority
+    // checked above; the author never gains secret read or administration.
+    // A source that references an existing secret still passes the canonical
+    // per-secret gate below.
     if let Err(error) = ensure_project_credential_use(
         &state,
         &request_context,
@@ -1808,6 +2116,13 @@ pub async fn create_project(
         name: payload.name,
         description: payload.description,
         source: payload.source,
+        initial_entries: payload.initial_entries,
+        new_credential: payload
+            .new_credential
+            .map(|credential| NewProjectHttpsCredential {
+                username: credential.username,
+                value: credential.value,
+            }),
     };
     match state
         .services
@@ -1887,23 +2202,83 @@ pub async fn update_project(
         }
         Err(error) => return handle_app_error(error),
     };
+    // A replacement credential is only meaningful with an explicit anonymous
+    // Git source. Reject the incoherent payload before consulting the old
+    // credential's authorization.
+    if payload.new_credential.is_some() && payload.source.is_none() {
+        return handle_app_error(AppError::Validation(
+            "a new credential requires an explicit source".to_string(),
+        ));
+    }
     // Authorize the EFFECTIVE credential, not only a submitted one. An absent
     // `source` keeps the stored binding, so a caller with only project Update
     // must still be allowed to use that secret.
     let effective_source = payload.source.as_ref().unwrap_or(&existing.source);
-    if let Err(error) = ensure_project_credential_use(
-        &state,
-        &request_context,
-        project_source_secret_id(effective_source),
-    )
-    .await
+    let existing_secret_id = project_source_secret_id(&existing.source);
+    let existing_provisioned = match existing_secret_id {
+        Some(secret_id) => match state
+            .repositories
+            .playbooks
+            .project_credential_is_provisioned(id, secret_id)
+            .await
+        {
+            Ok(provisioned) => provisioned,
+            Err(error) => return handle_app_error(error),
+        },
+        None => false,
+    };
+    let destination_changed = match (&existing.source, payload.source.as_ref()) {
+        (
+            crate::contexts::playbooks::domain::ProjectSource::Git {
+                url: existing_url, ..
+            },
+            Some(crate::contexts::playbooks::domain::ProjectSource::Git { url, .. }),
+        ) => match normalize_project_scm_url(Some(url.clone()), "git") {
+            Ok(Some(normalized)) => normalized != *existing_url,
+            Ok(None) => false,
+            Err(error) => return handle_app_error(error),
+        },
+        _ => false,
+    };
+    let effective_secret_id = project_source_secret_id(effective_source);
+    // Only reuse of credential-bearing HTTPS access needs a fresh token when
+    // the destination changes. Anonymous sources and delegated SSH records
+    // keep their own acquisition checks.
+    let destination_requires_replacement =
+        destination_changed && payload.new_credential.is_none() && effective_secret_id.is_some();
+    let retains_project_owned = existing_provisioned
+        && payload.new_credential.is_none()
+        && effective_secret_id == existing_secret_id
+        && !destination_changed;
+    // Referenced credentials keep their per-secret gate even when the request
+    // would also fail the destination rule. A project-owned credential owned by
+    // this project does not need that gate merely to report the replacement
+    // requirement.
+    let defer_to_destination_rule = existing_provisioned && destination_requires_replacement;
+    if !retains_project_owned
+        && !defer_to_destination_rule
+        && let Err(error) =
+            ensure_project_credential_use(&state, &request_context, effective_secret_id).await
     {
         return handle_app_error(error);
+    }
+    if destination_requires_replacement {
+        return handle_app_error(AppError::Validation(
+            "changing the Git destination requires a new credential".to_string(),
+        ));
     }
     let input = UpdateProjectInput {
         name: payload.name,
         description: payload.description,
-        source: payload.source,
+        // Resolve an omitted source from the authorized snapshot instead of
+        // letting the service silently substitute a concurrently changed one.
+        source: payload.source.or_else(|| Some(existing.source.clone())),
+        new_credential: payload
+            .new_credential
+            .map(|credential| NewProjectHttpsCredential {
+                username: credential.username,
+                value: credential.value,
+            }),
     };
     match state
         .services
@@ -2051,6 +2426,67 @@ pub async fn list_job_templates(
     }
 }
 
+/// List readable playbooks and their configuration, without contacting a runner.
+#[utoipa::path(
+    get,
+    path = "/api/v1/playbooks/catalog",
+    tag = "playbooks",
+    params(ListPlaybookCatalogQuery),
+    responses(
+        (status = 200, description = "Catalog page", body = PlaybookCatalogPage),
+        (status = 403, description = "No read access to the builtin catalog project", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 409, description = "Catalog item changed while the page was built", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    )
+)]
+pub async fn list_playbook_catalog(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Query(query): Query<ListPlaybookCatalogQuery>,
+) -> Response {
+    let context = request_context(&request_id, auth_context, &headers);
+    if let Err(error) = context.require_authenticated_user_id() {
+        return handle_app_error(error);
+    }
+    let policies = match state
+        .services
+        .access_control
+        .resolve_policies_for_request(&context)
+        .await
+    {
+        Ok(policies) => policies,
+        Err(error) => return handle_app_error(error),
+    };
+    let (limit, offset) = normalize_page(query.limit, query.offset);
+    let result = state
+        .services
+        .playbooks
+        .list_catalog(
+            query.source.unwrap_or_default(),
+            query.search.as_deref(),
+            limit,
+            offset,
+            |resource, id| match PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+                &policies,
+                &context,
+                Action::Read,
+                resource,
+                Some(&id.to_string()),
+                None,
+            ) {
+                Ok(()) => Ok(true),
+                Err(AppError::Forbidden(_)) => Ok(false),
+                Err(error) => Err(error),
+            },
+        )
+        .await;
+    match result {
+        Ok(page) => ([(header::CACHE_CONTROL, "no-store")], Json(page)).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
 /// Get one builtin catalog job by slug with its truthful availability.
 #[utoipa::path(
     get,
@@ -2118,13 +2554,25 @@ pub async fn get_job_template(
     }
 }
 
+#[derive(Debug, Deserialize, utoipa::IntoParams)]
+pub struct GetJobTemplateVarsSchemaQuery {
+    /// The project revision the caller previewed. When supplied, the selected
+    /// revision must still be this one and must be readable.
+    pub expected_revision_id: Option<Uuid>,
+}
+
 /// Get the effective launch parameter schema of a job template.
 #[utoipa::path(
     get,
     path = "/api/v1/playbooks/job-templates/{id}/vars-schema",
     tag = "playbooks",
-    params(("id" = Uuid, Path, description = "Job template ID")),
-    responses((status = 200, description = "Effective parameter schema", body = crate::contexts::playbooks::application::JobTemplateVarsSchema), (status = 404, description = "Not found", body = crate::api::rest::error_mapping::ApiErrorResponse))
+    params(("id" = Uuid, Path, description = "Job template ID"), GetJobTemplateVarsSchemaQuery),
+    responses(
+        (status = 200, description = "Effective parameter schema", body = crate::contexts::playbooks::application::JobTemplateVarsSchema),
+        (status = 403, description = "No read access to the job template, its project or the selected revision", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Job template or selected project revision not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 409, description = "The selected project revision moved away from the expectation", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    )
 )]
 pub async fn get_job_template_vars_schema(
     State(state): State<AppState>,
@@ -2132,6 +2580,7 @@ pub async fn get_job_template_vars_schema(
     auth_context: Option<Extension<AuthContext>>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
+    Query(query): Query<GetJobTemplateVarsSchemaQuery>,
 ) -> Response {
     let request_context = request_context(&request_id, auth_context, &headers);
     if let Err(error) = request_context.require_authenticated_user_id() {
@@ -2143,13 +2592,35 @@ pub async fn get_job_template_vars_schema(
     {
         return handle_app_error(error);
     }
-    match state
+    let policies = match state
         .services
-        .playbooks
-        .get_job_template_vars_schema(id)
+        .access_control
+        .resolve_policies_for_request(&request_context)
         .await
     {
-        Ok(Some(item)) => Json(item).into_response(),
+        Ok(policies) => policies,
+        Err(error) => return handle_app_error(error),
+    };
+    let result = state
+        .services
+        .playbooks
+        .get_job_template_vars_schema(id, query.expected_revision_id, |resource, resource_id| {
+            match PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+                &policies,
+                &request_context,
+                Action::Read,
+                resource,
+                Some(&resource_id.to_string()),
+                None,
+            ) {
+                Ok(()) => Ok(true),
+                Err(AppError::Forbidden(_)) => Ok(false),
+                Err(error) => Err(error),
+            }
+        })
+        .await;
+    match result {
+        Ok(Some(item)) => ([(header::CACHE_CONTROL, "no-store")], Json(item)).into_response(),
         Ok(None) => handle_app_error(AppError::NotFound(format!(
             "Playbook job template '{id}' not found"
         ))),
@@ -2658,6 +3129,78 @@ pub async fn launch_job_template(
     }
 }
 
+/// Prepare the explicitly selected managed targets without queuing a run.
+#[utoipa::path(post, path = "/api/v1/playbooks/managed-launches/preview", tag = "playbooks",
+    request_body = ManagedLaunchInput,
+    responses(
+        (status = 200, description = "Exact launch selection and proof", body = ManagedLaunchPreview),
+        (status = 400, description = "Invalid managed launch selection"),
+        (status = 403, description = "Access denied"),
+        (status = 409, description = "Selected revision changed"),
+    ))]
+pub async fn preview_managed_launch(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    EnvelopeJson(input): EnvelopeJson<ManagedLaunchInput>,
+) -> Response {
+    let context = request_context(&request_id, Some(auth_context), &headers);
+    match state
+        .services
+        .playbooks
+        .preview_managed_launch(input, &context)
+        .await
+    {
+        Ok(preview) => ([(header::CACHE_CONTROL, "no-store")], Json(preview)).into_response(),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// Confirm the same managed launch after rechecking current access and inputs.
+#[utoipa::path(post, path = "/api/v1/playbooks/managed-launches", tag = "playbooks",
+    request_body = ConfirmManagedLaunchRequest,
+    responses(
+        (status = 201, description = "The created run group", body = PlaybookRunGroupCreated),
+        (status = 400, description = "Invalid managed launch selection or proof"),
+        (status = 403, description = "Access denied"),
+        (status = 409, description = "Launch selection no longer matches the preview"),
+    ))]
+pub async fn confirm_managed_launch(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    EnvelopeJson(payload): EnvelopeJson<ConfirmManagedLaunchRequest>,
+) -> Response {
+    let context = request_context(&request_id, Some(auth_context), &headers);
+    let template_id = payload.launch.source.template_id();
+    match state
+        .services
+        .playbooks
+        .confirm_managed_launch(payload.launch, &payload.expected_launch_digest, &context)
+        .await
+    {
+        Ok(created) => {
+            if let Err(error) =
+                record_manual_launch_audit(&state, &created.run_group, &context).await
+            {
+                return handle_app_error(error);
+            }
+            (
+                StatusCode::CREATED,
+                [(header::CACHE_CONTROL, "no-store")],
+                Json(created),
+            )
+                .into_response()
+        }
+        Err(error) => match template_id {
+            Some(template_id) => launch_error_response(&state, &context, template_id, error).await,
+            None => handle_app_error(error),
+        },
+    }
+}
+
 fn public_approved_launch_error(error: AppError) -> AppError {
     // Preparation errors may refer to private template inputs. Never forward
     // their messages or fields to the client or request error logger.
@@ -2963,6 +3506,7 @@ pub async fn create_schedule(
         template_id: p.template_id,
         service_principal_id: p.service_principal_id,
         targets: p.targets,
+        outbound_runner: p.outbound_runner,
         overrides: p.overrides,
         name: p.name,
         cron_expression: p.cron_expression,
@@ -3043,6 +3587,7 @@ pub async fn update_schedule(
     }
     let input = UpdateScheduleInput {
         targets: p.targets,
+        outbound_runner: p.outbound_runner,
         overrides: p.overrides,
         name: p.name,
         cron_expression: p.cron_expression,
@@ -3752,7 +4297,8 @@ pub async fn cancel_run(
             "resource_id": updated.id.to_string(),
             "run_id": updated.id.to_string(),
             "run_group_id": updated.run_group_id.to_string(),
-            "template_id": run_group.template_id.to_string(),
+            "template_id": run_group.template_id,
+            "project_id": run_group.project_id,
             "status": updated.status,
             "dispatch_id": run_group.dispatch_id,
             "cancel_requested_at": updated.cancel_requested_at,
@@ -3830,7 +4376,8 @@ pub async fn cancel_run_group(
             "resource_type": "playbook_run_group",
             "resource_id": updated.run_group.id.to_string(),
             "run_group_id": updated.run_group.id.to_string(),
-            "template_id": updated.run_group.template_id.to_string(),
+            "template_id": updated.run_group.template_id,
+            "project_id": updated.run_group.project_id,
             "status": updated.run_group.status,
             "dispatch_id": updated.run_group.dispatch_id,
             "cancel_requested_at": updated.run_group.cancel_requested_at,
@@ -4649,9 +5196,9 @@ pub async fn preview_target_selector(
         (status = 201, description = "Acquired project revision", body = crate::contexts::playbooks::domain::ProjectRevision),
         (status = 400, description = "Invalid source, disabled environment, or unsupported SSH record authentication", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
-        (status = 403, description = "Project, environment, controller or secret delegation denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Project, execution environment, site runner or credential access denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 404, description = "Project or execution environment not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
-        (status = 409, description = "Project or base revision changed during acquisition", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 409, description = "Acquisition inputs changed, the site runner is busy, or a linked job cannot use the acquired revision", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 502, description = "Runner acquisition failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
     )
 )]
@@ -4663,233 +5210,8 @@ pub async fn sync_project(
     Path(id): Path<Uuid>,
     EnvelopeJson(payload): EnvelopeJson<SyncProjectRequest>,
 ) -> Response {
-    use crate::contexts::playbooks::domain::{
-        ProjectAuth, ProjectEntry, ProjectEntryContent, ProjectSource,
-    };
-
     let context = request_context(&request_id, auth_context, &headers);
-    let user_id = match context.require_authenticated_user_id() {
-        Ok(user_id) => user_id,
-        Err(error) => return handle_app_error(error),
-    };
-    for action in [Action::Update, Action::ExecuteNative] {
-        if let Err(error) =
-            ensure_project_access(&state, &context, action, Some(&id.to_string())).await
-        {
-            return handle_app_error(error);
-        }
-    }
-    if let Err(error) = ensure_execution_environment_access(
-        &state,
-        &context,
-        Action::Read,
-        Some(&payload.execution_environment_id.to_string()),
-    )
-    .await
-    {
-        return handle_app_error(error);
-    }
-    let project = match state.services.playbooks.get_project(id).await {
-        Ok(Some(project)) => project,
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound(format!("Project '{id}' not found")));
-        }
-        Err(error) => return handle_app_error(error),
-    };
-    let environment = match state
-        .services
-        .playbooks
-        .get_execution_environment(payload.execution_environment_id)
-        .await
-    {
-        Ok(Some(environment)) => environment,
-        Ok(None) => {
-            return handle_app_error(AppError::NotFound(
-                "Execution environment not found".to_string(),
-            ));
-        }
-        Err(error) => return handle_app_error(error),
-    };
-    if !environment.enabled {
-        return handle_app_error(AppError::Validation(
-            "Execution environment is disabled".to_string(),
-        ));
-    }
-    let (url, reference, source_auth) = match project.source {
-        ProjectSource::Git {
-            url,
-            reference,
-            auth,
-        } => (url, reference, auth),
-        ProjectSource::Editable | ProjectSource::System { .. } => {
-            return handle_app_error(AppError::Validation(
-                "Only Git projects can be synced".to_string(),
-            ));
-        }
-    };
-    let auth = match source_auth {
-        ProjectAuth::Anonymous => AcquireAuth::Anonymous,
-        ProjectAuth::SshRecord { ssh_record_id } => {
-            let Some(user_id) = context.user_id else {
-                return handle_app_error(AppError::Forbidden(
-                    "Git credential delegation requires an authenticated user".into(),
-                ));
-            };
-            let principal = Principal::user(user_id);
-            let connection = match state
-                .services
-                .connection
-                .resolve_delegated_ssh_record(
-                    ssh_record_id,
-                    Some(user_id),
-                    crate::contexts::connections::application::connection_service::SshRecordPurpose::EndpointBound,
-                    &RecordSshDelegation::for_launch(
-                        &state.services.access_control,
-                        &principal,
-                        Some(&context),
-                    ),
-                )
-                .await
-            {
-                Ok(connection) => connection,
-                Err(error) => return handle_app_error(error),
-            };
-            // The acquisition boundary checks URL host, port and explicit user
-            // against this exact endpoint before creating a Git sandbox.
-            AcquireAuth::SshKey { connection }
-        }
-        ProjectAuth::HttpsBasic {
-            username,
-            secret_id,
-        } => {
-            let password = match acquire_project_secret(&state, &context, secret_id).await {
-                Ok(value) => value,
-                Err(error) => return handle_app_error(error),
-            };
-            AcquireAuth::HttpsBasic { username, password }
-        }
-        ProjectAuth::HttpsBearer { secret_id } => {
-            let token = match acquire_project_secret(&state, &context, secret_id).await {
-                Ok(value) => value,
-                Err(error) => return handle_app_error(error),
-            };
-            AcquireAuth::HttpsBearer { token }
-        }
-    };
-    let client =
-        match crate::contexts::playbooks::infrastructure::AnsibleRunnerClient::from_settings(
-            &state.settings,
-        ) {
-            Ok(client) => client,
-            Err(_) => {
-                return handle_app_error(AppError::External(
-                    "Project acquisition is unavailable".to_string(),
-                ));
-            }
-        };
-    let resolution =
-        match crate::contexts::playbooks::application::playbook_service::image_resolution_request(
-            &environment,
-        ) {
-            Ok(request) => match client.resolve_image(&request).await {
-                Ok(resolution) => resolution,
-                Err(error) => return handle_app_error(error),
-            },
-            Err(error) => return handle_app_error(error),
-        };
-    let acquisition_id = Uuid::now_v7();
-    let request = AcquireProjectRequest {
-        protocol_version: RUNNER_CONTRACT_VERSION,
-        acquisition_id,
-        url,
-        reference,
-        auth,
-        image: resolution.image,
-        image_digest: resolution.image_digest,
-    };
-    let receipt = match client.acquire_project(&request).await {
-        Ok(receipt) => receipt,
-        Err(crate::contexts::playbooks::infrastructure::ansible_runner_client::ProjectAcquisitionError::Failure(code)) => {
-            return crate::api::rest::error_mapping::build_error_response(
-                StatusCode::BAD_GATEWAY,
-                "EXTERNAL_ERROR",
-                "Project acquisition failed",
-                code.as_str(),
-            );
-        }
-        // Never expose untrusted response bodies or transport diagnostics.
-        Err(_) => {
-            return handle_app_error(AppError::External("Project acquisition failed".to_string()));
-        }
-    };
-    let entries = receipt
-        .entries
-        .into_iter()
-        .map(|entry| ProjectEntry {
-            path: entry.path,
-            content: match entry.content {
-                SnapshotContent::File { bytes, executable } => {
-                    ProjectEntryContent::File { bytes, executable }
-                }
-                SnapshotContent::Symlink { target } => ProjectEntryContent::Symlink { target },
-            },
-        })
-        .collect();
-    match state
-        .services
-        .playbooks
-        .import_project_revision(
-            id,
-            payload.base_revision_id,
-            project.updated_at,
-            receipt.source_commit_oid,
-            entries,
-            Some(user_id),
-        )
-        .await
-    {
-        Ok(revision) => {
-            if let Err(error) = record_playbook_audit(&state, &context, "playbook.project.synced", "playbook_project", Some(id), json!({
-                "action": "sync", "project_id": id, "acquisition_id": acquisition_id, "revision_id": revision.revision_id,
-            })).await {
-                return handle_app_error(error);
-            }
-            (StatusCode::CREATED, Json(revision)).into_response()
-        }
-        Err(error) => handle_app_error(error),
-    }
-}
-
-async fn acquire_project_secret(
-    state: &AppState,
-    context: &RequestContext,
-    secret_id: Uuid,
-) -> Result<String, AppError> {
-    let resource_id = format!("secret_variable:{secret_id}");
-    for action in [Action::Execute, Action::DelegateCredentials] {
-        build_policy_evaluation_service(state)
-            .ensure_access(
-                context,
-                action,
-                ResourceType::SecretVariable,
-                Some(&resource_id),
-            )
-            .await?;
-    }
-    let secret = state
-        .repositories
-        .secrets
-        .get_variable_by_id(secret_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::Validation("Project credential is not an existing named secret".to_string())
-        })?;
-    if secret.kind != SECRET_KIND_NAMED || secret.is_protected {
-        return Err(AppError::Forbidden(
-            "Project credential cannot be used for acquisition".to_string(),
-        ));
-    }
-    state.services.secret_store.get_secret(secret_id).await
+    git_acquisition::sync(&state, &context, id, payload).await
 }
 
 /// List playbook assignments.
@@ -5006,22 +5328,59 @@ pub async fn list_target_assignments(
     if let Err(error) = request_context.require_authenticated_user_id() {
         return handle_app_error(error);
     }
-    if let Err(error) = ensure_assignment_access(&state, &request_context, Action::Read, None).await
+    // The assignment collection read is authorization-filtered per candidate
+    // below: a collection-wide check would turn one addressed deny into a 403
+    // for every eligible assignment.
+    let policies = match state
+        .services
+        .access_control
+        .resolve_policies_for_request(&request_context)
+        .await
     {
-        return handle_app_error(error);
-    }
-    if let Err(error) =
-        ensure_connection_target_access(&state, &request_context, Action::Read, target_id).await
-    {
-        return handle_app_error(error);
+        Ok(policies) => policies,
+        Err(error) => return handle_app_error(error),
+    };
+    let target_resource_id = format!("connection_target:{target_id}");
+    let facets = match resolve_connection_target_facets(&state, target_id).await {
+        Ok(facets) => facets.unwrap_or_default(),
+        Err(error) => return handle_app_error(error),
+    };
+    for (action, protocol) in [
+        (Action::Read, None),
+        (Action::Connect, Some("ssh")),
+        (Action::DelegateCredentials, Some("ssh")),
+    ] {
+        if let Err(error) = PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+            &policies,
+            &request_context,
+            action,
+            ResourceType::ConnectionTarget,
+            Some(&target_resource_id),
+            Some(connection_target_authz_attributes(&facets, protocol)),
+        ) {
+            return handle_app_error(error);
+        }
     }
     match state
         .services
         .playbooks
-        .list_target_assignments(target_id, query.limit.unwrap_or(20))
+        .list_target_assignments(
+            target_id,
+            query.limit.unwrap_or(20),
+            &|assignment_id: Uuid, template_id: Uuid| {
+                target_assignment_is_eligible(
+                    &policies,
+                    &request_context,
+                    assignment_id,
+                    template_id,
+                )
+            },
+        )
         .await
     {
-        Ok(Some(response)) => Json(response).into_response(),
+        Ok(Some(response)) => {
+            ([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response()
+        }
         Ok(None) => handle_app_error(AppError::NotFound(
             "Connection target not found".to_string(),
         )),
@@ -5408,6 +5767,7 @@ pub async fn list_runs(
     let filter = PlaybookRunListFilter {
         template_id,
         status,
+        schedule_id: None,
         sort,
     };
     let (limit, offset) = normalize_page(query.limit, query.offset);
@@ -5428,7 +5788,7 @@ pub async fn list_runs(
     }
 }
 
-/// List playbook run groups for history, filterable by template and/or status.
+/// List playbook run groups, optionally filtered by template, status or schedule.
 #[utoipa::path(
     get,
     path = "/api/v1/playbooks/run-groups",
@@ -5456,6 +5816,26 @@ pub async fn list_run_groups(
     {
         return handle_app_error(error);
     }
+    if let Some(schedule_id) = query.schedule_id {
+        let policies = match state
+            .services
+            .access_control
+            .resolve_policies_for_request(&request_context)
+            .await
+        {
+            Ok(policies) => policies,
+            Err(error) => return handle_app_error(error),
+        };
+        let schedule = ResourceId {
+            resource_type: ResourceType::PlaybookSchedule,
+            resource_id: schedule_id.to_string(),
+        };
+        match addressed_resource_is_allowed(&policies, &request_context, Action::Read, &schedule) {
+            Ok(true) => {}
+            Ok(false) => return handle_app_error(AppError::Forbidden("Access denied".into())),
+            Err(error) => return handle_app_error(error),
+        }
+    }
     let template_id = match parse_csv_uuids(query.template_id.as_deref(), "template_id") {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -5475,6 +5855,7 @@ pub async fn list_run_groups(
     let filter = PlaybookRunListFilter {
         template_id,
         status,
+        schedule_id: query.schedule_id,
         sort,
     };
     let limit = query.limit.unwrap_or(100);
@@ -5485,13 +5866,20 @@ pub async fn list_run_groups(
         .list_run_groups(&filter, limit, offset)
         .await
     {
-        Ok((items, total)) => Json(ListPlaybookRunGroupsResponse {
-            items,
-            total,
-            limit,
-            offset,
-        })
-        .into_response(),
+        Ok((mut items, total)) => {
+            if let Err(error) =
+                project_run_group_template_names(&state, &request_context, &mut items).await
+            {
+                return handle_app_error(error);
+            }
+            Json(ListPlaybookRunGroupsResponse {
+                items,
+                total,
+                limit,
+                offset,
+            })
+            .into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -5623,10 +6011,72 @@ pub async fn get_run_group(
         .get_run_group_with_runs(id, query.limit.unwrap_or(500))
         .await
     {
-        Ok(Some(detail)) => Json(detail).into_response(),
+        Ok(Some(mut detail)) => {
+            if let Err(error) = project_run_group_template_names(
+                &state,
+                &request_context,
+                std::slice::from_mut(&mut detail.run_group),
+            )
+            .await
+            {
+                return handle_app_error(error);
+            }
+            Json(detail).into_response()
+        }
         Ok(None) => handle_app_error(AppError::NotFound(format!(
             "Playbook run group '{id}' not found"
         ))),
+        Err(error) => handle_app_error(error),
+    }
+}
+
+/// Read-only prefill for repeating a terminal manual run group.
+///
+/// The endpoint never launches or writes. It returns only an authorized
+/// managed source and eligible original targets; execution still goes through
+/// the existing managed launch preview/confirm pair.
+#[utoipa::path(
+    get,
+    path = "/api/v1/playbooks/run-groups/{id}/repeat-draft",
+    tag = "playbooks",
+    params(("id" = Uuid, Path, description = "Playbook run group ID")),
+    responses(
+        (status = 200, description = "Repeat prefill", body = RepeatManagedLaunchDraft),
+        (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 403, description = "Access denied", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 404, description = "Run group not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 409, description = "Run group is not failed or timed out", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn get_repeat_managed_launch_draft(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    auth_context: Option<Extension<AuthContext>>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let request_context = request_context(&request_id, auth_context, &headers);
+    if let Err(error) = request_context.require_authenticated_user_id() {
+        return handle_app_error(error);
+    }
+    let resource_id = id.to_string();
+    if let Err(error) = ensure_run_group_access(
+        &state,
+        &request_context,
+        Action::Read,
+        Some(resource_id.as_str()),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+    match state
+        .services
+        .playbooks
+        .repeat_managed_launch_draft(id, &request_context)
+        .await
+    {
+        Ok(draft) => ([(header::CACHE_CONTROL, "no-store")], Json(draft)).into_response(),
         Err(error) => handle_app_error(error),
     }
 }

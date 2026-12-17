@@ -125,6 +125,40 @@ pub enum InventorySelection {
     },
 }
 
+/// Inventory captured in an immutable launch spec.
+///
+/// A template launch records its saved target set; a one-off explicit selection
+/// carries the resolved targets without inventing a saved target set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LaunchInventory {
+    Managed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_set_id: Option<Uuid>,
+    },
+    Native {
+        sources: Vec<String>,
+        ssh_record_id: Option<Uuid>,
+    },
+}
+
+impl From<InventorySelection> for LaunchInventory {
+    fn from(value: InventorySelection) -> Self {
+        match value {
+            InventorySelection::Managed { target_set_id } => Self::Managed {
+                target_set_id: Some(target_set_id),
+            },
+            InventorySelection::Native {
+                sources,
+                ssh_record_id,
+            } => Self::Native {
+                sources,
+                ssh_record_id,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LaunchOptions {
     pub argv: Vec<String>,
@@ -159,13 +193,29 @@ pub struct ResolvedTarget {
     pub source_id: Option<Uuid>,
 }
 
+/// One admin-enrolled outbound runner and the single Inventory site it serves.
+///
+/// Bound into the immutable launch spec at managed preview/confirm, so the
+/// recipient generation and site are covered by the launch digest. Dispatch
+/// re-reads the live authority and refuses on any mismatch; it never falls back
+/// to the bundled runner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundRecipient {
+    pub runner_id: Uuid,
+    pub site_id: Uuid,
+    pub generation: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LaunchSpec {
     /// Issued only by the canonical catalog owner from vetted launch inputs.
     /// Older snapshots without this evidence remain observation-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_capability: Option<super::catalog::CatalogCapability>,
-    pub template_id: Uuid,
+    /// Template anchor; absent for a one-off explicit project launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<Uuid>,
     pub project_id: Uuid,
     pub revision_id: Uuid,
     pub tree_sha256: String,
@@ -176,7 +226,7 @@ pub struct LaunchSpec {
     pub image_digest: String,
     pub workdir: String,
     pub playbook_paths: Vec<String>,
-    pub inventory: InventorySelection,
+    pub inventory: LaunchInventory,
     /// Effective parameter schema (document and canonical revision) captured
     /// for this launch; absent when the template declares no parameters. Values
     /// live in `options.extra_vars`.
@@ -184,6 +234,47 @@ pub struct LaunchSpec {
     pub vars_schema: Option<super::parameters::ResolvedVarsSchema>,
     pub options: LaunchOptions,
     pub targets: Vec<ResolvedTarget>,
+    /// Explicitly selected outbound runner recipient. Absent keeps the bundled
+    /// runner path and legacy launch digests unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbound_recipient: Option<OutboundRecipient>,
+}
+
+impl LaunchSpec {
+    /// A template launch keeps its saved inventory; the template-less one-off
+    /// launch is only the explicit managed selection, never a hidden template
+    /// or a saved target set.
+    pub fn validate_anchor(&self) -> Result<(), AppError> {
+        let explicit_managed = matches!(
+            &self.inventory,
+            LaunchInventory::Managed {
+                target_set_id: None
+            }
+        );
+        let valid = match self.template_id {
+            None => explicit_managed,
+            Some(_) => !explicit_managed,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(AppError::Validation(
+                "A template-less launch requires an explicit managed target selection".into(),
+            ))
+        }
+    }
+}
+
+/// Explicit site-runner reference stored on a schedule.
+///
+/// Only the identity and the generation observed when the operator saved are
+/// persisted. The runner's site stays authoritative on the runner row, so a
+/// schedule never duplicates target-site state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleOutboundRunner {
+    pub runner_id: Uuid,
+    pub generation: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

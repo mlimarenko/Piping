@@ -9,7 +9,7 @@ export interface TogglePillProps {
   children: ReactNode;
   /** Leading icon node (sized by caller). */
   icon?: ReactNode;
-  /** Leading check-circle (the bundle/pack affordance). */
+  /** Show a check for a selected bundle. */
   showCheck?: boolean;
   /** Trailing tabular-nums count. */
   count?: number;
@@ -25,12 +25,16 @@ export interface TogglePillProps {
   ariaLabel?: string;
 }
 
-/**
- * A single selectable pill button with the shared active/idle palette. The atom
- * behind every "choose from a row" control — expiry presets, scope packs,
- * allow/deny effect, scope-type segments — so they all toggle and read the same
- * way. Selection logic stays with the caller (single-select, bundle subset…).
- */
+/** The enclosing toggle owns keyboard interaction and aria-pressed. */
+export function ToggleMark({ active }: Readonly<{ active: boolean }>) {
+  return <span aria-hidden className={cn(
+    "flex size-[min(1rem,20px)] shrink-0 items-center justify-center rounded border",
+    active ? "border-primary bg-primary text-primary-foreground" : "border-muted-foreground",
+  )}>
+    {active && <Check className="size-full" />}
+  </span>;
+}
+
 export const TogglePill = ({
   active,
   onClick,
@@ -53,27 +57,19 @@ export const TogglePill = ({
     disabled={disabled}
     onClick={onClick}
     className={cn(
-      "inline-flex min-h-9 items-center gap-2 border px-3 py-1.5 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50",
+      "inline-flex min-h-9 max-w-full cursor-pointer items-center justify-center gap-[min(0.5rem,8px)] border px-[min(0.75rem,12px)] py-1.5 text-sm font-medium [overflow-wrap:anywhere] transition-colors disabled:cursor-not-allowed disabled:opacity-50 max-md:min-h-[44px] max-md:min-w-[44px] pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px]",
       shape === "full" ? "rounded-full" : "rounded-md",
       active
-        ? (activeClassName ?? "border-primary bg-primary/10 text-primary")
+        ? (activeClassName ?? "border-primary bg-accent text-accent-foreground font-semibold")
         : "border-input/30 bg-card text-muted-foreground hover:bg-accent hover:text-accent-foreground",
+      showCheck && "justify-start gap-[6px] text-start font-medium max-sm:w-full max-sm:px-[8px]",
       className,
     )}
   >
-    {showCheck && (
-      <span
-        className={cn(
-          "flex h-3.5 w-3.5 items-center justify-center rounded-full border transition-colors",
-          active ? "border-primary bg-primary text-primary-foreground" : "border-input/30",
-        )}
-      >
-        {active && <Check className="h-2.5 w-2.5" />}
-      </span>
-    )}
+    {showCheck && <ToggleMark active={active} />}
     {icon ? <span className="shrink-0">{icon}</span> : null}
-    {children}
-    {count !== undefined && <span className="tabular-nums opacity-60">{count}</span>}
+    {count === undefined ? children : <span className="min-w-0 text-balance">{children}</span>}
+    {count !== undefined && <span className="ms-auto shrink-0 text-xs tabular-nums">{count}</span>}
   </button>
   );
   return title ? <Hint content={title} disabled={disabled}>{button}</Hint> : button;

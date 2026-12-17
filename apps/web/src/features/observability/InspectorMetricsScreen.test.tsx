@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useLocation, useNavigate } from "react-router";
 import { beforeEach, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
@@ -13,6 +13,9 @@ const api = vi.hoisted(() => ({
   listQuerySources: vi.fn(), listMetricQueries: vi.fn(), listMetricSets: vi.fn(),
   listQuerySourceAssignments: vi.fn(), listMetricSetAssignments: vi.fn(),
   listAlertSources: vi.fn(), listAlertSourceAssignments: vi.fn(), deleteQuerySource: vi.fn(),
+  createQuerySource: vi.fn(), createMetricQuery: vi.fn(), createMetricSet: vi.fn(),
+  createAlertSource: vi.fn(), createQuerySourceAssignment: vi.fn(),
+  createMetricSetAssignment: vi.fn(), createAlertSourceAssignment: vi.fn(),
 }));
 vi.mock("./api", async original => ({ ...await original<typeof Api>(), ...api }));
 const scopeEntityCalls = vi.hoisted(() => ({ options: [] as Array<Record<string, unknown> | undefined> }));
@@ -25,11 +28,22 @@ vi.mock("./useScopeEntities", () => ({
 // The live inspector preview has independent requests, not list or dialog state.
 vi.mock("./InspectorPreviewPanel", () => ({ default: () => null }));
 
+function NavigationProbe() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <output data-testid="location">{location.pathname}{location.search}</output>
+      <button onClick={() => navigate(-1)}>Go back</button>
+    </>
+  );
+}
+
 function mount(view = "profiles", writable = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
   const tree = () => <QueryClientProvider client={client}><PermissionsContext.Provider value={{
     roles: [], isAdmin: false, can: action => action === "READ" || writable, canAny: () => false, hasRole: () => false, userId: null, scopeKey: `test:inspector-metrics:${writable}`,
-  }}><MemoryRouter initialEntries={[`/observability?view=${view}`]}><InspectorMetricsScreen /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>;
+  }}><MemoryRouter initialEntries={[`/observability?view=${view}`]}><InspectorMetricsScreen /><NavigationProbe /></MemoryRouter></PermissionsContext.Provider></QueryClientProvider>;
   const mounted = render(tree());
   return { client, setWritable: (next: boolean) => { writable = next; mounted.rerender(tree()); } };
 }
@@ -41,14 +55,36 @@ beforeEach(() => {
   api.deleteQuerySource.mockResolvedValue(undefined);
 });
 
-it("keeps both empty-profile actions visible and opens their distinct assignment dialogs", async () => {
+it("keeps one copy of each empty-profile action and opens their distinct assignment dialogs", async () => {
   mount();
-  const empty = (await screen.findByText(/no inspector profiles/i)).parentElement!;
-  fireEvent.click(within(empty).getByRole("button", { name: /^assign source$/i }));
+  await screen.findByText(/no inspector profiles/i);
+  const empty = screen.getByText(/no inspector profiles/i).parentElement!;
+  expect(within(empty).queryByRole("button")).toBeNull();
+  expect(screen.getAllByRole("button", { name: /^assign source$/i })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: /^assign group$/i })).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: /^assign source$/i }));
   expect(await screen.findByRole("heading", { name: /new source assignment/i })).toBeVisible();
   fireEvent.click(within(screen.getByTestId("entity-editor-page")).getByRole("button", { name: /cancel/i }));
-  fireEvent.click(within(empty).getByRole("button", { name: /^assign group$/i }));
+  fireEvent.click(screen.getByRole("button", { name: /^assign group$/i }));
   expect(await screen.findByRole("heading", { name: /new set assignment/i })).toBeVisible();
+});
+
+it("offers a single New alert source command whose start returns without a write", async () => {
+  mount("alerts");
+  await screen.findByText(/no alert sources/i);
+  expect(screen.getAllByRole("button", { name: /^new alert source$/i })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: /^assign alert source$/i })).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: /^new alert source$/i }));
+  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/observability/alert-sources/new"));
+  expect(api.createAlertSource).not.toHaveBeenCalled();
+  expect(api.createQuerySource).not.toHaveBeenCalled();
+  expect(api.createMetricQuery).not.toHaveBeenCalled();
+  expect(api.createMetricSet).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: /go back/i }));
+  await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/observability?view=alerts"));
+  expect(api.createAlertSource).not.toHaveBeenCalled();
 });
 
 it("keeps read-only empty profiles free of assignment actions", async () => {

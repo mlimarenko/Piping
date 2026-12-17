@@ -3,7 +3,6 @@ import type { ComponentProps } from "react";
 import { useTranslation } from "react-i18next";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import SwaggerInfo, { type SwaggerInfoPlugin } from "./SwaggerInfo";
-import "swagger-ui-react/swagger-ui.css";
 import "./api-docs.css";
 
 // The local SDK declaration omits its documented plugins prop. Keep that
@@ -18,7 +17,7 @@ const ApiDocsPage = () => {
   return (
     <div className="flex min-w-0 flex-col gap-4">
       <PageChrome title={t("routeTitles./api-docs")} />
-      <div className="api-docs-scope min-w-0 overflow-x-auto rounded-lg border border-border bg-card p-4 md:p-6">
+      <div className="api-docs-scope @container min-w-0 overflow-x-auto rounded-lg bg-card p-[12px] md:p-5">
         <SwaggerUI {...swaggerUiProps} />
       </div>
     </div>

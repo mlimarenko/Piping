@@ -75,7 +75,7 @@ describe("embedded entity editor", () => {
     fireEvent.click(within(confirmation).getByRole("button", { name: "Continue editing" }));
     expect(screen.getByRole("textbox", { name: "Object name" })).toHaveValue("new name");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
     expect(screen.queryByRole("heading", { name: "Edit object" })).not.toBeInTheDocument();
     expect(screen.getByRole("textbox", { name: "Session buffer" })).toBe(session);
     expect(invoker).toHaveFocus();

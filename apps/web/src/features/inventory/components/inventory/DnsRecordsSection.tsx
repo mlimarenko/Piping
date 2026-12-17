@@ -1,4 +1,7 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import FormSelect from "@/shared/ui-shared/FormSelect";
+import FormField from "@/shared/ui-shared/FormField";
+import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Globe, Plus, Trash2 } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
@@ -28,6 +31,7 @@ function initialIpValue(resource: Resource): string {
 export default function DnsRecordsSection({
   resource,
 }: Readonly<DnsRecordsSectionProps>) {
+  const zoneFieldId = useId();
   const { can } = usePermissions();
   const queryClient = useQueryClient();
   const canEdit = can("UPDATE", "INVENTORY");
@@ -140,44 +144,36 @@ export default function DnsRecordsSection({
           className="grid grid-cols-1 gap-2.5 rounded-md border border-border bg-muted/30 p-3 sm:grid-cols-2"
           aria-label="DNS record editor"
         >
-          <label className="flex flex-col gap-1 text-xs font-medium">
-            <span>DNS Zone</span>
-            <select
+          <FormField label="DNS Zone" htmlFor={zoneFieldId}>
+            <SearchableSelect
+              id={zoneFieldId}
               aria-label="DNS Zone"
-              className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
+              aria-required="true"
               value={draft.zone_id}
-              onChange={(event) =>
-                setDraft((prev) => ({ ...prev, zone_id: event.target.value }))
+              onValueChange={(value) =>
+                setDraft((prev) => ({ ...prev, zone_id: value }))
               }
-              required
-            >
-              <option value="">Select zone...</option>
-              {zones.map((zone) => (
-                <option key={zone.id} value={zone.id}>
-                  {zone.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex flex-col gap-1 text-xs font-medium">
-            <span>Record Type</span>
-            <select
+              placeholder="Select zone..."
+              items={[{ id: "", label: "Select zone..." }, ...zones.map((zone) => ({ id: zone.id, label: zone.name }))]}
+            />
+          </FormField>
+            <FormSelect
+              label="Record Type"
               aria-label="DNS record type"
-              className="h-9 rounded-md border border-input bg-background px-2.5 text-sm text-foreground"
               value={draft.record_type}
-              onChange={(event) =>
+              onValueChange={(value) =>
                 setDraft((prev) => ({
                   ...prev,
-                  record_type: event.target.value as DnsRecordType,
+                  record_type: value as DnsRecordType,
                 }))
               }
-            >
-              <option value="A">A (IPv4)</option>
-              <option value="AAAA">AAAA (IPv6)</option>
-              <option value="CNAME">CNAME</option>
-              <option value="PTR">PTR</option>
-            </select>
-          </label>
+              options={[
+                { value: "A", label: "A (IPv4)" },
+                { value: "AAAA", label: "AAAA (IPv6)" },
+                { value: "CNAME", label: "CNAME" },
+                { value: "PTR", label: "PTR" },
+              ]}
+            />
           <label className="flex flex-col gap-1 text-xs font-medium">
             <span>Owner Name</span>
             <Input

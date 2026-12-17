@@ -1,4 +1,5 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router";
@@ -34,12 +35,14 @@ vi.mock("@/features/inventory/sync-api", async (original) => ({
 
 const mappingApiMocks = vi.hoisted(() => ({
   listMappingConfigurations: vi.fn(),
+  getSourceCatalogue: vi.fn(),
 }));
 vi.mock("@/features/inventory/sync-mapping-api", async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     listMappingConfigurations: mappingApiMocks.listMappingConfigurations,
+    getSourceCatalogue: mappingApiMocks.getSourceCatalogue,
   };
 });
 
@@ -63,6 +66,21 @@ const NETBOX_PROVIDER: SyncProvider = {
 
 const sync = en.inventory.sync;
 const URL_PLACEHOLDER = "https://netbox.example.com";
+
+const PROXMOX_PROVIDER: SyncProvider = {
+  id: "03c0f419-0000-4000-8000-000000000003",
+  providerId: "proxmox",
+  name: "PVE lab",
+  config: {
+    base_url: "https://pve.example.com:8006",
+    token_identity: "pve@pam!readonly",
+    ssl_verify: true,
+    preflight_node: "node1",
+    preflight_vmid: 100,
+  },
+  enabled: false,
+  secretFields: [{ fieldKey: "api_token", hasValue: true, enabled: true }],
+};
 
 function mappingConfig(overrides: Partial<MappingConfiguration>): MappingConfiguration {
   return {
@@ -170,6 +188,18 @@ beforeEach(async () => {
     limit: 200,
     offset: 0,
   });
+  mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+    coverage: "unknown",
+    ruleApplied: false,
+    resources: [
+      { entity: "dcim.device", operations: ["read_page"], unmappedOperations: [], fields: [] },
+      { entity: "dcim.site", operations: ["read_page"], unmappedOperations: [], fields: [] },
+    ],
+    capabilities: [
+      { entity: "dcim.device", operations: ["read_page"], fields: [] },
+      { entity: "dcim.site", operations: ["read_page"], fields: [] },
+    ],
+  });
 });
 
 describe("source identity", () => {
@@ -207,8 +237,8 @@ describe("source identity", () => {
     expect(await screen.findByRole("button", { name: sync.principalResume })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: sync.principalResume }));
     expect(await screen.findByRole("button", { name: sync.principalPause })).toBeInTheDocument();
-    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "disabled" });
-    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "active" });
+    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "disabled" }, expect.any(AbortSignal));
+    expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "active" }, expect.any(AbortSignal));
   });
 
   it("requires confirmation before revocation", async () => {
@@ -220,7 +250,7 @@ describe("source identity", () => {
     expect(apiMocks.updateSourcePrincipal).not.toHaveBeenCalled();
     expect(screen.getByText(sync.principalRevokeDescription)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("alertdialog").querySelector("button:last-child")!);
-    await waitFor(() => expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "revoked" }));
+    await waitFor(() => expect(apiMocks.updateSourcePrincipal).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { status: "revoked" }, expect.any(AbortSignal)));
     expect(await screen.findByText(sync.principalStatus.revoked)).toBeInTheDocument();
   });
 
@@ -281,7 +311,7 @@ describe("SyncPage explicit connection form", () => {
     await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
     expect(apiMocks.updateProvider).toHaveBeenCalledWith(NETBOX_PROVIDER.id, {
       config: { base_url: "http://new.example.com" },
-    });
+    }, expect.any(AbortSignal));
     expect(notifyMock).toHaveBeenCalledWith("success", sync.configSaved);
   });
 
@@ -303,7 +333,7 @@ describe("SyncPage explicit connection form", () => {
     const token = secretInput();
 
     expect(token).toHaveValue("");
-    expect(screen.getByText(sync.secretHasValue)).toBeInTheDocument();
+    expect(token).toHaveAccessibleDescription(sync.secretKeepHint);
     // An empty secret field must not offer a reveal toggle that implies the
     // stored token could be shown.
     expect(screen.queryByRole("button", { name: sync.showSecret })).toBeNull();
@@ -387,6 +417,27 @@ describe("SyncPage job selection", () => {
     expect(await screen.findByRole("button", { name: sync.syncNow })).toBeDisabled();
   });
 
+  it("does not test or run stored settings while editing the connection", async () => {
+    await renderLoaded();
+    fireEvent.click(await screen.findByRole("combobox", { name: sync.mappingConfiguration }));
+    fireEvent.click(screen.getByText("Sites import · v3"));
+    const run = screen.getByRole("button", { name: sync.syncNow });
+    const check = screen.getByRole("button", { name: sync.testConnection });
+    const original = (urlInput() as HTMLInputElement).value;
+    fireEvent.change(urlInput(), { target: { value: "https://draft.example.invalid" } });
+    expect(run).toBeDisabled();
+    expect(run).toHaveAccessibleDescription(sync.runAfterSaving);
+    expect(check).toBeDisabled();
+    expect(check).toHaveAccessibleDescription(sync.pendingSettings);
+    fireEvent.click(screen.getByRole("button", { name: sync.revertSettings }));
+    expect(urlInput()).toHaveValue(original);
+    expect(run).toBeEnabled();
+    expect(check).toBeEnabled();
+    expect(apiMocks.validateProvider).not.toHaveBeenCalled();
+    expect(apiMocks.createSyncJob).not.toHaveBeenCalled();
+    expect(apiMocks.updateProvider).not.toHaveBeenCalled();
+  });
+
   it("runs the selected configuration's exact logical_id:version reference", async () => {
     apiMocks.createSyncJob.mockResolvedValue({});
     await renderLoaded();
@@ -402,6 +453,7 @@ describe("SyncPage job selection", () => {
       expect(apiMocks.createSyncJob).toHaveBeenCalledWith(
         NETBOX_PROVIDER.id,
         `${MAPPING_SITES.logical_id}:${MAPPING_SITES.version}`,
+        expect.any(AbortSignal),
       ),
     );
   });
@@ -580,5 +632,660 @@ describe("SyncPage provider URL selection", () => {
       "href",
       `/inventory/sync/${NETBOX_PROVIDER.id}?search=NetBox#selection`,
     );
+  });
+});
+
+describe("SyncPage Proxmox source", () => {
+  function mockOnlyProxmox(): void {
+    apiMocks.listProviders.mockResolvedValue({
+      items: [PROXMOX_PROVIDER], total: 1, limit: 25, offset: 0,
+    });
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown",
+      ruleApplied: false,
+      resources: [
+        { entity: "pve.qemu-vms", operations: [], unmappedOperations: [], fields: [] },
+        { entity: "pve.lxc-containers", operations: [], unmappedOperations: [], fields: [] },
+      ],
+      capabilities: [
+        { entity: "pve.qemu-vms", operations: [], fields: [] },
+        { entity: "pve.lxc-containers", operations: [], fields: [] },
+      ],
+    });
+  }
+
+  async function openProxmoxCreate(): Promise<void> {
+    renderPage();
+    await screen.findAllByText(NETBOX_PROVIDER.name);
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    console.log("EDITORS", document.querySelectorAll("[data-entity-editor-host]").length,
+      "TEXT", (document.querySelector("[data-entity-editor-host]")?.textContent ?? "").slice(0, 200));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+  }
+
+  it("creates a disabled Proxmox source with typed values and the write-only token", async () => {
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    await openProxmoxCreate();
+
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!readonly" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "token-secret" } });
+    // TLS verification is on unless the operator turns it off.
+    expect(screen.getByRole("switch", { name: sync.verifySsl })).toBeChecked();
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+
+    await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalledTimes(1));
+    expect(apiMocks.createProvider).toHaveBeenCalledWith({
+      providerId: "proxmox",
+      name: "Proxmox VE Instance",
+      config: {
+        base_url: "https://pve.example.com:8006",
+        token_identity: "pve@pam!readonly",
+        ssl_verify: true,
+        api_token: "token-secret",
+      },
+      enabled: false,
+    }, expect.any(AbortSignal));
+  });
+
+  it("sends a whole-number preflight pair and never a half pair", async () => {
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    await openProxmoxCreate();
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!readonly" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "token-secret" } });
+
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxPreflightNode)), { target: { value: "node1" } });
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    expect((await screen.findAllByText(sync.preflightPairRequired)).length).toBeGreaterThan(0);
+    expect(apiMocks.createProvider).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxPreflightVmid)), { target: { value: "100" } });
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+
+    await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalledTimes(1));
+    expect(apiMocks.createProvider.mock.calls[0]?.[0].config).toEqual({
+      base_url: "https://pve.example.com:8006",
+      token_identity: "pve@pam!readonly",
+      ssl_verify: true,
+      preflight_node: "node1",
+      preflight_vmid: 100,
+      api_token: "token-secret",
+    });
+  });
+
+  it("rejects a VM id outside the wire range before creating anything", async () => {
+    await openProxmoxCreate();
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!readonly" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "token-secret" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxPreflightNode)), { target: { value: "node1" } });
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxPreflightVmid)), { target: { value: "99" } });
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+
+    expect(await screen.findByText(en.inventory.sync.fieldIntegerInvalid.replace("{{min}}", "100").replace("{{max}}", "999999999"))).toBeInTheDocument();
+    expect(apiMocks.createProvider).not.toHaveBeenCalled();
+  });
+
+  it("offers no activate or run control for the unsupported transport", async () => {
+    mockOnlyProxmox();
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    expect(await screen.findByRole("heading", { level: 3, name: PROXMOX_PROVIDER.name })).toBeInTheDocument();
+    expect(screen.queryByRole("switch", { name: sync.toggleProvider })).toBeNull();
+    expect(screen.queryByText(sync.runSync)).toBeNull();
+    expect(screen.queryByRole("button", { name: sync.syncNow })).toBeNull();
+    // The explicit connection check stays: it is the only transport probe.
+    expect(screen.getAllByRole("button", { name: sync.testConnection }).length).toBeGreaterThan(0);
+  });
+
+  it("shows the opened source's own declared entities once and with honest coverage", async () => {
+    mockOnlyProxmox();
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    expect(await screen.findByText("pve.qemu-vms")).toBeInTheDocument();
+    expect(screen.getByText("pve.lxc-containers")).toBeInTheDocument();
+    expect(screen.getByText(sync.sourceEntitiesCoverage.replace("{{coverage}}", sync.sourceCoverage.unknown))).toBeInTheDocument();
+    expect(mappingApiMocks.getSourceCatalogue).toHaveBeenCalledTimes(1);
+    expect(mappingApiMocks.getSourceCatalogue).toHaveBeenCalledWith(PROXMOX_PROVIDER.id, "pull");
+    // No local list survives from the hardcoded registry.
+    expect(screen.queryByText("dcim.device")).toBeNull();
+  });
+
+  it("reads only the open provider, never every source in the list", async () => {
+    mockOnlyProxmox();
+    apiMocks.listProviders.mockResolvedValue({
+      items: [NETBOX_PROVIDER, PROXMOX_PROVIDER], total: 2, limit: 25, offset: 0,
+    });
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    expect(await screen.findByText("pve.qemu-vms")).toBeInTheDocument();
+    expect(mappingApiMocks.getSourceCatalogue).toHaveBeenCalledTimes(1);
+    const requested = mappingApiMocks.getSourceCatalogue.mock.calls.map(([id]) => id);
+    expect(requested).not.toContain(NETBOX_PROVIDER.id);
+  });
+
+  it.each([
+    ["denied", new ApiError({ status: 403, message: "denied" }), true],
+    ["unavailable", new ApiError({ status: 500, message: "boom" }), false],
+  ])("shows no declared entities when the declaration is %s", async (_name, error, forbidden) => {
+    mockOnlyProxmox();
+    mappingApiMocks.getSourceCatalogue.mockRejectedValue(error);
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    const message = forbidden ? sync.sourceEntitiesForbidden : sync.sourceEntitiesUnavailable;
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.queryByText("pve.qemu-vms")).toBeNull();
+    expect(screen.queryByText(sync.sourceEntitiesCoverage.replace("{{coverage}}", sync.sourceCoverage.unknown))).toBeNull();
+  });
+
+  it("does not invent entities for an empty declaration", async () => {
+    mockOnlyProxmox();
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false, resources: [], capabilities: [],
+    });
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    expect(await screen.findByText(sync.sourceEntitiesUnknown)).toBeInTheDocument();
+    expect(screen.queryByText(/^pve\./)).toBeNull();
+  });
+
+  it("edits typed PVE settings without echoing or resending the stored secret", async () => {
+    mockOnlyProxmox();
+    apiMocks.updateProvider.mockImplementation((id, body) => Promise.resolve({ ...PROXMOX_PROVIDER, id, config: { ...PROXMOX_PROVIDER.config, ...(body.config ?? {}) } }));
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    const tls = await screen.findByRole("switch", { name: sync.verifySsl });
+    expect(tls).toBeChecked();
+    fireEvent.click(tls);
+    // A TLS trust change requires a fresh token, per the backend boundary rule.
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+    expect(await screen.findByText(sync.freshTokenRequired)).toBeInTheDocument();
+    expect(apiMocks.updateProvider).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "fresh-token" } });
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
+    expect(apiMocks.updateProvider).toHaveBeenCalledWith(PROXMOX_PROVIDER.id, {
+      config: { ssl_verify: false, api_token: "fresh-token" },
+    }, expect.any(AbortSignal));
+    // The write-only secret input stays empty and is never part of the patch.
+    expect(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret))).toHaveValue("");
+  });
+});
+
+describe("SyncPage source declaration identity and credential containment", () => {
+  const SCOPE_A: PermissionsValue = {
+    roles: ["admin"], isAdmin: true, userId: "user-a", scopeKey: "scope:a",
+    can: () => true, canAny: () => true, hasRole: () => true,
+  };
+  const SCOPE_B: PermissionsValue = {
+    roles: ["admin"], isAdmin: true, userId: "user-b", scopeKey: "scope:b",
+    can: () => true, canAny: () => true, hasRole: () => true,
+  };
+
+  const PVE_DECLARATION = (entity: string) => ({
+    coverage: "unknown",
+    ruleApplied: false,
+    resources: [{ entity, operations: [], unmappedOperations: [], fields: [] }],
+    capabilities: [{ entity, operations: [], fields: [] }],
+  });
+
+  function renderOwned(permissions: PermissionsValue) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (value: PermissionsValue) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <PermissionsContext.Provider value={value}><SyncPage /></PermissionsContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const utils = render(view(permissions));
+    return { client, ...utils, show: (value: PermissionsValue) => utils.rerender(view(value)) };
+  }
+
+  function cacheDump(client: QueryClient): string {
+    return JSON.stringify({
+      mutations: client.getMutationCache().getAll().map((mutation) => ({
+        variables: mutation.state.variables,
+        data: mutation.state.data,
+      })),
+      queries: client.getQueryCache().getAll().map((query) => ({
+        key: query.queryKey,
+        data: query.state.data,
+      })),
+    });
+  }
+
+  function assertCanaryAbsent(client: QueryClient, canary: string) {
+    expect(cacheDump(client)).not.toContain(canary);
+    expect(window.location.href).not.toContain(canary);
+    expect(JSON.stringify({ ...localStorage, ...sessionStorage })).not.toContain(canary);
+  }
+
+  beforeEach(() => {
+    apiMocks.listProviders.mockResolvedValue({ items: [PROXMOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+  });
+
+  it("does not render a previous scope's cached declaration, not even for one frame", async () => {
+    let call = 0;
+    mappingApiMocks.getSourceCatalogue.mockImplementation(() =>
+      Promise.resolve(PVE_DECLARATION(++call === 1 ? "pve.qemu-vms" : "pve.nodes")));
+    const { client, show } = renderOwned(SCOPE_A);
+
+    expect(await screen.findByText("pve.qemu-vms")).toBeInTheDocument();
+    expect(cacheDump(client)).toContain("scope:a");
+
+    act(() => { show(SCOPE_B); });
+
+    // The new identity has no data yet: the previous principal's declaration is
+    // never rendered while its own read is in flight.
+    expect(screen.queryByText("pve.qemu-vms")).toBeNull();
+    expect(await screen.findByText("pve.nodes")).toBeInTheDocument();
+    expect(mappingApiMocks.getSourceCatalogue).toHaveBeenCalledTimes(2);
+    expect(cacheDump(client)).toContain("scope:b");
+  });
+
+  it("never puts the created credential into the query or mutation cache, the URL or storage", async () => {
+    const canary = "canary-create-4f19";
+    let release: ((provider: SyncProvider) => void) | undefined;
+    apiMocks.createProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { release = resolve; }));
+    const { client } = renderOwned(SCOPE_A);
+    await screen.findAllByText(PROXMOX_PROVIDER.name);
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    const editor = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!readonly" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: canary } });
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+
+    await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalledTimes(1));
+    expect(apiMocks.createProvider.mock.calls[0]?.[0].config.api_token).toBe(canary);
+    // During the request the plaintext is in the form and the request only.
+    assertCanaryAbsent(client, canary);
+
+    act(() => { release?.(PROXMOX_PROVIDER); });
+    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith("success", sync.providerAdded.replace("{{name}}", PROXMOX_PROVIDER.name)));
+    // After success the form is gone and no cache entry carries the value.
+    assertCanaryAbsent(client, canary);
+  });
+
+  it("keeps a failed edit's credential out of the caches and leaves it only in the form", async () => {
+    const canary = "canary-edit-77ab";
+    let reject: ((error: unknown) => void) | undefined;
+    apiMocks.updateProvider.mockImplementation(() => new Promise((_resolve, rejectUpdate) => { reject = rejectUpdate; }));
+    const { client } = renderOwned(SCOPE_A);
+
+    const secret = await screen.findByLabelText(new RegExp(sync.proxmoxTokenSecret));
+    fireEvent.change(secret, { target: { value: canary } });
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
+    assertCanaryAbsent(client, canary);
+
+    act(() => { reject?.(new ApiError({ status: 409, message: "conflict" })); });
+    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith("error", sync.updateFailed));
+    assertCanaryAbsent(client, canary);
+    expect(screen.getByLabelText(new RegExp(sync.proxmoxTokenSecret))).toHaveValue(canary);
+  });
+});
+
+describe("SyncPage operation identity lifecycle", () => {
+  const A: PermissionsValue = {
+    roles: ["admin"], isAdmin: true, userId: "user-a", scopeKey: "scope:a",
+    can: () => true, canAny: () => true, hasRole: () => true,
+  };
+  const B: PermissionsValue = {
+    roles: ["admin"], isAdmin: true, userId: "user-b", scopeKey: "scope:b",
+    can: () => true, canAny: () => true, hasRole: () => true,
+  };
+
+  function renderIdentity(permissions: PermissionsValue) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function LocationProbe() {
+      const routerLocation = useLocation();
+      return <output aria-label="Current URL">{routerLocation.pathname}{routerLocation.search}{routerLocation.hash}</output>;
+    }
+    const view = (value: PermissionsValue) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <PermissionsContext.Provider value={value}><SyncPage /><LocationProbe /></PermissionsContext.Provider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    );
+    const utils = render(view(permissions));
+    return {
+      client,
+      ...utils,
+      show: (value: PermissionsValue) => utils.rerender(view(value)),
+      url: () => screen.getByLabelText("Current URL").textContent ?? "",
+    };
+  }
+
+  function fillProxmoxCreate(canary: string): Promise<void> {
+    const editor = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!readonly" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: canary } });
+    fireEvent.click(editor.getByRole("button", { name: sync.addProvider }));
+    return Promise.resolve();
+  }
+
+  beforeEach(() => {
+    apiMocks.listProviders.mockResolvedValue({ items: [PROXMOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    apiMocks.updateProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false,
+      resources: [{ entity: "pve.qemu-vms", operations: [], unmappedOperations: [], fields: [] }],
+      capabilities: [{ entity: "pve.qemu-vms", operations: [], fields: [] }],
+    });
+  });
+
+  it("drops the draft and the pending create when the principal changes", async () => {
+    let release: ((provider: SyncProvider) => void) | undefined;
+    apiMocks.createProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { release = resolve; }));
+    const { show, url } = renderIdentity(A);
+    await screen.findAllByText(PROXMOX_PROVIDER.name);
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    await fillProxmoxCreate("canary-lifecycle-a");
+
+    act(() => { show(B); });
+    expect(document.querySelector("[data-entity-editor-host]")).toBeNull();
+    const routerUrlAfterSwitch = url();
+
+    await act(async () => { release?.(PROXMOX_PROVIDER); await Promise.resolve(); });
+    expect(screen.queryByText(sync.providerAdded.replace("{{name}}", PROXMOX_PROVIDER.name))).toBeNull();
+    expect(notifyMock).not.toHaveBeenCalledWith("success", expect.stringContaining("added"));
+    // The late 201 may not navigate the new principal to the old source.
+    expect(url()).toBe(routerUrlAfterSwitch);
+    expect(url()).not.toContain("03c0f419-0000-4000-8000-000000000003");
+  });
+
+  it("does not let a cancelled create close the next one", async () => {
+    const releases: Array<(provider: SyncProvider) => void> = [];
+    apiMocks.createProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { releases.push(resolve); }));
+    renderIdentity(A);
+    await screen.findAllByText(PROXMOX_PROVIDER.name);
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    await fillProxmoxCreate("canary-first");
+    fireEvent.click(screen.getByRole("button", { name: en.cancel }));
+    fireEvent.click(await screen.findByRole("button", { name: en.entityEditor.discard }));
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    // A closed form never restores the previous draft or secret.
+    const reopened = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+    expect(reopened.getByLabelText(new RegExp(sync.proxmoxUrl))).toHaveValue("");
+    expect(reopened.getByLabelText(new RegExp(sync.proxmoxTokenSecret))).toHaveValue("");
+    await fillProxmoxCreate("canary-second");
+    expect(document.querySelector("[data-entity-editor-host]")).not.toBeNull();
+
+    await act(async () => { releases[0]?.(PROXMOX_PROVIDER); await Promise.resolve(); });
+    expect(document.querySelector("[data-entity-editor-host]")).not.toBeNull();
+    expect(notifyMock).not.toHaveBeenCalledWith("success", expect.stringContaining("added"));
+
+    await act(async () => { releases[1]?.(PROXMOX_PROVIDER); await Promise.resolve(); });
+  });
+
+  it("does not write a late edit response into another principal's cache", async () => {
+    let release: ((provider: SyncProvider) => void) | undefined;
+    apiMocks.updateProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { release = resolve; }));
+    const { client, show } = renderIdentity(A);
+    await screen.findAllByText(PROXMOX_PROVIDER.name);
+
+    fireEvent.change(screen.getByLabelText(new RegExp(sync.proxmoxPreflightVmid)), { target: { value: "200" } });
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
+
+    act(() => { show(B); });
+    await act(async () => { release?.({ ...PROXMOX_PROVIDER, name: "Late A provider" }); await Promise.resolve(); });
+
+    const dumped = JSON.stringify(client.getQueryCache().getAll().map((query) => query.state.data));
+    expect(dumped).not.toContain("Late A provider");
+    expect(notifyMock).not.toHaveBeenCalledWith("success", sync.configSaved);
+  });
+
+  it("keeps an addressed 403 in the new scope when a previous toggle resolves", async () => {
+    let release: ((provider: SyncProvider) => void) | undefined;
+    apiMocks.updateProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { release = resolve; }));
+    apiMocks.listProviders.mockResolvedValue({ items: [NETBOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false, resources: [], capabilities: [],
+    });
+    const { client, show } = renderIdentity(A);
+    await screen.findAllByText(NETBOX_PROVIDER.name);
+
+    fireEvent.click(screen.getByRole("switch", { name: sync.toggleProvider }));
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
+    act(() => { show(B); });
+
+    await act(async () => { release?.({ ...PROXMOX_PROVIDER, name: "Late A toggle" }); await Promise.resolve(); });
+    const dumped = JSON.stringify(client.getQueryCache().getAll().map((query) => ({ key: query.queryKey, data: query.state.data })));
+    expect(dumped).not.toContain("Late A toggle");
+  });
+});
+
+describe("SyncPage Proxmox preflight check", () => {
+  const WITHOUT_PAIR: SyncProvider = {
+    ...PROXMOX_PROVIDER,
+    id: "03c0f419-0000-4000-8000-000000000031",
+    config: { base_url: "https://pve.example.com:8006", token_identity: "pve@pam!ro", ssl_verify: true },
+  };
+
+  beforeEach(() => {
+    apiMocks.validateProvider.mockResolvedValue({ ok: true });
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false,
+      resources: [{ entity: "pve.qemu-vms", operations: [], unmappedOperations: [], fields: [] }],
+      capabilities: [{ entity: "pve.qemu-vms", operations: [], fields: [] }],
+    });
+  });
+
+  it("explains the missing preflight pair instead of sending a doomed check", async () => {
+    apiMocks.listProviders.mockResolvedValue({ items: [WITHOUT_PAIR], total: 1, limit: 25, offset: 0 });
+    renderPageWithLocation(`/inventory/sync?provider=${WITHOUT_PAIR.id}`);
+
+    expect(await screen.findByText(sync.preflightRequiredForCheck)).toBeInTheDocument();
+    const check = screen.getByRole("button", { name: sync.testConnection });
+    expect(check).toBeDisabled();
+    fireEvent.click(check);
+    expect(apiMocks.validateProvider).not.toHaveBeenCalled();
+  });
+
+  it("runs the explicit check when the stored pair exists", async () => {
+    apiMocks.listProviders.mockResolvedValue({ items: [PROXMOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    renderPageWithLocation(`/inventory/sync?provider=${PROXMOX_PROVIDER.id}`);
+
+    const check = await screen.findByRole("button", { name: sync.testConnection });
+    expect(check).toBeEnabled();
+    fireEvent.click(check);
+    await waitFor(() => expect(apiMocks.validateProvider).toHaveBeenCalledWith(PROXMOX_PROVIDER.id));
+  });
+});
+
+describe("SyncPage owner boundary revival", () => {
+  const OWNER: PermissionsValue = {
+    roles: ["admin"], isAdmin: true, userId: "user-a", scopeKey: "scope:a",
+    can: () => true, canAny: () => true, hasRole: () => true,
+  };
+  const OTHER: PermissionsValue = { ...OWNER, userId: "user-b", scopeKey: "scope:b" };
+
+  it("does not revive an abandoned create when the same principal returns", async () => {
+    apiMocks.listProviders.mockResolvedValue({ items: [PROXMOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false,
+      resources: [{ entity: "pve.qemu-vms", operations: [], unmappedOperations: [], fields: [] }],
+      capabilities: [{ entity: "pve.qemu-vms", operations: [], fields: [] }],
+    });
+    const releases: Array<(provider: SyncProvider) => void> = [];
+    apiMocks.createProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { releases.push(resolve); }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    function LocationProbe() {
+      const routerLocation = useLocation();
+      return <output aria-label="Current URL">{routerLocation.pathname}{routerLocation.search}</output>;
+    }
+    function view(value: PermissionsValue) {
+      return (
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <PermissionsContext.Provider value={value}><SyncPage /><LocationProbe /></PermissionsContext.Provider>
+          </MemoryRouter>
+        </QueryClientProvider>
+      );
+    }
+    const utils = render(view(OWNER));
+    await screen.findAllByText(PROXMOX_PROVIDER.name);
+    const url = () => screen.getByLabelText("Current URL").textContent ?? "";
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    const editor = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!ro" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "canary-revival" } });
+    fireEvent.click(editor.getByRole("button", { name: sync.addProvider }));
+    await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalledTimes(1));
+
+    act(() => { utils.rerender(view(OTHER)); });
+    act(() => { utils.rerender(view(OWNER)); });
+
+    await act(async () => { releases[0]?.(PROXMOX_PROVIDER); await Promise.resolve(); });
+
+    // The returning instance is a new owner: no dialog, no navigation, no toast.
+    expect(document.querySelector("[data-entity-editor-host]")).toBeNull();
+    expect(notifyMock).not.toHaveBeenCalledWith("success", expect.stringContaining("added"));
+    expect(url()).not.toContain("03c0f419-0000-4000-8000-000000000003");
+  });
+});
+
+describe("SyncPage single-source owner boundaries", () => {
+  it("keeps a normal submit working after the StrictMode setup/cleanup/setup cycle", async () => {
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({
+      coverage: "unknown", ruleApplied: false, resources: [], capabilities: [],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <StrictMode>
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <AllPermissions><SyncPage /></AllPermissions>
+          </MemoryRouter>
+        </QueryClientProvider>
+      </StrictMode>,
+    );
+    await screen.findAllByText(NETBOX_PROVIDER.name);
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+    const editor = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!ro" } });
+    fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "strict-secret" } });
+    fireEvent.click(editor.getByRole("button", { name: sync.addProvider }));
+
+    await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(notifyMock).toHaveBeenCalledWith(
+      "success",
+      sync.providerAdded.replace("{{name}}", PROXMOX_PROVIDER.name),
+    ));
+  });
+
+  it("cancel of an empty add does not revoke an in-flight inspector save", async () => {
+    let release: ((provider: SyncProvider) => void) | undefined;
+    apiMocks.updateProvider.mockImplementation(() => new Promise<SyncProvider>((resolve) => { release = resolve; }));
+    await renderLoaded();
+
+    fireEvent.change(urlInput(), { target: { value: "http://new.example.com" } });
+    fireEvent.click(screen.getByRole("button", { name: en.save }));
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+    fireEvent.click(await screen.findByRole("button", { name: en.cancel }));
+
+    await act(async () => {
+      release?.({ ...NETBOX_PROVIDER, config: { base_url: "http://new.example.com" } });
+      await Promise.resolve();
+    });
+
+    expect(notifyMock).toHaveBeenCalledWith("success", sync.configSaved);
+  });
+});
+
+describe("SyncPage pending finalization", () => {
+  it("lets the next create submit after a successful create", async () => {
+    apiMocks.listProviders.mockResolvedValue({ items: [NETBOX_PROVIDER], total: 1, limit: 25, offset: 0 });
+    apiMocks.createProvider.mockResolvedValue(PROXMOX_PROVIDER);
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({ coverage: "unknown", ruleApplied: false, resources: [], capabilities: [] });
+    renderPage();
+    await screen.findAllByText(NETBOX_PROVIDER.name);
+
+    const submitCreate = async () => {
+      fireEvent.click(screen.getByRole("button", { name: sync.addProvider }));
+      fireEvent.click(await screen.findByRole("button", { name: /Proxmox VE/ }));
+      const editor = within(document.querySelector<HTMLElement>("[data-entity-editor-host]")!);
+      fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxUrl)), { target: { value: "https://pve.example.com:8006" } });
+      fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenIdentity)), { target: { value: "pve@pam!ro" } });
+      fireEvent.change(editor.getByLabelText(new RegExp(sync.proxmoxTokenSecret)), { target: { value: "secret-one" } });
+      fireEvent.click(editor.getByRole("button", { name: sync.addProvider }));
+      await waitFor(() => expect(apiMocks.createProvider).toHaveBeenCalled());
+    };
+
+    await submitCreate();
+    await waitFor(() => expect(document.querySelector("[data-entity-editor-host]")).toBeNull());
+    await submitCreate();
+
+    expect(apiMocks.createProvider).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a second provider's toggle locked until its own terminal", async () => {
+    const OTHER: SyncProvider = {
+      ...NETBOX_PROVIDER,
+      id: "02b0f419-0000-4000-8000-000000000077",
+      name: "Second source",
+    };
+    apiMocks.listProviders.mockResolvedValue({ items: [NETBOX_PROVIDER, OTHER], total: 2, limit: 25, offset: 0 });
+    mappingApiMocks.getSourceCatalogue.mockResolvedValue({ coverage: "unknown", ruleApplied: false, resources: [], capabilities: [] });
+    const pending = new Map<string, (provider: SyncProvider) => void>();
+    apiMocks.updateProvider.mockImplementation((id: string) => new Promise<SyncProvider>((resolve) => {
+      pending.set(id, resolve);
+    }));
+    renderPage();
+    await screen.findAllByText(OTHER.name);
+
+    fireEvent.click(screen.getByRole("switch", { name: sync.toggleProvider }));
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledWith(NETBOX_PROVIDER.id, { enabled: false }, expect.any(AbortSignal)));
+    expect(screen.getByRole("switch", { name: sync.toggleProvider })).toBeDisabled();
+
+    fireEvent.click(screen.getByText(OTHER.name).closest("tr")!);
+    const otherSwitch = await screen.findByRole("switch", { name: sync.toggleProvider });
+    expect(otherSwitch).toBeEnabled();
+    fireEvent.click(otherSwitch);
+    await waitFor(() => expect(apiMocks.updateProvider).toHaveBeenCalledWith(OTHER.id, { enabled: false }, expect.any(AbortSignal)));
+
+    await act(async () => {
+      pending.get(NETBOX_PROVIDER.id)?.({ ...NETBOX_PROVIDER, enabled: false });
+      await Promise.resolve();
+    });
+    // The first terminal must not release the second provider's lock.
+    expect(screen.getByRole("switch", { name: sync.toggleProvider })).toBeDisabled();
+
+    await act(async () => {
+      pending.get(OTHER.id)?.({ ...OTHER, enabled: false });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getByRole("switch", { name: sync.toggleProvider })).toBeEnabled());
   });
 });

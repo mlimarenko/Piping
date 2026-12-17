@@ -179,12 +179,6 @@ export function jobTemplateForm(job: JobTemplate): JobTemplateForm {
     limit: job.options.limit ?? "", timeoutSeconds: String(job.options.timeout_seconds) };
 }
 
-export function jobCommandPreview(form: JobTemplateForm): string {
-  const paths = stringArrayOrNull(form.playbookPath);
-  if (!paths) return "ansible-playbook [invalid entrypoints] [arguments hidden]";
-  return `ansible-playbook ${paths.map(() => "[entrypoint]").join(" ")} [arguments hidden]`;
-}
-
 const jobTemplateFormSchema = z.object({
   name: z.string(),
   enabled: z.boolean(),

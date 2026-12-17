@@ -177,6 +177,10 @@ pub enum ConfigValidationError {
     InvalidAnsibleRunnerRequestTimeout,
     #[error("Ansible runner forks must be greater than zero")]
     InvalidAnsibleRunnerForks,
+    #[error("Ansible runner local replicas must be zero or one")]
+    InvalidAnsibleRunnerLocalReplicas,
+    #[error("Ansible outbound runner ingress must be a bare HTTPS origin")]
+    InvalidAnsibleOutboundOrigin,
     #[error("License request timeout must be greater than zero")]
     InvalidLicenseRequestTimeout,
     #[error("License refresh interval must be greater than zero")]
@@ -825,6 +829,16 @@ fn validate_playbook_runtime_settings(settings: &Settings) -> Result<(), ConfigV
 
 fn validate_ansible_runner_settings(settings: &Settings) -> Result<(), ConfigValidationError> {
     let runner = &settings.ansible_runner;
+    if runner.local_replicas.is_some_and(|replicas| replicas > 1) {
+        return Err(ConfigValidationError::InvalidAnsibleRunnerLocalReplicas);
+    }
+    if runner
+        .outbound_origin
+        .as_deref()
+        .is_some_and(|origin| piping_contracts::outbound_runner::https_origin(origin).is_err())
+    {
+        return Err(ConfigValidationError::InvalidAnsibleOutboundOrigin);
+    }
     require_non_blank(
         &runner.base_url,
         ConfigValidationError::MissingAnsibleRunnerBaseUrl,

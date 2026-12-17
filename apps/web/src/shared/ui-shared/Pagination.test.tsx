@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { TablePagination } from "./Pagination";
 
 describe("TablePagination", () => {
-  it("retains range, navigation and page size in a compact list", () => {
+  it("retains range, navigation and page size in a compact list", async () => {
     const onPageChange = vi.fn();
     const onPageSizeChange = vi.fn();
     render(<TablePagination compact page={1} pageSize={25} total={500} pageSizeOptions={[25, 50]} onPageChange={onPageChange} onPageSizeChange={onPageSizeChange} />);
@@ -14,7 +14,8 @@ describe("TablePagination", () => {
     fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     expect(onPageChange.mock.calls).toEqual([[0], [2]]);
-    fireEvent.change(screen.getByRole("combobox", { name: "Rows per page" }), { target: { value: "50" } });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Rows per page" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "50" }));
     expect(onPageSizeChange).toHaveBeenCalledWith(50);
   });
 
@@ -22,8 +23,8 @@ describe("TablePagination", () => {
     const props = { compact: true, pageSize: 25, onPageChange: vi.fn(), onPageSizeChange: vi.fn() };
     const { rerender } = render(<TablePagination {...props} page={0} total={0} />);
     expect(screen.getByText("0–0 of 0")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Previous page" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Next page" })).not.toBeInTheDocument();
 
     rerender(<TablePagination {...props} page={2} total={61} />);
     expect(screen.getByText("51–61 of 61")).toBeInTheDocument();
@@ -38,5 +39,15 @@ describe("TablePagination", () => {
     expect(screen.getByRole("button", { name: "Go to page 1" })).toHaveAttribute("aria-current", "page");
     fireEvent.click(screen.getByRole("button", { name: "Go to page 4" }));
     expect(onPageChange).toHaveBeenCalledWith(3);
+  });
+
+  it("omits a lone page button without losing page size or a way back after deletion", () => {
+    const props = { pageSize: 50, total: 3, onPageChange: vi.fn(), onPageSizeChange: vi.fn() };
+    const { rerender } = render(<TablePagination {...props} page={0} />);
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Rows per page" })).toBeVisible();
+    rerender(<TablePagination {...props} page={1} total={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
+    expect(props.onPageChange).toHaveBeenCalledWith(0);
   });
 });

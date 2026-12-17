@@ -6,5 +6,5 @@ pub mod secret_repository;
 pub use db_secret_store::DbSecretStore;
 pub use secret_repository::{
     NamedSecretIdentity, NamedSecretIdentitySearch, SecretRepository, SecretScopeSecrets,
-    SqlxSecretRepository,
+    SqlxSecretRepository, create_named_secret_with_value_in_transaction,
 };

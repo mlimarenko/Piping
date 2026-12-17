@@ -38,22 +38,9 @@ pub(crate) fn native_host_key_endpoints(params: &Value) -> Result<Vec<(String, u
                 .get("host")
                 .and_then(Value::as_str)
                 .ok_or_else(invalid)?;
-            // Match the runner's SSH host-token boundary, with IP parsing for IPv6.
-            if host.is_empty()
-                || host.len() > 253
-                || host.starts_with('-')
-                || !host
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b".:-_".contains(&c))
-                || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err())
-                || (!host.contains(':')
-                    && host.trim_end_matches('.').split('.').any(|label| {
-                        label.is_empty()
-                            || label.len() > 63
-                            || label.starts_with('-')
-                            || label.ends_with('-')
-                    }))
-            {
+            // Reuse the host-pin exact endpoint boundary so a pattern, selector
+            // list or hashed name cannot enter the trust scope.
+            if !piping_inventory_domain::shared::host_key_pins::is_exact_host_token(host) {
                 return Err(invalid());
             }
             let port = match entry.get("port") {

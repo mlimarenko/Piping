@@ -51,8 +51,8 @@ describe("active session catalogue", () => {
     await waitFor(() => expect(api.listActiveSessions).toHaveBeenLastCalledWith(expect.objectContaining({offset: 25})));
     fireEvent.click(screen.getByText("Seeded target"));
     fireEvent.click(document.querySelector('[data-column-filter-key="protocol"]')!);
-    fireEvent.click(await screen.findByRole("button", {name: "SSH"}));
-    fireEvent.click(screen.getByRole("button", {name: "RDP"}));
+    fireEvent.click(await screen.findByRole("checkbox", {name: "SSH"}));
+    fireEvent.click(screen.getByRole("checkbox", {name: "RDP"}));
     await waitFor(() => expect(api.listActiveSessions).toHaveBeenLastCalledWith(expect.objectContaining({filters: {protocol: ["ssh", "rdp"]}, offset: 0})));
     expect(screen.queryByRole("region", {name: "Session"})).not.toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText("Search sessions..."), {target: {value: "missing"}});

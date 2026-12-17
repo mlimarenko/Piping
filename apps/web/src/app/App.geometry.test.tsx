@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import i18n from "i18next";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import type { CurrentUser } from "@/features/auth/api";
@@ -180,7 +181,10 @@ vi.mock("@/features/connections/connection-config/ConnectionConfigEditor", async
 
 // App-level providers not under test: render children directly.
 vi.mock("@/shared/hooks/use-theme", () => ({ ThemeProvider: ({ children }: { children: ReactNode }) => children }));
-vi.mock("@/app/BrandingContext", () => ({ BrandingProvider: ({ children }: { children: ReactNode }) => children }));
+vi.mock("@/app/BrandingContext", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/app/BrandingContext")>()),
+  BrandingProvider: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock("@/app/desktop/DesktopShellFrame", () => ({ default: ({ children }: { children: ReactNode }) => children }));
 vi.mock("@/features/auth/SessionRecovery", () => ({ default: () => null }));
 vi.mock("@/shared/ui-primitives/toaster", () => ({ Toaster: () => null }));
@@ -211,7 +215,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/inventory/custom-fields";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [] };
     const { container } = render(<App />);
-    await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i);
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     expect(customFieldsApi.listCustomFields).not.toHaveBeenCalled();
     expect(customFieldsApi.listChoiceSets).not.toHaveBeenCalled();
@@ -227,7 +231,7 @@ describe("shared management route canvas", () => {
     expect(screen.getByTestId("automation-workspace").closest('[data-slot="page-layout"]')).not.toBeNull();
   });
 
-  it.each(["/playbooks", "/playbooks/new", "/playbooks/11111111-1111-4111-8111-111111111111", "/automation/runs", "/automation/assignments"])("does not alias retired automation route %s", async path => {
+  it.each(["/playbooks", "/playbooks/new", "/playbooks/11111111-1111-4111-8111-111111111111", "/automation/runs", "/automation/assignments", "/playbooks/settings/service-principals"])("does not alias retired automation route %s", async path => {
     router.initialPath = path;
     render(<App />);
     expect(await screen.findByTestId("page-not-found")).toBeInTheDocument();
@@ -265,7 +269,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/inventory/resources?entity=ipam-workspace";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [] };
     const { container } = render(<App />);
-    await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i);
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     expect(customFieldsApi.listCustomFields).not.toHaveBeenCalled();
     expect(customFieldsApi.listChoiceSets).not.toHaveBeenCalled();
@@ -277,7 +281,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/observability";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [] };
     const { container } = render(<App />);
-    await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i);
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.queryByTestId("service-discovery-screen")).not.toBeInTheDocument();
@@ -297,7 +301,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/inventory/resources/Sites/site-1";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "PLAYBOOK_JOB_TEMPLATE" }] };
     render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByRole("heading", { name: "Loaded site" })).toBeNull();
   });
   describe.each([
@@ -332,7 +336,7 @@ describe("shared management route canvas", () => {
     render(<App />);
     if (resourceType === "PLAYBOOK_RUN_GROUP") expect(await screen.findByTestId("automation-workspace")).toBeInTheDocument();
     else {
-      expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+      await screen.findByText(i18n.t("accessDenied.body"));
       expect(screen.queryByTestId("automation-workspace")).toBeNull();
     }
   });
@@ -391,7 +395,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/connections/proxies/node-1/edit";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "PROXY_NODE" }] };
     const { container } = render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(container.querySelector('[data-slot="entity-editor-page"]')).toBeNull();
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
   });
@@ -400,7 +404,7 @@ describe("shared management route canvas", () => {
     router.initialPath = "/connections/config/11111111-1111-4111-8111-111111111111";
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "INVENTORY" }] };
     render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByTestId("config-detail")).toBeNull();
     expect(screen.queryByText("Configuration not found")).toBeNull();
   });
@@ -409,7 +413,7 @@ describe("shared management route canvas", () => {
     router.initialPath = path;
     router.user = { id: "reader", username: "reader", email: "reader@example.test", roles: [], capabilities: [{ action: "READ", resourceType: "INVENTORY" }] };
     render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByTestId("entity-editor-page")).toBeNull();
     expect(screen.queryByRole("heading", { name: "Loaded playbook" })).toBeNull();
   });
@@ -468,7 +472,7 @@ describe("access-control route capabilities", () => {
     router.user = { id: "inventory-reader", username: "inventory-reader", email: "reader@example.test", roles: [],
       capabilities: [{ action: "READ", resourceType: "INVENTORY" }] };
     render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByTestId("access-workspace")).not.toBeInTheDocument();
   });
 });
@@ -481,7 +485,7 @@ describe("capability-specific editor entry", () => {
         capabilities: [{ action: "CREATE", resourceType: "PROXY_NODE" }, { action: "UPDATE", resourceType: "PROXY_NODE" }],
         uiCapabilities: [] };
       render(<App />);
-      expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+      await screen.findByText(i18n.t("accessDenied.body"));
       expect(screen.queryByTestId("entity-editor-page")).toBeNull();
     },
   );
@@ -507,7 +511,7 @@ describe("capability-specific editor entry", () => {
         uiCapabilities: [{ action: "READ", resourceType: "MONITORING" }] };
       querySourceReads.mockClear();
       render(<App />);
-      expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+      await screen.findByText(i18n.t("accessDenied.body"));
       expect(querySourceReads).not.toHaveBeenCalled();
       expect(screen.queryByTestId("entity-editor-page")).toBeNull();
     },
@@ -528,6 +532,6 @@ describe("capability-specific editor entry", () => {
     router.user = { id: "audit", username: "audit", email: "audit@example.test", roles: ["admin"],
       capabilities: [{ action: "VIEW_AUDIT", resourceType: "AUDIT_EVENT" }], uiCapabilities: [] };
     render(<App />);
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
   });
 });

@@ -7,6 +7,7 @@ import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import FormField from "@/shared/ui-shared/FormField";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormSection from "@/shared/ui-shared/FormSection";
 import {
   createAccessProfile,
@@ -309,44 +310,14 @@ export default function AccessProfilesPanel() {
                 placeholder="mtls-gateway"
               />
             </FormField>
-            <FormField label="Transport mode" required>
-              <select
-                aria-label="Transport mode"
-                value={draft.mode}
-                onChange={(e) => handleModeChange(e.target.value as AccessProfileMode)}
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                data-testid="access-profile-mode"
-              >
-                <option value="direct_http">direct_http</option>
-                <option value="mtls_gateway">mtls_gateway</option>
-                <option value="static">static</option>
-              </select>
-            </FormField>
-            <FormField label="Target source" required>
-              <select
-                aria-label="Target source"
-                value={draft.target_source}
-                onChange={(e) => setDraft((d) => ({ ...d, target_source: e.target.value }))}
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                data-testid="access-profile-target-source"
-              >
-                <option value="primary_ip">primary_ip</option>
-                <option value="host_name">host_name</option>
-                <option value="fqdn">fqdn</option>
-                <option value="explicit">explicit</option>
-              </select>
-            </FormField>
-            <FormField label="Scheme" required>
-              <select
-                aria-label="Scheme"
-                value={draft.scheme}
-                onChange={(e) => setDraft((d) => ({ ...d, scheme: e.target.value as "http" | "https" }))}
-                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-              >
-                <option value="http">http</option>
-                <option value="https">https</option>
-              </select>
-            </FormField>
+            <FormSelect label="Transport mode" required value={draft.mode} onValueChange={handleModeChange}
+              options={(["direct_http", "mtls_gateway", "static"] as const).map(value => ({ value, label: value }))} />
+            <FormSelect label="Target source" required value={draft.target_source}
+              onValueChange={target_source => setDraft(draft => ({ ...draft, target_source }))}
+              options={["primary_ip", "host_name", "fqdn", "explicit"].map(value => ({ value, label: value }))} />
+            <FormSelect label="Scheme" required value={draft.scheme}
+              onValueChange={scheme => setDraft(draft => ({ ...draft, scheme }))}
+              options={(["http", "https"] as const).map(value => ({ value, label: value }))} />
             <FormField label="Port">
               <Input
                 aria-label="Port"

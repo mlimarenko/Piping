@@ -1,6 +1,6 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useNavigate, useParams } from "react-router";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Route } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
@@ -10,19 +10,10 @@ import EmptyState from "@/shared/ui-shared/EmptyState";
 import PageState from "@/shared/ui-shared/PageState";
 import { Button } from "@/shared/ui-primitives/button";
 import FormField from "@/shared/ui-shared/FormField";
-import EntitySelect from "@/shared/ui-shared/EntitySelect";
-import FormSelect from "@/shared/ui-shared/FormSelect";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
-import { Input } from "@/shared/ui-primitives/input";
-import { Label } from "@/shared/ui-primitives/label";
-import { Switch } from "@/shared/ui-primitives/switch";
 import { notify } from "@/shared/lib/notifications";
-import { listResources } from "@/features/inventory/api";
-import {
-  CONNCONF_SCOPE_TYPES,
-  type ConnConfScopeType,
-} from "@/features/connections/connection-config/api";
-import { SCOPE_ENTITY, SCOPE_I18N_KEY } from "@/features/connections/connection-config/scopeCatalog";
+import type { ConnConfScopeType } from "./connection-config/api";
+import AssignmentFields from "./connection-config/AssignmentFields";
 import {
   createProxyNodeAssignment,
   listProxyNodeAssignments,
@@ -53,8 +44,6 @@ const emptyAssignmentForm: AssignmentFormData = {
   enabled: true,
 };
 
-type ScopeOptions = Record<Exclude<ConnConfScopeType, "global">, { id: string; name: string }[]>;
-
 function formFromAssignment(assignment: ProxyNodeAssignment): AssignmentFormData {
   return {
     proxyNodeId: assignment.proxy_node_id,
@@ -68,11 +57,9 @@ function formFromAssignment(assignment: ProxyNodeAssignment): AssignmentFormData
 function AssignmentEditor({
   assignment,
   proxyOptions,
-  optionsByScope,
 }: Readonly<{
   assignment?: ProxyNodeAssignment;
   proxyOptions: ProxyNode[];
-  optionsByScope: ScopeOptions;
 }>) {
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -170,59 +157,20 @@ function AssignmentEditor({
             }))}
           />
         </FormField>
-        <div>
-          <FormSelect<ConnConfScopeType>
-            label={t("proxyNodes.assignmentScope")}
-            required
-            value={form.scopeType}
-            onValueChange={(value) => {
-              if (createMutation.isPending || updateMutation.isPending) return;
-              setForm(prev => ({ ...prev, scopeType: value, scopeId: "" }));
-              setErrors(prev => ({ ...prev, scopeId: undefined }));
-            }}
-            options={CONNCONF_SCOPE_TYPES.map((scope) => ({
-              value: scope,
-              label: t(`connectionConfig.scope.${SCOPE_I18N_KEY[scope]}`),
-            }))}
-          />
-        </div>
-        <FormField htmlFor="proxy-assignment-target" label={t("proxyNodes.assignmentTarget")} required={form.scopeType !== "global"} error={errors.scopeId}>
-          {form.scopeType === "global" ? (
-            <Input
-              id="proxy-assignment-target"
-              value={t("connectionConfig.scope.appliesAll")}
-              disabled
-            />
-          ) : (
-            <EntitySelect
-              id="proxy-assignment-target"
-              aria-label={t("proxyNodes.assignmentTarget")}
-              value={form.scopeId}
-              onValueChange={(value) => setField("scopeId", value)}
-              triggerClassName="text-sm"
-              placeholder={t("proxyNodes.pickScopeTarget")}
-              items={(optionsByScope[form.scopeType] ?? []).map((option) => ({
-                id: option.id,
-                label: option.name,
-              }))}
-            />
-          )}
-        </FormField>
-        <div className="flex items-end gap-4">
-          <FormField className="w-28" htmlFor="proxy-assignment-weight" label={t("proxyNodes.assignmentWeight")} error={errors.weight}>
-            <Input
-              id="proxy-assignment-weight"
-              type="number"
-              value={form.weight}
-              onChange={e => setField("weight", e.target.value)}
-              className="font-mono text-[11px]"
-            />
-          </FormField>
-          <div className="flex items-center gap-2 pb-2">
-            <Switch checked={form.enabled} onCheckedChange={v => setField("enabled", v)} id="assignment-enabled" />
-            <Label htmlFor="assignment-enabled">{t("enabled")}</Label>
-          </div>
-        </div>
+        <AssignmentFields
+          scopeType={form.scopeType}
+          scopeId={form.scopeId}
+          weight={form.weight}
+          errors={errors}
+          onScopeChange={scopeType => {
+            if (createMutation.isPending || updateMutation.isPending) return;
+            setForm(prev => ({ ...prev, scopeType, scopeId: "" }));
+            setErrors(prev => ({ ...prev, scopeId: undefined }));
+          }}
+          onTargetChange={value => setField("scopeId", value)}
+          onWeightChange={value => setField("weight", value)}
+          status={{ enabled: form.enabled, onChange: value => setField("enabled", value) }}
+        />
       </fieldset>
     </EntityEditorPage>
   );
@@ -241,28 +189,6 @@ export default function ProxyAssignmentEditor() {
     queryFn: () => listProxyNodes({ limit: 1000, offset: 0 }),
     staleTime: 60_000,
   });
-  const targetableScopes = useMemo(
-    () => CONNCONF_SCOPE_TYPES.filter((s) => s !== "global"),
-    [],
-  );
-  const scopeQueries = useQueries({
-    queries: targetableScopes.map((scope) => ({
-      queryKey: ["inventory", "proxy-assignment-scope", SCOPE_ENTITY[scope]],
-      queryFn: () => listResources(SCOPE_ENTITY[scope], { limit: 1000, offset: 0 }),
-      staleTime: 60_000,
-    })),
-  });
-  const optionsByScope = useMemo<ScopeOptions>(() => {
-    const map = {} as ScopeOptions;
-    targetableScopes.forEach((scope, index) => {
-      map[scope] = (scopeQueries[index]?.data?.items ?? []).map((r) => ({
-        id: r.id,
-        name: r.name,
-      }));
-    });
-    return map;
-  }, [targetableScopes, scopeQueries]);
-
   const renderEditorState = (content: ReactNode) => (
     <EntityEditorPage scope="routed"
       title={t(id ? "proxyNodes.editAssignment" : "proxyNodes.addAssignmentTitle")}
@@ -294,6 +220,6 @@ export default function ProxyAssignmentEditor() {
       actionLabel={t("proxyNodes.addNode")} onAction={() => { void navigate(PROXY_NODE_NEW_ROUTE); }} />);
   }
   return <RequireCapability check={p => p.can(id ? "UPDATE" : "CREATE", "PROXY_NODE", "entry")}>
-    <AssignmentEditor key={id ?? "create"} assignment={assignment} proxyOptions={proxyOptions} optionsByScope={optionsByScope} />
+    <AssignmentEditor key={id ?? "create"} assignment={assignment} proxyOptions={proxyOptions} />
   </RequireCapability>;
 }

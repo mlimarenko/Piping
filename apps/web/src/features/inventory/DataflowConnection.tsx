@@ -18,7 +18,7 @@ const MIXED_LINE = { line: "text-muted-foreground", dash: "7 3 2 3" } as const;
 
 export function FlowStatus({ flow, title }: Readonly<{ flow: Dataflow; title?: string }>) {
   const { t } = useTranslation();
-  const badge = <span tabIndex={title ? 0 : undefined} className={cn(badgeVariants({ variant: STATUS_STYLES[flow.effective_status].badge }), "w-fit self-center bg-card")}>{t(`dataflows.statuses.${flow.effective_status}`)}</span>;
+  const badge = <span tabIndex={title ? 0 : undefined} className={cn(badgeVariants({ variant: STATUS_STYLES[flow.effective_status].badge }), "w-fit self-center")}>{t(`dataflows.statuses.${flow.effective_status}`)}</span>;
   return title ? <Hint passive content={title}>{badge}</Hint> : badge;
 }
 

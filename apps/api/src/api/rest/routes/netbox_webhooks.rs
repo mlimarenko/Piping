@@ -40,16 +40,16 @@ use crate::api::rest::routes::webhook_unauth_limiter::{
     UnauthLimitDecision, WEBHOOK_UNAUTH_LIMITER,
 };
 use crate::app::AppState;
-use crate::contexts::sync::application::webhook_service::NetboxWebhookPayload;
-use crate::contexts::sync::domain::{
-    InboundWebhookEvent, JournalState, ProviderType, SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET,
-};
-use crate::contexts::sync::infrastructure::ProviderRequestJournalRepository;
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::observability::metrics;
 use piping_inventory_domain::observability::{
     EventFields, LogLevel, log_event, set_source_id, set_sync_outcome,
 };
+use piping_sync::application::webhook_service::NetboxWebhookPayload;
+use piping_sync::domain::{
+    InboundWebhookEvent, JournalState, ProviderType, SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET,
+};
+use piping_sync::infrastructure::ProviderRequestJournalRepository;
 
 /// Default echo time-window for the tertiary hash-window fallback (seconds).
 const DEFAULT_ECHO_WINDOW_SECONDS: i64 = 5;
@@ -226,7 +226,7 @@ async fn probe_echo(
     headers: &HeaderMap,
     event: &InboundWebhookEvent,
 ) -> Result<Option<axum::response::Response>, AppError> {
-    let Some(external_id) = &event.external_id else {
+    let Some(external_id) = event.external_id() else {
         return Ok(None);
     };
     if let Some(response) = probe_journal_echo(

@@ -1,43 +1,25 @@
+import { useId } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 
-/**
- * Collapsible section shell shared across the connections inspector: a toggle
- * header (icon + title + chevron) with an optional sibling `action` (e.g. a "+"
- * button) and a body shown only when expanded. The action is a SIBLING of the
- * toggle button — never nested inside it — so the DOM stays valid and the
- * toggle's accessible name is unchanged.
- *
- * Single source of truth for the section header/toggle pattern: both
- * {@link TreeNodeInspector}'s own sections and {@link RelatedEntitySection} use
- * this shell, so there is exactly one collapsible-row markup in the inspector.
- */
-const InspectorSection = ({ title, icon: Icon, sectionKey, expanded, onToggle, action, onIntent, children }: {
+const InspectorSection = ({ title, icon: Icon, sectionKey, expanded, onToggle, children }: {
   title: React.ReactNode;
   icon: React.ElementType;
   sectionKey: string;
   expanded: string[];
   onToggle: (k: string) => void;
-  /** Optional header action rendered as a SIBLING of the toggle button. */
-  action?: React.ReactNode;
-  /** Optional user-intent signal (hover/focus) so a section can warm its data
-   *  before the user opens it. */
-  onIntent?: () => void;
   children: React.ReactNode;
 }) => {
   const isExpanded = expanded.includes(sectionKey);
+  const bodyId = useId();
   return (
     <div className="border-b border-border last:border-b-0">
-      <div className="flex items-center bg-muted/40 pr-1 transition-colors hover:bg-accent/50">
-        <button type="button" onClick={() => onToggle(sectionKey)} aria-expanded={isExpanded}
-          onPointerEnter={onIntent} onFocus={onIntent}
-          className="flex min-h-9 flex-1 items-center gap-2 px-3 py-2 text-sm font-medium text-foreground">
-          <Icon className={isExpanded ? "size-4 text-primary" : "size-4 text-muted-foreground"} />
-          <span className="flex-1 text-left">{title}</span>
-          {isExpanded ? <ChevronDown className="h-3 w-3 text-muted-foreground" /> : <ChevronRight className="h-3 w-3 text-muted-foreground" />}
-        </button>
-        {action}
-      </div>
-      {isExpanded && <div className="px-3 pb-2 space-y-1">{children}</div>}
+      <button type="button" onClick={() => onToggle(sectionKey)} aria-expanded={isExpanded} aria-controls={bodyId}
+        className="flex min-h-10 w-full items-start gap-2 px-3 py-2.5 text-sm font-medium leading-5 text-foreground hover:bg-accent/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring pointer-coarse:min-h-11">
+        <Icon aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+        <span className="min-w-0 flex-1 text-left [overflow-wrap:anywhere]">{title}</span>
+        {isExpanded ? <ChevronDown aria-hidden="true" className="mt-[3px] size-3.5 shrink-0 text-muted-foreground" /> : <ChevronRight aria-hidden="true" className="mt-[3px] size-3.5 shrink-0 text-muted-foreground" />}
+      </button>
+      <div id={bodyId} hidden={!isExpanded} className="space-y-1 px-3 pb-3">{isExpanded && children}</div>
     </div>
   );
 };

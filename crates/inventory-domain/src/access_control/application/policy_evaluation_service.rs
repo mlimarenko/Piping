@@ -1,4 +1,11 @@
+use chrono::{DateTime, Utc};
+use uuid::Uuid;
+
 use crate::access_control::application::AccessControlService;
+use crate::access_control::domain::role_assignment::RecoveryRoleUse;
+use crate::access_control::domain::user_api_token::{
+    is_recovery_token_pattern, recovery_role_assignment_pattern,
+};
 use crate::access_control::domain::{Action, Policy, PolicyDecision, Principal, ResourceType};
 use crate::access_control::infrastructure::persistence::{
     PolicyRepository, RoleRepository, SqlxPolicyRepository, SqlxRoleRepository, SqlxUserRepository,
@@ -49,6 +56,62 @@ where
             None,
         )
         .await
+    }
+
+    pub async fn ensure_role_assignment_access(
+        &self,
+        request_context: &RequestContext,
+        role_id: Uuid,
+        recipient_user_id: Option<Uuid>,
+    ) -> Result<Option<RecoveryRoleUse>, AppError> {
+        let resource_id = format!("role:{role_id}");
+        let action = Action::ManageRoles;
+        let resource_type = ResourceType::Role;
+        if request_context.auth_method != "api_token"
+            || !request_context
+                .api_token_scopes
+                .iter()
+                .any(|scope| is_recovery_token_pattern(&scope.resource_pattern))
+        {
+            return self
+                .ensure_access(request_context, action, resource_type, Some(&resource_id))
+                .await
+                .map(|()| None);
+        }
+        let [scope] = request_context.api_token_scopes.as_slice() else {
+            return Err(AppError::Forbidden("TOKEN_SCOPE_DENIED".into()));
+        };
+        if scope.action != action.as_str()
+            || scope.resource_type != resource_type.as_str()
+            || !recipient_user_id.is_some_and(|recipient| {
+                scope.resource_pattern == recovery_role_assignment_pattern(role_id, recipient)
+            })
+        {
+            return Err(AppError::Forbidden("TOKEN_SCOPE_DENIED".into()));
+        }
+        // The compound scope limits this operation; the live RBAC question is
+        // still ManageRoles on the concrete role, with the original context.
+        let policies = self
+            .access_control
+            .resolve_policies_for_request(request_context)
+            .await?;
+        Self::require_allow(AccessControlService::<U, R, P>::evaluate_request_policies(
+            &policies,
+            request_context,
+            action,
+            resource_type,
+            Some(&resource_id),
+            None,
+        )?)?;
+        let token_id = request_context
+            .api_token_id
+            .as_deref()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| AppError::Auth("TOKEN_INVALID".into()))?;
+        Ok(Some(RecoveryRoleUse {
+            token_id,
+            owner_user_id: request_context.require_authenticated_user_id()?,
+        }))
     }
 
     /// For a principal resolved by a worker; HTTP user requests must keep the token scope gate.
@@ -152,16 +215,41 @@ where
         attributes: Option<&HashMap<String, serde_json::Value>>,
         policies: &[Policy],
     ) -> Result<(), AppError> {
+        self.ensure_access_with_policies_at(
+            request_context,
+            action,
+            resource_type,
+            resource_id,
+            attributes,
+            policies,
+            Utc::now(),
+        )
+    }
+
+    /// Apply the same resource and token gates at one caller-supplied
+    /// authorization instant, so a snapshot's `at` reaches the real policy
+    /// context instead of the wall clock.
+    pub fn ensure_access_with_policies_at(
+        &self,
+        request_context: &RequestContext,
+        action: Action,
+        resource_type: ResourceType,
+        resource_id: Option<&str>,
+        attributes: Option<&HashMap<String, serde_json::Value>>,
+        policies: &[Policy],
+        at: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         if Self::scope_gate(request_context, &action, &resource_type, resource_id)? {
             return Ok(());
         }
-        let result = AccessControlService::<U, R, P>::check_access_with_resolved_policies(
+        let result = AccessControlService::<U, R, P>::check_access_with_resolved_policies_at(
             policies,
             request_context,
             action,
             resource_type,
             resource_id,
             attributes,
+            at,
         )?;
         if result.decision == PolicyDecision::Deny {
             return Err(AppError::Forbidden("Access denied".into()));

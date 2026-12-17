@@ -396,6 +396,23 @@ class ExecuteBootstrapTest(unittest.TestCase):
             self.run_main(["--requirements", "requirements.yml", "--", "play.yml"])
         self.assertFalse(self.record.exists())
 
+    def test_failed_install_identifies_the_dependency_stage_and_does_not_run_the_playbook(self):
+        (self.project / "requirements.yml").write_text("- src: example.role\n")
+        self.configure([
+            {"name": "DEFAULT_ROLES_PATH", "value": []},
+            {"name": "COLLECTIONS_PATHS", "value": []},
+        ])
+        self.playbook()
+        self.fake("ansible-galaxy", "import sys\nsys.exit(1)\n")
+        code, _, _ = self.run_main(["--requirements", "requirements.yml", "--", "play.yml"])
+        self.assertEqual(code, self.execute.DEPENDENCY_INSTALL_FAILED)
+        self.assertFalse(self.record.exists())
+
+        self.playbook(code=self.execute.DEPENDENCY_INSTALL_FAILED)
+        code, _, _ = self.run_main(["--", "play.yml"])
+        self.assertEqual(code, 1)
+        self.assertTrue(self.record.exists())
+
     def test_stale_spool_files_are_removed_before_ansible_starts(self):
         self.notify.mkdir(mode=0o700)
         for name in ("hosts.ndjson", "tasks.ndjson", "result.ndjson"):

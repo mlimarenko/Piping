@@ -5,6 +5,7 @@ import { Link, MemoryRouter, Route, Routes } from "react-router";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import i18n from "i18next";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext, requiresCapability } from "@/shared/auth/permissionsContext";
 import { RequireCapability } from "@/shared/auth/permissions";
@@ -421,10 +422,10 @@ describe("Owner AdminModel native forms", () => {
     for (const status of screen.getAllByRole("status")) expect(status.tagName).toBe("OUTPUT");
     expect(screen.getByRole("combobox", { name: "Users" })).toBeDisabled();
     expect(screen.getByRole("combobox", { name: "Groups" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
-    // Unchanged (disabled) identity fields are not resent.
-    await waitFor(() => expect(mocks.update).toHaveBeenCalledWith("Owners", owner.id, {}));
     expect(screen.queryByText("raw directory failure")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Description" }), { target: { value: "Updated without the directory" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(mocks.update).toHaveBeenCalledWith("Owners", owner.id, { description: "Updated without the directory" }));
   });
 
   it("denies the inventory edit route to a reader without UPDATE INVENTORY", async () => {
@@ -440,7 +441,7 @@ describe("Owner AdminModel native forms", () => {
     );
     // The editor is unreachable without the write grant, so no authoring
     // affordance is rendered at all.
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByRole("button", { name: "Save Changes" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Create new/ })).not.toBeInTheDocument();
     expect(mocks.get).not.toHaveBeenCalled();

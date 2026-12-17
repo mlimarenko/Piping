@@ -6,7 +6,7 @@ import PageState from "./PageState";
 describe("shared content feedback", () => {
   it("announces pending work without creating another page heading or navigation owner", () => {
     render(<PageState kind="loading" title="Loading devices" />);
-    expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status")).not.toHaveAttribute("aria-busy", "true");
     expect(screen.getByRole("status")).toHaveTextContent("Loading devices");
     expect(screen.queryByRole("heading", { level: 1 })).not.toBeInTheDocument();
     expect(screen.queryByRole("navigation")).not.toBeInTheDocument();
@@ -21,7 +21,7 @@ describe("shared content feedback", () => {
     expect(retry).toHaveBeenCalledOnce();
     rerender(<PageState kind="loading" title="Loading devices" />);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading devices");
   });
 
   it("uses the shared empty-state action without claiming an error", () => {

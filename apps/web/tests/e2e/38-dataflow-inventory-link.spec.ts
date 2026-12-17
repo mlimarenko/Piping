@@ -1,144 +1,78 @@
-import type { Page } from "@playwright/test";
-
 import { captureLayoutThemes, expect, test } from "./fixtures";
-
-/**
- * Canonical persisted inventory link from a resolved graph endpoint.
- *
- * The link is offered only after the canonical detail read confirms the concrete
- * row; aggregate selectors keep their resolved membership and never link to a
- * first member. The Dataflow URL travels as the validated return context.
- */
 
 const DB = "db-primary-01";
 const DB_ID = "00000000-0000-4000-8001-000000000002";
-const VM = "app-node-02";
-const VM_ID = "00000000-0000-4000-8001-000000000003";
 
-async function selectNode(page: Page, label: string, identity: string) {
-  const search = page.getByRole("textbox", { name: "Find node…" });
-  await search.fill(label);
-  const result = page.getByRole("button", { name: `${label} · ${identity}`, exact: true });
-  await result.focus();
-  await page.keyboard.press("Enter");
-  const centre = page.getByRole("button", { name: `Highlight connections for ${label}` });
-  await expect(centre).toHaveAttribute("aria-pressed", "true");
-  return centre;
-}
-
-async function openPreview(page: Page, label: string) {
-  const button = page.getByRole("button", { name: `Preview members of ${label}` });
-  await button.focus();
-  await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog", { name: label });
-  await expect(dialog).toBeVisible();
-  return dialog;
-}
-
-test("device and VM endpoints open their canonical card and Back restores the Dataflow URL", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP421_PROOF_DIR ?? testInfo.outputDir;
-
+for (const width of [320, 1440]) test(`a resolved endpoint opens its inventory card and Back restores the flow at ${width}`, async ({ appPage: page }, testInfo) => {
+  await page.setViewportSize({ width, height: 900 });
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
-  await expect(topology).toBeVisible();
-  await selectNode(page, DB, DB_ID);
-  const dataflowUrl = page.url();
-  const dataflowPath = new URL(dataflowUrl).pathname + new URL(dataflowUrl).search + new URL(dataflowUrl).hash;
-  expect(dataflowPath).toContain("focus=");
-
-  const dialog = await openPreview(page, DB);
-  const link = dialog.getByRole("link", { name: `Open the inventory record for ${DB}` });
+  await page.getByRole("textbox", { name: "Find object" }).fill(DB);
+  await page.getByRole("button", { name: /^db-primary-01 · / }).press("Enter");
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  await diagram.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows" }).click();
+  await diagram.getByRole("button", { name: "Inspect Legacy replication 1" }).click();
+  const detail = page.getByRole(width === 320 ? "dialog" : "complementary", { name: "Legacy replication 1" });
+  const source = detail.getByRole("region", { name: "Sources" });
+  await source.getByLabel(`Addresses and members of ${DB}`).click();
+  await expect(source).toContainText("192.0.2.21/32");
+  const flowUrl = page.url();
+  const link = source.getByRole("link", { name: `Open the inventory record for ${DB}` });
   await expect(link).toHaveAttribute("href", new RegExp(`^/inventory/resources/Devices/${DB_ID}\\?return=`));
-  await expect(link).toHaveAttribute("href", new RegExp(`return=${encodeURIComponent(dataflowPath)}`));
-  await captureLayoutThemes(page, proof, "preview-inventory-link-1440");
-
-  await link.focus();
+  await expect(link).toHaveCSS("text-decoration-line", /underline/);
+  expect((await link.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+  await source.getByLabel(`Addresses and members of ${DB}`).focus();
+  await page.keyboard.press("Tab");
   await expect(link).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(new RegExp(`^.*/inventory/resources/Devices/${DB_ID}`));
+  expect(await link.evaluate(element => {
+    const style = getComputedStyle(element);
+    return element.matches(":focus-visible") && (style.outlineStyle !== "none" || style.boxShadow !== "none");
+  })).toBe(true);
+  await captureLayoutThemes(page, testInfo.outputDir, `endpoint-link-${width}`);
+  await link.press("Enter");
   await expect(page.getByRole("heading", { level: 1, name: DB })).toBeVisible();
-  await captureLayoutThemes(page, proof, "inventory-detail-1440");
-
-  const back = page.getByRole("link", { name: "Back" });
-  await back.focus();
-  await expect(back).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(dataflowUrl);
-  await expect(page.getByRole("button", { name: `Highlight connections for ${DB}` })).toHaveAttribute("aria-pressed", "true");
-
-  // The same typed owner maps a VM to the VM entity route.
-  await selectNode(page, VM, VM_ID);
-  const vmDialog = await openPreview(page, VM);
-  await expect(vmDialog.getByRole("link", { name: `Open the inventory record for ${VM}` }))
-    .toHaveAttribute("href", new RegExp(`^/inventory/resources/Virtual%20Machines/${VM_ID}\\?return=`));
+  await page.getByRole("link", { name: "Back" }).press("Enter");
+  await expect(page).toHaveURL(flowUrl);
+  await expect(detail).toBeVisible();
+  if (width === 320) await detail.getByRole("button", { name: "Close" }).click();
+  await expect(diagram.getByRole("button", { name: `Highlight connections for ${DB}` })).toHaveAttribute("aria-pressed", "true");
 });
 
-test("an aggregate selector keeps its membership and offers no object link", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP421_PROOF_DIR ?? testInfo.outputDir;
-
-  await page.goto("/inventory/dataflows?lang=en&view=topology");
-  await expect(page.getByRole("region", { name: "Topology", exact: true })).toBeVisible();
-  await selectNode(page, "Web fleet", "addrgroup-web-0000-0000-000000000001");
-  const dialog = await openPreview(page, "Web fleet");
-  await expect(dialog.getByText("This selector is an aggregate; it does not link to a single member's inventory card. Resolved membership is shown below.")).toBeVisible();
-  await expect(dialog.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
-  await expect(dialog.getByRole("list", { name: "Web fleet member hosts" })).toContainText("web-prod-01");
-  await captureLayoutThemes(page, proof, "preview-aggregate-1440");
-});
-
-test("a forbidden or deleted row supplies neither a link nor a confirmed name", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP421_PROOF_DIR ?? testInfo.outputDir;
-
-  await page.addInitScript(({ dbId }) => {
+for (const status of [403, 404]) test(`an inventory record returning ${status} has no link`, async ({ appPage: page }) => {
+  await page.addInitScript(({ id, status }) => {
     const native = window.fetch.bind(window);
     window.fetch = async (input, init) => {
-      const request = input instanceof Request ? input.clone() : new Request(input, init);
-      if (new URL(request.url).pathname === `/api/v1/inventory/devices/${dbId}`) {
-        return Response.json({ detail: "Device not found" }, { status: 404 });
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname === `/api/v1/inventory/devices/${id}`) {
+        document.documentElement.dataset.inventoryDenied = "true";
+        return Response.json({ detail: "Unavailable" }, { status });
       }
       return native(input, init);
     };
-  }, { dbId: DB_ID });
-
+  }, { id: DB_ID, status });
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  await expect(page.getByRole("region", { name: "Topology", exact: true })).toBeVisible();
-  await selectNode(page, DB, DB_ID);
-  const previewButton = page.getByRole("button", { name: `Preview members of ${DB}` });
-  await previewButton.focus();
-  await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog", { name: "Inventory endpoint" });
-  await expect(dialog).toBeVisible();
-  await expect(dialog.getByText("This inventory record is not available to the current session.")).toBeVisible();
-  await expect(dialog.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
-  await expect(dialog.getByText(DB)).toHaveCount(0);
-  await expect(dialog.getByRole("list", { name: /member hosts/ })).toHaveCount(0);
-  await captureLayoutThemes(page, proof, "preview-inventory-denied-1440");
+  await page.getByRole("textbox", { name: "Find object" }).fill(DB);
+  await page.getByRole("button", { name: /^db-primary-01 · / }).press("Enter");
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  await diagram.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows" }).click();
+  await diagram.getByRole("button", { name: "Inspect Legacy replication 1" }).click();
+  const source = page.getByRole("complementary", { name: "Legacy replication 1" }).getByRole("region", { name: "Sources" });
+  await source.getByLabel(`Addresses and members of ${DB}`).click();
+  await expect(page.locator("html")).toHaveAttribute("data-inventory-denied", "true");
+  await expect(source).toContainText("192.0.2.21/32");
+  await expect(source.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
 });
 
-test("narrow 390 keeps the link and the Back return keyboard operable", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 390, height: 760 });
-  const proof = process.env.PIP421_PROOF_DIR ?? testInfo.outputDir;
-
+test("VM links to its own confirmed inventory record", async ({ appPage: page }) => {
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  await expect(page.getByRole("region", { name: "Topology", exact: true })).toBeVisible();
-  await selectNode(page, DB, DB_ID);
-  const dataflowUrl = page.url();
-  const dialog = await openPreview(page, DB);
-  const link = dialog.getByRole("link", { name: `Open the inventory record for ${DB}` });
-  await expect(link).toBeVisible();
-  await captureLayoutThemes(page, proof, "preview-inventory-link-390");
-
-  await link.focus();
-  await expect(link).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("heading", { level: 1, name: DB })).toBeVisible();
-  const back = page.getByRole("link", { name: "Back" });
-  await back.focus();
-  await expect(back).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(dataflowUrl);
-  await expect(page.getByRole("button", { name: `Highlight connections for ${DB}` })).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("textbox", { name: "Find object" }).fill("app-node-02");
+  await page.getByRole("button", { name: /^app-node-02 · / }).press("Enter");
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  await diagram.getByRole("button", { name: "Inspect Application database 1" }).click();
+  const source = page.getByRole("complementary", { name: "Application database 1" }).getByRole("region", { name: "Sources" });
+  await source.getByLabel("Addresses and members of app-node-02").press("Enter");
+  await expect(source).toContainText("192.0.2.32/32");
+  const link = source.getByRole("link", { name: "Open the inventory record for app-node-02" });
+  await expect(link).toHaveAttribute("href", /^\/inventory\/resources\/Virtual%20Machines\/00000000-0000-4000-8001-000000000003\?return=/);
+  await link.press("Enter");
+  await expect(page.getByRole("heading", { level: 1, name: "app-node-02" })).toBeVisible();
 });

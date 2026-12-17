@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Database, Pencil, Play, Trash2 } from "lucide-react";
 import RowActions from "@/shared/ui-shared/RowActions";
@@ -8,10 +8,7 @@ import SearchInput from "@/shared/ui-shared/SearchInput";
 import type { TablePaginationProps } from "@/shared/ui-shared/Pagination";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  DropdownMenuItem,
-  DropdownMenuSeparator,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
 import EntityRef from "@/shared/ui-shared/EntityRef";
 import { boolFilterOptions } from "@/shared/ui-shared/dataTableLocal";
 import {
@@ -29,8 +26,11 @@ import type { usePlaybookScopeEntities } from "@/features/playbooks/usePlaybookS
 import { targetSetLabel } from "./playbookPageFormat";
 import PageState from "@/shared/ui-shared/PageState";
 import { PLAYBOOK_ASSIGNMENTS_TABLE_CONFIG } from "./tableConfig";
+import { ASSIGNMENT_SCOPES } from "./assignmentFormModel";
 
 export function AssignmentsPanel({
+  restoredRow,
+  searchId,
   parentScoped = false,
   assignments,
   loading,
@@ -54,6 +54,8 @@ export function AssignmentsPanel({
   emptyState,
 }: Readonly<{
   parentScoped?: boolean;
+  restoredRow?: { id: string; trigger: React.RefObject<HTMLButtonElement | null> };
+  searchId: string;
   assignments: PlaybookAssignment[];
   loading: boolean;
   error: unknown;
@@ -102,28 +104,7 @@ export function AssignmentsPanel({
         assignment.id,
       render: (assignment) => {
         const playbook = playbookById.get(assignment.job_template_id);
-        return (
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-medium text-sm text-foreground">
-                {assignment.name || playbook?.name || assignment.id}
-              </span>
-              <Badge variant="secondary" className="rounded-md">
-                {t(`playbooks.page.scope.${assignment.scope_kind}`)}
-              </Badge>
-              {assignment.quick_action_enabled ? (
-                <Badge variant="status-active" className="rounded-md">
-                  {t("playbooks.page.fields.quickAction")}
-                </Badge>
-              ) : null}
-              {!assignment.enabled ? (
-                <Badge variant="status-neutral" className="rounded-md">
-                  {t("disabled")}
-                </Badge>
-              ) : null}
-            </div>
-          </div>
-        );
+        return <span className="text-sm font-medium text-foreground">{assignment.name || playbook?.name || assignment.id}</span>;
       },
     },
     {
@@ -147,20 +128,20 @@ export function AssignmentsPanel({
       label: t("playbooks.page.fields.targetSet"),
       filterOptions: Array.from(targetSetById.values()).map((targetSet) => ({
         value: targetSet.id,
-        label: targetSetLabel(targetSet),
+        label: targetSetLabel(t, targetSet),
       })),
       getSortValue: (assignment) =>
         targetSetById.get(assignment.target_set_id)?.name ?? assignment.target_set_id,
       render: (assignment) => (
         <span className="text-xs text-muted-foreground">
-          {targetSetLabel(targetSetById.get(assignment.target_set_id))}
+          {targetSetLabel(t, targetSetById.get(assignment.target_set_id))}
         </span>
       ),
     },
     {
       key: "scope_kind",
       label: t("playbooks.page.fields.scope"),
-      filterOptions: ["global", "region", "site", "tenant", "role", "platform", "cluster"].map(
+      filterOptions: ASSIGNMENT_SCOPES.map(
         (kind) => ({ value: kind, label: t(`playbooks.page.scope.${kind}`) }),
       ),
       getSortValue: (assignment) => assignment.scope_kind,
@@ -170,10 +151,10 @@ export function AssignmentsPanel({
             {t("playbooks.page.scope.global")}
           </span>
         ) : (
-          <EntityRef
-            name={scopeEntities.resolveName(assignment.scope_kind, assignment.scope_id)}
-            id={assignment.scope_id}
-          />
+          <span>
+            {t(`playbooks.page.scope.${assignment.scope_kind}`)}:{" "}
+            <EntityRef name={scopeEntities.resolveName(assignment.scope_kind, assignment.scope_id)} id={assignment.scope_id} />
+          </span>
         ),
     },
     {
@@ -222,6 +203,7 @@ export function AssignmentsPanel({
       className: "text-right",
       render: (assignment) => (
         <AssignmentActions
+          triggerRef={restoredRow?.id === assignment.id ? restoredRow.trigger : undefined}
           assignment={assignment}
           canUpdate={canUpdate}
           canDelete={canDelete}
@@ -254,6 +236,7 @@ export function AssignmentsPanel({
       pagination={pagination}
       toolbar={
         <SearchInput
+          id={searchId}
           value={search}
           onValueChange={onSearchChange}
           placeholder={t("playbooks.page.assignments.searchPlaceholder")}
@@ -265,6 +248,7 @@ export function AssignmentsPanel({
 }
 
 export function AssignmentActions({
+  triggerRef,
   canReadTargetSet,
   assignment,
   canUpdate,
@@ -277,6 +261,7 @@ export function AssignmentActions({
   onDelete,
 }: Readonly<{
   canReadTargetSet: boolean;
+  triggerRef?: React.RefObject<HTMLButtonElement | null>;
   assignment: PlaybookAssignment;
   canUpdate: boolean;
   canDelete: boolean;
@@ -288,11 +273,7 @@ export function AssignmentActions({
   onDelete: (assignment: PlaybookAssignment) => void;
 }>) {
   const { t } = useTranslation();
-  const [menuOpen, setMenuOpen] = useState(false);
-  const closeMenuThen = (action: () => void) => {
-    setMenuOpen(false);
-    window.setTimeout(action, 180);
-  };
+  const pendingAction = useRef<(() => void) | null>(null);
 
   return (
     <div className="flex items-center justify-end gap-2">
@@ -317,14 +298,15 @@ export function AssignmentActions({
         </Button>
       )}
       {(canUpdate || canDelete) && (
-        <RowActions label={`${t("actions")}: ${assignment.name || assignment.id}`} open={menuOpen} onOpenChange={setMenuOpen}>
+        <RowActions ref={triggerRef} label={`${t("actions")}: ${assignment.name || assignment.id}`} contentProps={{
+          onCloseAutoFocus: () => {
+            const action = pendingAction.current;
+            pendingAction.current = null;
+            action?.();
+          },
+        }}>
             {canUpdate && (
-              <DropdownMenuItem
-                onSelect={(event) => {
-                  event.preventDefault();
-                  closeMenuThen(() => onEdit(assignment));
-                }}
-              >
+              <DropdownMenuItem onSelect={() => { pendingAction.current = () => onEdit(assignment); }}>
                 <Pencil className="h-3.5 w-3.5" />
                 {t("edit")}
               </DropdownMenuItem>
@@ -333,11 +315,8 @@ export function AssignmentActions({
               <>
                 {canUpdate && <DropdownMenuSeparator />}
                 <DropdownMenuItem
-                  variant="destructive"
-                  onSelect={(event) => {
-                    event.preventDefault();
-                    closeMenuThen(() => onDelete(assignment));
-                  }}
+                  data-variant="destructive"
+                  onSelect={() => { pendingAction.current = () => onDelete(assignment); }}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   {t("delete")}

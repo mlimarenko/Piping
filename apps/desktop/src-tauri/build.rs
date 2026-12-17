@@ -19,10 +19,18 @@ fn main() {
         std::fs::copy(generated.join(filename), destination.join(filename))
             .expect("failed to copy desktop frontend output");
     }
+    let license_dir = destination.join("licenses");
+    std::fs::create_dir_all(&license_dir).expect("failed to create the desktop license directory");
+    std::fs::copy(
+        generated.join("licenses/ui.txt"),
+        license_dir.join("ui.txt"),
+    )
+    .expect("failed to copy the bundled UI license");
     println!("cargo:rerun-if-changed=../../web/src");
     println!("cargo:rerun-if-changed=../../web/package.json");
     println!("cargo:rerun-if-changed=../../web/pnpm-lock.yaml");
     println!("cargo:rerun-if-changed=../../web/vite.desktop.config.ts");
+    println!("cargo:rerun-if-changed=../../web/public/licenses/ui.txt");
     println!("cargo:rustc-env=DESKTOP_CONTROLS_JS={}", source.display());
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(

@@ -577,7 +577,7 @@ pub async fn service_discovery_handler(
                 snapshot.targets_count,
             );
 
-            (StatusCode::OK, Json(&snapshot.groups)).into_response()
+            ([(CONTENT_TYPE, "application/json")], snapshot.body.clone()).into_response()
         }
         Err(error) => {
             metrics::record_service_discovery_error();
@@ -1075,6 +1075,9 @@ fn discover_targets_bounded(
 }
 
 pub(super) const SD_BATCH_SIZE: u32 = 256;
+// The machine feed always scans the fleet. Amortize the ordered inventory
+// query and enrichment over larger batches than the paged preview.
+const MACHINE_BATCH_SIZE: u32 = 1024;
 const SD_MAX_SCAN: u32 = 100_000;
 
 /// Candidate-scan ceiling for the human discovery and coverage views.
@@ -1129,7 +1132,7 @@ async fn render_machine_snapshot(
     let mut targets = Vec::new();
     loop {
         filters.fetch_offset = offset;
-        filters.fetch_limit = SD_BATCH_SIZE.min(scan_budget - offset + 1);
+        filters.fetch_limit = MACHINE_BATCH_SIZE.min(scan_budget - offset + 1);
         let rows =
             SqlxDiscoveryRepository::list_discovery_hosts_on(&mut tx, &filters, None).await?;
         if rows.len() > (scan_budget - offset) as usize {

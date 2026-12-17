@@ -98,12 +98,17 @@ it("hands the shared scope dictionaries only the IP addresses its rows reference
   expect(referenced.every(id => id === "ip-ref")).toBe(true);
 });
 
+async function openBulkAssignments() {
+  await screen.findByRole("link", { name: "All matching targets" });
+  fireEvent.pointerDown(screen.getByRole("button", { name: "List actions" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Assign multiple profiles" }));
+  return screen.findByRole("dialog", { name: "Assign multiple profiles" });
+}
+
 it("creates one assignment for exactly the selected exporter profiles", async () => {
   api.listAllProfiles.mockResolvedValue([profile("node", "Node exporter"), profile("nginx", "Nginx exporter")]);
   mount();
-  await screen.findByRole("link", { name: "All matching targets" });
-  fireEvent.click(screen.getByRole("button", { name: /^add assignments$/i }));
-  const dialog = await screen.findByRole("dialog");
+  const dialog = await openBulkAssignments();
 
   await chooseScope(dialog, "Site");
   fireEvent.click(await within(dialog).findByRole("combobox", { name: /^target/i }));
@@ -131,9 +136,7 @@ it("creates one assignment for exactly the selected exporter profiles", async ()
 it("creates an explicit IP address scope from the inventory list", async () => {
   api.listAllProfiles.mockResolvedValue([profile("node", "Node exporter")]);
   mount();
-  await screen.findByRole("link", { name: "All matching targets" });
-  fireEvent.click(screen.getByRole("button", { name: /^add assignments$/i }));
-  const dialog = await screen.findByRole("dialog");
+  const dialog = await openBulkAssignments();
 
   await chooseScope(dialog, "IP address");
   fireEvent.click(await within(dialog).findByRole("combobox", { name: /^target/i }));
@@ -158,9 +161,7 @@ it("keeps the dialog open and names the profiles the backend rejected", async ()
   api.createProfileAssignment.mockImplementation((body: Record<string, unknown>) =>
     body.profile_id === "nginx" ? Promise.reject(new Error("synthetic rejection")) : Promise.resolve(assignment({ ...body })));
   mount();
-  await screen.findByRole("link", { name: "All matching targets" });
-  fireEvent.click(screen.getByRole("button", { name: /^add assignments$/i }));
-  const dialog = await screen.findByRole("dialog");
+  const dialog = await openBulkAssignments();
 
   const profiles = within(dialog).getByRole("combobox", { name: "Exporter profiles" });
   fireEvent.click(profiles);
@@ -170,10 +171,15 @@ it("keeps the dialog open and names the profiles the backend rejected", async ()
   fireEvent.click(within(dialog).getByRole("button", { name: "Create 2 assignments" }));
 
   const alert = await within(dialog).findByRole("alert");
-  expect(alert).toHaveTextContent("nginx");
-  expect(alert).not.toHaveTextContent("node");
+  expect(alert).toHaveFocus();
+  expect(alert).toHaveTextContent("Nginx exporter");
+  expect(alert).not.toHaveTextContent("Node exporter");
   expect(screen.getByRole("dialog")).toBeInTheDocument();
   expect(api.listAllProfileAssignments).toHaveBeenCalledTimes(2);
+  api.createProfileAssignment.mockResolvedValueOnce(assignment({ profile_id: "nginx" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Create assignment" }));
+  await waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(api.createProfileAssignment.mock.calls.map(([body]) => body.profile_id)).toEqual(["node", "nginx", "nginx"]);
 });
 
 it("clones an assignment into another scope with its assignment values intact", async () => {

@@ -340,11 +340,11 @@ describe("user settings routed editors", () => {
     api.listMyCredentials.mockResolvedValue([]);
     renderPages("/user/settings?section=credentials");
     const credentialAction = await screen.findByRole("link", { name: /add credential/i });
-    expect(credentialAction.closest('[data-slot="page-actions"]')).not.toBeNull();
+    expect(credentialAction.closest('[data-page-actions]')).not.toBeNull();
     expect(screen.queryByRole("link", { name: /create.*token/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: /api tokens/i }));
     const tokenAction = await screen.findByRole("link", { name: /create.*token/i });
-    expect(tokenAction.closest('[data-slot="page-actions"]')).not.toBeNull();
+    expect(tokenAction.closest('[data-page-actions]')).not.toBeNull();
     expect(screen.queryByRole("link", { name: /add credential/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: /profile/i }));
     expect(screen.queryByRole("link", { name: /create.*token/i })).not.toBeInTheDocument();
@@ -496,7 +496,7 @@ describe("user settings routed editors", () => {
     const name = await screen.findByRole("textbox", { name: /^Token name/ });
     fireEvent.change(name, { target: { value: "ci-token" } });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Discard" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Leave without saving" }));
 
     expect(screen.getByTestId("location")).toHaveTextContent("/user/settings?section=tokens");
   });

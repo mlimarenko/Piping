@@ -11,14 +11,14 @@ use crate::api::access_control_helpers::build_policy_evaluation_service;
 use crate::api::middleware::{error::handle_app_error, request_id::RequestId};
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
-use crate::api::rest::routes::sync_jobs::load_readable_job_source;
+use crate::api::rest::routes::sources::{load_readable_source, readable_source_ids};
 use crate::api::sync_helpers::build_pull_schedule_service;
 use crate::app::AppState;
-use crate::contexts::sync::domain::MappingRef;
-use crate::contexts::sync::infrastructure::persistence::{PullOccurrence, PullSchedule};
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_sync::domain::MappingRef;
+use piping_sync::infrastructure::persistence::{PullOccurrence, PullSchedule};
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -163,9 +163,13 @@ pub async fn list(
     if !(1..=500).contains(&limit) || !(0..=100_000).contains(&offset) {
         return handle_app_error(AppError::Validation("Invalid schedule pagination".into()));
     }
+    let readable_sources = match readable_source_ids(&state, &request).await {
+        Ok(ids) => ids,
+        Err(error) => return handle_app_error(error),
+    };
     match build_pull_schedule_service(&state)
         .schedules
-        .list(limit, offset)
+        .list(limit, offset, &readable_sources)
         .await
     {
         Ok(schedules) => Json(
@@ -202,7 +206,7 @@ pub async fn get(
         Ok(None) => return handle_app_error(AppError::NotFound("Schedule not found".into())),
         Err(error) => return handle_app_error(error),
     };
-    if let Err(error) = load_readable_job_source(&state, &request, schedule.provider_id).await {
+    if let Err(error) = load_readable_source(&state, &request, schedule.provider_id).await {
         return handle_app_error(error);
     }
     match service.schedules.occurrences(id, 100).await {

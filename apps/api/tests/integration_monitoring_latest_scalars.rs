@@ -1,9 +1,7 @@
 mod common;
 
 use chrono::{Duration, Utc};
-use piping_monitoring::application::latest_scalar::{
-    LatestScalar, ScalarKey, generation, write,
-};
+use piping_monitoring::application::latest_scalar::{LatestScalar, ScalarKey, generation, write};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -18,7 +16,7 @@ async fn visible_count(pool: &PgPool, host: Uuid) -> Result<i64, sqlx::Error> {
 #[ignore = "requires PostgreSQL with the application migrations"]
 async fn projection_vm_replacement_and_delete_do_not_touch_device() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let (device, _) = common::seed_device(&pool, "scalar-vm-device").await?;
     let vm = Uuid::now_v7();
     let source = Uuid::now_v7();
@@ -93,7 +91,7 @@ async fn projection_vm_replacement_and_delete_do_not_touch_device() -> TestResul
 #[ignore = "requires PostgreSQL with the application migrations"]
 async fn projection_replaces_successes_expires_and_cannot_revive_after_revoke() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let (host, _) = common::seed_device(&pool, "scalar").await?;
     let source = Uuid::now_v7();
     let first = Uuid::now_v7();

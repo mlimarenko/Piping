@@ -4,7 +4,10 @@ import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 
 import { isPipingDesktopShell, openExternalUrl } from "@/app/desktop/runtime";
+import { IS_DEMO } from "@/demo/env";
 import { BUILD_VERSION_LABEL } from "@/shared/lib/build-version";
+
+const linkClass = "inline-flex min-h-[24px] items-center gap-1 whitespace-nowrap rounded-sm px-1 hover:text-foreground pointer-coarse:min-h-[44px]";
 
 const StatusBar = () => {
   const { t } = useTranslation();
@@ -30,35 +33,32 @@ const StatusBar = () => {
   }, []);
 
   return (
-    <footer className="min-h-7 flex items-center justify-center px-3 border-t border-border/30 bg-muted/30 text-xs text-muted-foreground shrink-0 select-none gap-3">
+    <footer className="flex min-h-7 shrink-0 flex-wrap items-center justify-center gap-x-1.5 border-t border-border/30 bg-muted/30 px-3 text-xs text-muted-foreground sm:gap-x-2">
       <a
         href="https://piping.space"
         target="_blank"
         rel="noopener noreferrer"
         onClick={(event) => handleExternalLinkClick("https://piping.space", event)}
-        className="inline-flex min-h-6 items-center -my-1 px-1 py-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors"
+        className={linkClass}
       >
         {t("footer.copyright", { year: new Date().getFullYear() })}
       </a>
-      <span className="text-border/50">·</span>
-      <span>{BUILD_VERSION_LABEL}</span>
-      <span className="text-border/50">·</span>
+      <span className="max-w-full [overflow-wrap:anywhere]">{IS_DEMO ? t("footer.demo") : BUILD_VERSION_LABEL}</span>
       <a
         href="https://github.com/mlimarenko/piping"
         target="_blank"
         rel="noopener noreferrer"
         onClick={(event) => handleExternalLinkClick("https://github.com/mlimarenko/piping", event)}
-        className="inline-flex min-h-6 items-center gap-1 -my-1 px-1 py-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors"
+        className={linkClass}
       >
-        <GitBranch className="h-3 w-3" />
+        <GitBranch className="h-3 w-3" aria-hidden="true" />
         <span>{t("footer.github")}</span>
       </a>
-      <span className="text-border/50">·</span>
       <Link
         to="/api-docs"
-        className="inline-flex min-h-6 items-center gap-1 -my-1 px-1 py-1 rounded-sm hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring transition-colors"
+        className={linkClass}
       >
-        <BookText className="h-3 w-3" />
+        <BookText className="h-3 w-3" aria-hidden="true" />
         <span>{t("footer.apiDocs")}</span>
       </Link>
     </footer>

@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
-use crate::contexts::sync::domain::Operator;
 use piping_inventory_domain::errors::AppError;
+use piping_sync::domain::Operator;
 
 use super::SyncOperatorResponse;
 
@@ -68,7 +68,7 @@ fn operator_args_schema(name: &str) -> Value {
         "lookup" => json!({ "required": ["key_field", "table"] }),
         "template" => json!({ "required": ["pattern", "vars"] }),
         "dereference" => json!({ "required": ["fk_field", "target_attr"] }),
-        "date_format" => json!({ "required": ["field", "format"] }),
+        "date_format" => json!({ "required": ["field", "fmt_in", "fmt_out"] }),
         "tags_merge" => json!({ "required": ["field_a", "field_b"] }),
         _ => json!({}),
     }

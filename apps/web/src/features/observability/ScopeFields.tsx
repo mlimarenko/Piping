@@ -6,7 +6,6 @@ import { searchConnectionTargets } from "@/features/connections/api";
 import { listResourcesForTable } from "@/features/inventory/api";
 import { inventoryRelationKey, useInventoryRelations } from "@/features/inventory/relationLabels";
 import { inventoryResourceOption } from "@/features/inventory/resourceOptions";
-import { Input } from "@/shared/ui-primitives/input";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
@@ -271,7 +270,7 @@ const ScopeFields = <TScope extends string = MonitoringScopeType>({
   };
 
   return (
-    <FormGrid className="gap-4 sm:grid-cols-2">
+    <FormGrid className="grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-4">
       <FormSelect
         disabled={disabled}
         value={scopeType}
@@ -286,18 +285,12 @@ const ScopeFields = <TScope extends string = MonitoringScopeType>({
           label: labelFor(scope),
         }))}
       />
-      <FormField
+      {scopeType !== "global" && <FormField
         htmlFor={targetId}
         label={t("observability.scope.targetLabel", { defaultValue: "Target" })}
-        required={scopeType !== "global"}
+        required
       >
-        {scopeType === "global" ? (
-          <Input
-            id={targetId}
-            value={t("observability.scope.appliesAll", { defaultValue: "Applies everywhere" })}
-            disabled
-          />
-        ) : scopeType === "connection_target" ? (
+        {scopeType === "connection_target" ? (
           <ConnectionTargetScopePicker id={targetId} value={scopeId} selectedLabel={entities.resolveName("connection_target", scopeId)} onChange={onScopeIdChange} disabled={disabled} />
         ) : scopeType === "ip_address" ? (
           <IpAddressScopePicker id={targetId} value={scopeId} fallbackLabel={entities.resolveName("ip_address", scopeId)} onChange={onScopeIdChange} disabled={disabled} />
@@ -315,7 +308,7 @@ const ScopeFields = <TScope extends string = MonitoringScopeType>({
             items={options.map((option) => ({ id: option.id, label: option.name }))}
           />
         )}
-      </FormField>
+      </FormField>}
     </FormGrid>
   );
 };

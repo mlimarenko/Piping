@@ -1,10 +1,9 @@
 import { useCallback, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Plus, Pencil, Trash2, Globe, AlertCircle, Info, ServerCog } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Pencil, Trash2, Globe, AlertCircle } from "lucide-react";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
-import { listResources } from "@/features/inventory/api";
 import { notify } from "@/shared/lib/notifications";
 import DataTable, {
   type Column,
@@ -18,14 +17,14 @@ import EntityRef from "@/shared/ui-shared/EntityRef";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import {
   sanitizeDataTableColumnFilters,
   sanitizeDataTableSortState,
   updateDataTableColumnFilters,
   mapDataTableSortKey,
 } from "@/shared/ui-shared/tableState";
-import { Button } from "@/shared/ui-primitives/button";
-import { Input } from "@/shared/ui-primitives/input";
 import {
   CONNCONF_SCOPE_TYPES,
   createAssignment,
@@ -35,7 +34,7 @@ import {
   type ConnConfAssignment,
   type ConnConfScopeType,
 } from "./api";
-import { SCOPE_ENTITY, SCOPE_I18N_KEY } from "./scopeCatalog";
+import { SCOPE_I18N_KEY, TARGETABLE_SCOPES, useAssignmentTargets } from "./scopeCatalog";
 import AssignmentDialog from "./AssignmentDialog";
 import AssignToTargetsDialog from "./AssignToTargetsDialog";
 import {
@@ -68,6 +67,8 @@ const AssignmentsPanel = ({
   const [dialogTarget, setDialogTarget] = useState<ConnConfAssignment | null>(null);
   const actionTriggers = useRef(new Map<string, HTMLButtonElement>());
   const editInvoker = useRef<HTMLButtonElement | null>(null);
+  const createInvoker = useRef<HTMLButtonElement>(null);
+  const bulkInvoker = useRef<HTMLButtonElement>(null);
   const weightReadOnlyHintId = useId();
   const [sortState, setSortState] = useState<DataTableSortState | null>(null);
   const [columnFilters, setColumnFilters] = useState<Record<string, string[]>>({});
@@ -131,25 +132,7 @@ const AssignmentsPanel = ({
     setColumnFilters({});
   }
 
-  // Eagerly load every scope entity so scope_id → name resolves in the list.
-  const targetableScopes = CONNCONF_SCOPE_TYPES.filter((s) => s !== "global");
-  const targetQueries = useQueries({
-    queries: targetableScopes.map((scope) => ({
-      queryKey: ["inventory", "connconf-scope", SCOPE_ENTITY[scope]],
-      queryFn: () => listResources(SCOPE_ENTITY[scope], { limit: 1000, offset: 0 }),
-      staleTime: 60_000,
-    })),
-  });
-  const optionsByScope = useMemo(() => {
-    const map = {} as Record<Exclude<ConnConfScopeType, "global">, { id: string; name: string }[]>;
-    targetableScopes.forEach((scope, index) => {
-      map[scope] = (targetQueries[index]?.data?.items ?? []).map((r) => ({
-        id: r.id,
-        name: r.name,
-      }));
-    });
-    return map;
-  }, [targetableScopes, targetQueries]);
+  const optionsByScope = useAssignmentTargets();
 
   const scopeResolved = useCallback(
     (
@@ -168,13 +151,13 @@ const AssignmentsPanel = ({
   );
   const scopeFilterOptions = useMemo<DataTableFilterOption[]>(
     () =>
-      targetableScopes.flatMap((scope) =>
+      TARGETABLE_SCOPES.flatMap((scope) =>
         (optionsByScope[scope] ?? []).map((option) => ({
           value: option.id,
           label: `${t(`connectionConfig.scope.${SCOPE_I18N_KEY[scope]}`)} · ${option.name}`,
         })),
       ),
-    [optionsByScope, t, targetableScopes],
+    [optionsByScope, t],
   );
   const filterOptionsByKey = useMemo<Record<string, DataTableFilterOption[]>>(
     () => ({
@@ -336,7 +319,7 @@ const AssignmentsPanel = ({
               </DropdownMenuItem>
             )}
             {canDelete && (
-              <DropdownMenuItem variant="destructive" onSelect={() => removeMutation.mutate(assignment.id)}>
+              <DropdownMenuItem data-variant="destructive" onSelect={() => removeMutation.mutate(assignment.id)}>
                 <Trash2 aria-hidden="true" />{t("connectionConfig.assignments.remove")}
               </DropdownMenuItem>
             )}
@@ -350,6 +333,19 @@ const AssignmentsPanel = ({
   const hasActiveFilters = Object.keys(sanitizedColumnFilters).length > 0;
   const isEmpty = !assignmentsQuery.isPending && !assignmentsQuery.isError && assignments.length === 0;
   const showGuidedEmpty = isEmpty && !hasActiveFilters;
+  const actions = canCreate && (
+    <div className="flex flex-wrap items-center gap-2 max-md:[&>button]:w-full">
+      <Button ref={createInvoker} variant="outline" size="sm" onClick={openCreate}>
+        {t(showGuidedEmpty ? "connectionConfig.assignments.pickScopeToggle" : "connectionConfig.assignments.addToggle")}
+      </Button>
+      <Button ref={bulkInvoker} variant="outline" size="sm" onClick={() => setBulkDialogOpen(true)}>
+        {t("connectionConfig.bulkAssign.open")}
+      </Button>
+      <Button size="sm" variant="outline" disabled={applyGlobalMutation.isPending} onClick={() => applyGlobalMutation.mutate()}>
+        {t("connectionConfig.assignments.applyGlobally")}
+      </Button>
+    </div>
+  );
 
   return (
     <section aria-label={t("connectionConfig.assignments.title")} className="grid min-w-0 gap-4">
@@ -357,61 +353,13 @@ const AssignmentsPanel = ({
       {!canUpdate && <p id={weightReadOnlyHintId} className="text-xs text-muted-foreground">{t("connectionConfig.assignments.weightReadOnly")}</p>}
 
       <div className="flex flex-col gap-4">
-        {/* EMPTY STATE — guided primary path. The record does nothing yet, so
-            lead the user: one-click global, or open the assignment dialog. */}
         {showGuidedEmpty && (
-          <div className="rounded-lg border border-primary/30 bg-primary/5 px-3 py-3">
-            <div className="flex items-start gap-2">
-              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium text-foreground">
-                  {t("connectionConfig.assignments.notAppliedTitle")}
-                </p>
-                  <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
-                    {t("connectionConfig.assignments.notAppliedHint")}
-                  </p>
-                <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                  {canCreate && (
-                    <Button
-                      size="sm"
-                      className="h-9 gap-1 text-xs"
-                      disabled={applyGlobalMutation.isPending}
-                      onClick={() => applyGlobalMutation.mutate()}
-                    >
-                      <Globe className="h-3 w-3" />
-                      {t("connectionConfig.assignments.applyGlobally")}
-                    </Button>
-                  )}
-                  {canCreate && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-9 gap-1 text-xs"
-                      onClick={() => setBulkDialogOpen(true)}
-                    >
-                      <ServerCog className="h-3 w-3" />
-                      {t("connectionConfig.bulkAssign.open")}
-                    </Button>
-                  )}
-                  {canCreate && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-9 gap-1 text-xs"
-                      onClick={openCreate}
-                    >
-                      <Plus className="h-3 w-3" />
-                      {t("connectionConfig.assignments.pickScopeToggle")}
-                    </Button>
-                  )}
-                </div>
-              </div>
-            </div>
+          <div className="space-y-3">
+            <p className="text-sm font-medium">{t("connectionConfig.assignments.notAppliedTitle")}</p>
+            {actions}
           </div>
         )}
 
-        {/* NON-EMPTY STATE — the existing bindings are the focus; adding opens
-            a dedicated modal. */}
         {!assignmentsQuery.isError && (!showGuidedEmpty || assignmentsQuery.isPending) && (
           <>
             <DataTable
@@ -426,7 +374,8 @@ const AssignmentsPanel = ({
                 setColumnFilters((prev) => updateDataTableColumnFilters(prev, key, values));
               }}
               loading={assignmentsQuery.isPending}
-              error={assignmentsQuery.isError ? t("connectionConfig.assignments.loadError") : undefined}
+              error={assignmentsQuery.isError}
+              errorDescription={t("connectionConfig.assignments.loadError")}
               onRetry={() => assignmentsQuery.refetch()}
               toolbar={
                 <div
@@ -437,41 +386,7 @@ const AssignmentsPanel = ({
                   >
                     {t("connectionConfig.assignments.currentHeading")}
                   </p>
-                  <div className="flex flex-wrap items-center justify-end gap-2">
-                    {canCreate && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-1 text-xs"
-                        disabled={applyGlobalMutation.isPending}
-                        onClick={() => applyGlobalMutation.mutate()}
-                      >
-                        <Globe className="h-3 w-3" />
-                        {t("connectionConfig.assignments.applyGlobally")}
-                      </Button>
-                    )}
-                    {canCreate && (
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="h-8 gap-1 text-xs"
-                        onClick={() => setBulkDialogOpen(true)}
-                      >
-                        <ServerCog className="h-3 w-3" />
-                        {t("connectionConfig.bulkAssign.open")}
-                      </Button>
-                    )}
-                    {canCreate && (
-                      <Button
-                        size="sm"
-                        className="h-8 gap-1 text-xs"
-                        onClick={openCreate}
-                      >
-                        <Plus className="h-3 w-3" />
-                        {t("connectionConfig.assignments.addToggle")}
-                      </Button>
-                    )}
-                  </div>
+                  {actions}
                 </div>
               }
               emptyState={
@@ -492,12 +407,12 @@ const AssignmentsPanel = ({
 
       <AssignmentDialog
         open={dialogOpen}
-        onOpenChange={(open) => {
-          setDialogOpen(open);
-          if (!open && dialogTarget) {
-            const trigger = editInvoker.current;
-            requestAnimationFrame(() => trigger?.focus());
-          }
+        onOpenChange={setDialogOpen}
+        onCloseAutoFocus={event => {
+          const trigger = dialogTarget && editInvoker.current?.isConnected ? editInvoker.current : createInvoker.current;
+          if (!trigger) return;
+          event.preventDefault();
+          trigger.focus();
         }}
         recordId={recordId}
         assignment={dialogTarget}
@@ -505,6 +420,11 @@ const AssignmentsPanel = ({
       <AssignToTargetsDialog
         open={bulkDialogOpen}
         onOpenChange={setBulkDialogOpen}
+        onCloseAutoFocus={event => {
+          if (!bulkInvoker.current) return;
+          event.preventDefault();
+          bulkInvoker.current.focus();
+        }}
         recordId={recordId}
       />
     </section>

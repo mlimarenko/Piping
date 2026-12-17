@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
+import { AllPermissions } from "@/test/permissions";
 import { useHostNetworkInterfaces } from "./inspectorData";
 import type * as InventoryApi from "@/features/inventory/api";
 
@@ -24,13 +25,13 @@ it.each(["device", "virtual_machine"] as const)("gates and aborts selected %s ne
   calls.interfaces.mockImplementation(() => new Promise(() => {}));
   calls.addresses.mockImplementation(() => new Promise(() => {}));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const view = render(<QueryClientProvider client={client}><Network id="A" enabled={false} kind={kind} /></QueryClientProvider>);
+  const view = render(<AllPermissions><QueryClientProvider client={client}><Network id="A" enabled={false} kind={kind} /></QueryClientProvider></AllPermissions>);
   expect(calls.interfaces).not.toHaveBeenCalled();
   expect(calls.addresses).not.toHaveBeenCalled();
-  view.rerender(<QueryClientProvider client={client}><Network id="A" enabled kind={kind} /></QueryClientProvider>);
+  view.rerender(<AllPermissions><QueryClientProvider client={client}><Network id="A" enabled kind={kind} /></QueryClientProvider></AllPermissions>);
   await waitFor(() => expect(calls.interfaces).toHaveBeenCalledTimes(1));
   const interfaceSignal = calls.interfaces.mock.calls[0]![1] as AbortSignal;
   const addressSignal = calls.addresses.mock.calls[0]![1] as AbortSignal;
-  view.rerender(<QueryClientProvider client={client}><Network id="B" enabled kind={kind} /></QueryClientProvider>);
+  view.rerender(<AllPermissions><QueryClientProvider client={client}><Network id="B" enabled kind={kind} /></QueryClientProvider></AllPermissions>);
   await waitFor(() => expect(interfaceSignal.aborted && addressSignal.aborted).toBe(true));
 });

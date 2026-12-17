@@ -1,21 +1,22 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Eye, Plus, Trash2 } from "lucide-react";
 
 import { useApiMutation } from "@/shared/api/hooks";
-import type { ApiError } from "@/shared/api/client";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormSection from "@/shared/ui-shared/FormSection";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import PageState from "@/shared/ui-shared/PageState";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
 import {
   createStaticTargetGroup,
   getStaticTargetGroup,
@@ -47,6 +48,44 @@ function slugify(value: string): string {
     .trim()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
+}
+
+function saveFailureKey(status: number, hasFieldErrors: boolean) {
+  if (status === 403) return "observability.externalTargets.saveDenied";
+  if (status === 404) return "observability.externalTargets.notFound";
+  if (status === 409) return "observability.externalTargets.conflict";
+  if (!hasFieldErrors && (status === 400 || status === 422)) return "observability.externalTargets.checkSettings";
+  return "observability.workflow.saveFailed";
+}
+
+function targetFieldErrors(fields: Record<string, string>, submitted: StaticTargetGroupRequest, t: TFunction) {
+  const errors: Record<string, string> = {};
+  for (const [field, reason] of Object.entries(fields)) {
+    if (field === "targets.labels" || field === "labels") {
+      // The API identifies a rejected label by key, not by row number.
+      const sets = field === "targets.labels" ? submitted.targets : [submitted];
+      const key = typeof reason === "string" && reason.match(/^label `([A-Za-z_][A-Za-z0-9_]*)`/)?.[1];
+      const index = key ? sets.findIndex(item => item.labels && Object.hasOwn(item.labels, key)) : -1;
+      if (key && index >= 0) {
+        errors[field === "labels" ? field : `targets.${index}.labels`] = t("observability.externalTargets.labelRejected", { key });
+      } else {
+        errors[field === "labels" ? field : "targets"] = t("observability.externalTargets.checkLabels");
+      }
+    } else if (field === "targets") {
+      const index = submitted.targets.findIndex(item =>
+        typeof reason === "string" && reason.includes(`\`${item.address}\``));
+      errors[index >= 0 ? `targets.${index}.address` : field] = t("observability.externalTargets.checkAddresses");
+    } else if (field === "name" || field === "job") {
+      errors[field] = t("observability.externalTargets.tooLong", { limit: field === "name" ? 255 : 128 });
+    } else if (field === "slug") {
+      errors.slug = t("observability.externalTargets.slugRequired");
+    } else if (field === "default_port") {
+      errors.default_port = t("observability.externalTargets.defaultPortInvalid");
+    } else if (field === "exporter_id") {
+      errors.exporter_id = t("observability.externalTargets.exporterRequired");
+    }
+  }
+  return errors;
 }
 
 interface TargetDraft {
@@ -139,9 +178,18 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
     detail ? draftFromDetail(detail) : EMPTY_DRAFT,
   );
   const [draft, setDraft] = useState<DraftState>(baseline);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [validation, setValidation] = useState<Record<string, string>>({});
+  const form = useRef<HTMLFieldSetElement>(null);
+  const addButton = useRef<HTMLButtonElement>(null);
+  const previewButton = useRef<HTMLButtonElement>(null);
+  const focusRow = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    if (focusRow.current === null) return;
+    const address = form.current?.querySelector<HTMLInputElement>(`#external-target-address-${focusRow.current}`);
+    focusRow.current = null;
+    (address ?? addButton.current)?.focus();
+  }, [draft.targets]);
 
   const effectiveSlug = draft.slugTouched ? draft.slug : slugify(draft.name);
   const back = () => {
@@ -156,8 +204,8 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
   const edit = (mutator: (prev: DraftState) => DraftState) => {
     if (mutation.isPending) return;
     preview.reset();
-    if (previewError) setPreviewError(null);
-    if (saveError) setSaveError(null);
+    if (mutation.isError) mutation.reset();
+    if (Object.keys(validation).length) setValidation({});
     setDraft(mutator);
   };
 
@@ -210,45 +258,54 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
       );
       void navigate(observabilityRecordHref(base, saved.group.id));
     },
-    onError: (err: ApiError) => {
-      // The backend answers validation failures with `details.fields`; keep the
-      // message and the per-field text so the operator sees what to fix without
-      // losing the draft.
-      setSaveError(err.message);
-      if (err.fields) {
-        setFieldErrors((current) => ({ ...current, ...err.fields }));
-      }
-    },
   });
 
   const preview = useApiMutation<StaticTargetGroupPreviewResponse, StaticTargetGroupRequest>({
     mutationFn: (body) => previewStaticTargetGroup(body),
-    onError: (err: ApiError) => setPreviewError(err.message),
   });
+
+  const saving = mutation.isPending;
+  const failure = mutation.error ?? preview.error;
+  const submitted = mutation.error ? mutation.variables : preview.variables;
+  const fieldErrors = failure?.fields && submitted ? targetFieldErrors(failure.fields, submitted, t) : validation;
+  const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+  const errorSummary = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (saving || !errorSummary.current) return;
+    const invalid = form.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+    const target = invalid ?? (fieldErrors.targets && !draft.targets.length ? addButton.current : null);
+    (target ?? errorSummary.current).focus();
+  }, [failure, validation, fieldErrors.targets, saving, draft.targets.length]);
 
   type ParsedLabels =
     | { ok: true; labels: Record<string, unknown> | null }
-    | { ok: false };
+    | { ok: false; error: string };
 
   const parseLabels = (raw: string): ParsedLabels => {
     const trimmed = raw.trim();
     if (!trimmed) return { ok: true, labels: null };
+    const error = t("observability.sd.labelsInvalid");
     try {
       const parsed: unknown = JSON.parse(trimmed);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return { ok: false };
+        return { ok: false, error };
+      }
+      for (const [key, value] of Object.entries(parsed)) {
+        if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(key)) {
+          return { ok: false, error: t("observability.externalTargets.labelNameInvalid", { key }) };
+        }
+        if (typeof value !== "string") {
+          return { ok: false, error: t("observability.externalTargets.labelValueInvalid", { key }) };
+        }
       }
       return { ok: true, labels: parsed as Record<string, unknown> };
     } catch {
-      return { ok: false };
+      return { ok: false, error };
     }
   };
 
   const buildBody = (): StaticTargetGroupRequest | null => {
     const errors: Record<string, string> = {};
-    const labelsInvalid = t("observability.sd.labelsInvalid", {
-      defaultValue: "Labels must be a JSON object.",
-    });
     const name = draft.name.trim();
     if (!name) {
       errors.name = t("observability.externalTargets.nameRequired", {
@@ -279,21 +336,21 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
     }
 
     const groupLabels = parseLabels(draft.labels);
-    if (!groupLabels.ok) errors.labels = labelsInvalid;
+    if (!groupLabels.ok) errors.labels = groupLabels.error;
 
     const targets: StaticTargetRequest[] = [];
     const seen = new Set<string>();
     draft.targets.forEach((target, index) => {
       const address = target.address.trim();
       if (!address) {
-        errors.targets ??= t("observability.externalTargets.addressRequired", {
+        errors[`targets.${index}.address`] = t("observability.externalTargets.addressRequired", {
           defaultValue: "Every target needs an address.",
         });
         return;
       }
       const identity = address.toLocaleLowerCase();
       if (seen.has(identity)) {
-        errors.targets = t("observability.externalTargets.duplicateAddress", {
+        errors[`targets.${index}.address`] = t("observability.externalTargets.duplicateAddress", {
           address,
           defaultValue:
             "Duplicate address `{{address}}` in this group. Each target must be listed once.",
@@ -303,7 +360,7 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
       seen.add(identity);
       const targetLabels = parseLabels(target.labels);
       if (!targetLabels.ok) {
-        errors[`targets.${index}.labels`] = labelsInvalid;
+        errors[`targets.${index}.labels`] = targetLabels.error;
         return;
       }
       targets.push({
@@ -318,10 +375,8 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
       });
     }
 
-    setFieldErrors(errors);
+    setValidation(errors);
     if (Object.keys(errors).length > 0) return null;
-    setSaveError(null);
-    setPreviewError(null);
     return {
       name,
       slug: effectiveSlug,
@@ -340,9 +395,9 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
 
   const submit = () => {
     if (!canSubmit) return;
-    setSaveError(null);
     const body = buildBody();
     if (!body) return;
+    preview.reset();
     mutation.mutate(body);
   };
 
@@ -350,6 +405,7 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
     if (mutation.isPending || preview.isPending) return;
     const body = buildBody();
     if (!body) return;
+    if (mutation.isError) mutation.reset();
     preview.mutate(body);
   };
 
@@ -362,13 +418,16 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
     !mutation.isPending;
 
   const addTarget = () => {
-    edit((prev) => ({ ...prev, targets: [...prev.targets, newTarget()] }));
+    focusRow.current = draft.targets.length;
+    const target = newTarget();
+    edit((prev) => ({ ...prev, targets: [...prev.targets, target] }));
   };
 
-  const removeTarget = (key: string) => {
+  const removeTarget = (index: number) => {
+    focusRow.current = Math.min(index, draft.targets.length - 2);
     edit((prev) => ({
       ...prev,
-      targets: prev.targets.filter((target) => target.key !== key),
+      targets: prev.targets.filter((_, position) => position !== index),
     }));
   };
 
@@ -381,28 +440,17 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
     }));
   };
 
-  const saving = mutation.isPending;
-  const errorBanner = saveError || Object.keys(fieldErrors).length > 0
+  const errorBanner = mutation.isError || hasFieldErrors
     ? (
         <div
+          ref={errorSummary}
+          tabIndex={-1}
           role="alert"
-          className="grid gap-1 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          className="text-sm font-medium text-status-negative [overflow-wrap:anywhere]"
         >
-          <span className="font-medium">
-            {saveError
-              ? t("observability.workflow.saveFailed", {
-                  defaultValue: "Could not save. Your draft is retained. Try again.",
-                })
-              : t("observability.externalTargets.validationFailed", {
-                  defaultValue: "Fix the highlighted fields. Your draft is retained.",
-                })}
-          </span>
-          {saveError && <span className="break-words text-xs">{saveError}</span>}
-          {Object.entries(fieldErrors).map(([field, message]) => (
-            <span key={field} className="break-words text-xs">
-              {field}: {message}
-            </span>
-          ))}
+          {fieldErrors.targets ?? t(mutation.isError
+            ? saveFailureKey(mutation.error.status, hasFieldErrors)
+            : "observability.externalTargets.validationFailed")}
         </div>
       )
     : undefined;
@@ -436,7 +484,7 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
       dirtyMessage={t("editor.unsavedChanges")}
       error={errorBanner}
     >
-      <fieldset disabled={saving} className="grid min-w-0 gap-4">
+      <fieldset ref={form} disabled={saving} className="grid min-w-0 gap-4 [overflow-wrap:anywhere]">
         <div className="grid gap-4 sm:grid-cols-2">
           <FormField
             htmlFor="external-target-name"
@@ -477,6 +525,8 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
 
         <FormSelect
           id="external-target-exporter"
+          error={fieldErrors.exporter_id}
+          placeholder={t("select")}
           label={t("observability.sd.exporter", { defaultValue: "Exporter" })}
           required
           value={draft.exporterId}
@@ -489,11 +539,6 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
           })}
           className="grid gap-1.5"
         />
-        {fieldErrors.exporter_id && (
-          <p role="alert" className="text-xs text-status-negative">
-            {fieldErrors.exporter_id}
-          </p>
-        )}
 
         <div className="grid gap-4 sm:grid-cols-2">
           <FormField
@@ -613,7 +658,7 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
           </FormField>
           <FormField
             htmlFor="external-target-labels"
-            label={t("observability.sd.labels", { defaultValue: "Labels (JSON object)" })}
+            label={t("observability.externalTargets.groupLabels")}
             error={fieldErrors.labels}
             className="sm:col-span-2"
           >
@@ -632,16 +677,14 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
 
         <FormSection
           title={t("observability.externalTargets.targets", { defaultValue: "Targets" })}
-          description={t("observability.externalTargets.targetsHint", {
-            defaultValue:
-              "Bare host or host:port — no scheme, path, credentials or query string. IPv6 literals are bracketed.",
-          })}
+          description={t("observability.externalTargets.targetsHint")}
           action={
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="gap-1.5"
+              ref={addButton}
               onClick={addTarget}
               disabled={saving}
             >
@@ -652,14 +695,17 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
           contentClassName="grid gap-3"
         >
           {draft.targets.map((target, index) => (
-            <div
+            <fieldset
               key={target.key}
               data-testid="external-target-row"
-              className="grid gap-2 rounded-md border border-border p-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end"
+              aria-label={t("observability.externalTargets.targetNumber", { number: index + 1 })}
+              className="grid min-w-0 grid-cols-1 gap-2 rounded-md border border-border p-[min(0.75rem,12px)] @[40rem]:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] @[40rem]:items-end"
             >
               <FormField
                 htmlFor={`external-target-address-${index}`}
                 label={t("observability.externalTargets.address", { defaultValue: "Address" })}
+                required
+                error={fieldErrors[`targets.${index}.address`]}
                 className="grid gap-1.5"
               >
                 <FormFieldControl>
@@ -668,7 +714,7 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
                     className="text-sm font-mono"
                     value={target.address}
                     onChange={(event) => updateTarget(target.key, "address", event.target.value)}
-                    placeholder="10.0.0.10:9100"
+                    placeholder="db:9100"
                   />
                 </FormFieldControl>
               </FormField>
@@ -686,18 +732,13 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
                     className="text-sm font-mono"
                     value={target.labels}
                     onChange={(event) => updateTarget(target.key, "labels", event.target.value)}
-                    placeholder={'{"cluster":"eu-west"}'}
+                    placeholder={'{"dc":"eu"}'}
                   />
                 </FormFieldControl>
               </FormField>
-              <div className="flex items-center justify-between gap-2 sm:pb-2">
-                <label className="flex items-center gap-2 text-xs font-medium">
-                  <span>{t("enabled", { defaultValue: "Enabled" })}</span>
-                  <Switch
-                    checked={target.enabled}
-                    onCheckedChange={(value) => updateTarget(target.key, "enabled", value)}
-                  />
-                </label>
+              <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                <SwitchRow label={t("enabled")} checked={target.enabled}
+                  onCheckedChange={value => updateTarget(target.key, "enabled", value)} />
                 <Button
                   type="button"
                   variant="ghost"
@@ -705,61 +746,43 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
                   aria-label={t("observability.externalTargets.removeTarget", {
                     defaultValue: "Remove target",
                   })}
-                  onClick={() => removeTarget(target.key)}
+                  onClick={() => removeTarget(index)}
                 >
                   <Trash2 className="size-4" />
                 </Button>
               </div>
-            </div>
+            </fieldset>
           ))}
-          {fieldErrors.targets && (
-            <p role="alert" className="text-xs text-status-negative">
-              {fieldErrors.targets}
-            </p>
-          )}
         </FormSection>
 
-        <label className="flex items-center justify-between gap-4 py-2">
-          <span className="text-sm font-medium">
-            {t("observability.sd.enabled", { defaultValue: "Enabled" })}
-          </span>
-          <Switch checked={draft.enabled} onCheckedChange={(value) => set("enabled", value)} />
-        </label>
+        <SwitchRow label={t("observability.externalTargets.groupEnabled")} checked={draft.enabled} onCheckedChange={value => set("enabled", value)} />
 
         <FormSection
-          title={t("observability.externalTargets.previewTitle", {
-            defaultValue: "Preview rendered targets",
-          })}
-          description={t("observability.externalTargets.previewHint", {
-            defaultValue:
-              "Validates the draft and shows exactly what service discovery would emit. Nothing is saved.",
-          })}
+          title={t("observability.externalTargets.previewTitle")}
+          description={t("observability.externalTargets.previewHint")}
           action={
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="gap-1.5"
+              ref={previewButton}
               onClick={runPreview}
-              disabled={saving || preview.isPending}
+              disabled={saving}
+              aria-disabled={preview.isPending}
+              aria-busy={preview.isPending}
             >
               <Eye className="size-4" />
               {t("observability.externalTargets.preview", { defaultValue: "Preview" })}
             </Button>
           }
-          contentClassName="grid gap-3"
+          contentClassName="grid min-w-0 gap-3 empty:hidden"
         >
-          {previewError && (
-            <p role="alert" className="text-xs text-status-negative">
-              {t("observability.externalTargets.previewFailed", {
-                defaultValue: "Preview failed",
-              })}
-              : {previewError}
-            </p>
-          )}
-          {preview.data ? (
+          {preview.isPending && <p role="status" className="text-sm">{t("loading")}</p>}
+          {preview.isError && !hasFieldErrors && <SubmissionAlert trigger={previewButton}>{t("observability.externalTargets.previewFailed")}</SubmissionAlert>}
+          {preview.data && (
             <>
-              <p className="text-xs text-muted-foreground">
+              <p role="status" className="text-xs text-muted-foreground">
                 {t("observability.targetsCount", {
                   count: preview.data.targets_count,
                   defaultValue: `${preview.data.targets_count} targets`,
@@ -780,14 +803,6 @@ const ExternalTargetForm = ({ detail, exporters }: ExternalTargetFormProps) => {
                 </div>
               )}
             </>
-          ) : (
-            !previewError && (
-              <p className="text-xs text-muted-foreground">
-                {t("observability.externalTargets.previewIdle", {
-                  defaultValue: "Run the preview to check the emitted labels and targets.",
-                })}
-              </p>
-            )
           )}
         </FormSection>
       </fieldset>

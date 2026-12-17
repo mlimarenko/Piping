@@ -12,6 +12,7 @@ export const surfaceAccess = {
   automationSecrets: requiresCapability("READ", "SECRET_VARIABLE"),
   // Playbooks workspaces. The sidebar resolves the first readable one, so each
   // setup surface keeps its own gate instead of one aggregate predicate.
+  playbookCatalog: requiresCapability("READ", "PLAYBOOK_PROJECT"),
   playbookProjects: requiresCapability("READ", "PLAYBOOK_PROJECT", "entry"),
   playbookJobTemplates: requiresCapability("READ", "PLAYBOOK_JOB_TEMPLATE", "entry"),
   playbookExecutionEnvironments: requiresCapability("READ", "PLAYBOOK_EXECUTION_ENVIRONMENT", "entry"),
@@ -19,7 +20,6 @@ export const surfaceAccess = {
   playbookTargetSets: requiresCapability("READ", "PLAYBOOK_TARGET_SET", "entry"),
   playbookAssignments: requiresCapability("READ", "PLAYBOOK_ASSIGNMENT", "entry"),
   playbookSchedules: requiresCapability("READ", "PLAYBOOK_SCHEDULE", "entry"),
-  playbookServicePrincipals: requiresCapability("READ", "SERVICE_PRINCIPAL", "entry"),
   monitoring: requiresCapability("READ", "MONITORING", "entry"),
   accessRules: requiresCapability("READ", "POLICY", "entry"),
   directory: requiresAnyCapability([
@@ -38,6 +38,7 @@ export const surfaceAccess = {
   audit: requiresCapability("VIEW_AUDIT", "AUDIT_EVENT", "entry"),
   webhooks: requiresCapability("READ", "WEBHOOK", "entry"),
   proxyNodes: requiresCapability("READ", "PROXY_NODE", "entry"),
+  siteRunners: requiresCapability("READ", "SETTINGS", "entry"),
   instanceSettings: requiresCapability("READ", "SETTINGS", "entry"),
   backup: requiresAnyCapability([
     { action: "READ", resourceType: "BACKUP" },

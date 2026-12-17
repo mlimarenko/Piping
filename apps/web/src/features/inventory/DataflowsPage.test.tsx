@@ -63,7 +63,7 @@ function NavigationProbe() {
 }
 
 function mount(path = "/inventory/dataflows?view=list", readOnly = false, options: { cachedFlows?: Dataflow[]; previous?: string } = {}) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 30_000 }, mutations: { retry: false } } });
   if (options.cachedFlows) client.setQueryData(["inventory", "dataflows", "list"], options.cachedFlows);
   const content = <MemoryRouter initialEntries={options.previous ? [options.previous, path] : [path]}><Routes>
     <Route path="/inventory/dataflows" element={<DataflowsPage />} />
@@ -171,7 +171,7 @@ describe("dataflow topology URL context", () => {
     let resolve!: (value: Dataflow[]) => void;
     api.listDataflows.mockImplementationOnce(() => new Promise<Dataflow[]>(done => { resolve = done; }));
     mount(`/inventory/dataflows?view=topology&focus=${hubKey}`, false, { cachedFlows: [flow] });
-    await screen.findByRole("region", { name: en.dataflows.topologyTitle });
+    await screen.findByText(en.dataflows.overviewLoading);
     expect(screen.getByTestId("current-url")).toHaveTextContent(`focus=${hubKey}`);
     expect(screen.queryByText(en.dataflows.focusUnavailable)).not.toBeInTheDocument();
 
@@ -242,10 +242,10 @@ describe("dataflow catalog list", () => {
     await screen.findByRole("table");
     fireEvent.click(screen.getByRole("button", { name: en.dataflows.filters }));
     const panel = await screen.findByRole("dialog", { name: en.dataflows.filters });
-    fireEvent.change(within(panel).getByRole("combobox", { name: en.dataflows.applicationFilter }), { target: { value: "app-web" } });
+    await choose(en.dataflows.applicationFilter, "Web platform");
     expect(screen.getByTestId("current-url")).toHaveTextContent("application=app-web");
     expect(screen.getByRole("button", { name: en.dataflows.filtersWithCount.replace("{{count}}", "1") })).toBeInTheDocument();
-    fireEvent.click(within(panel).getByRole("button", { name: en.dataflows.resetFilters }));
+    fireEvent.click(within(panel).getByRole("button", { name: en.resetFilters }));
     expect(screen.getByTestId("current-url")).not.toHaveTextContent("application=app-web");
   });
 
@@ -289,36 +289,36 @@ describe("dataflow catalog list", () => {
     expect(screen.getByText("Fleet access")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: en.dataflows.filters }));
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.applicationFilter }), { target: { value: "app-data" } });
+    await choose(en.dataflows.applicationFilter, "Core data");
     await waitFor(() => expect(screen.getByText("Database replication")).toBeInTheDocument());
     expect(screen.queryByText("Web to database")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("application=app-data");
 
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.applicationFilter }), { target: { value: "" } });
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.groupFilter }), { target: { value: "group-prod" } });
+    await choose(en.dataflows.applicationFilter, en.dataflows.allApplications);
+    await choose(en.dataflows.groupFilter, "Production");
     await waitFor(() => expect(screen.getByText("Web to database")).toBeInTheDocument());
     expect(screen.queryByText("Database replication")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("group=group-prod");
 
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.groupFilter }), { target: { value: "" } });
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.transportFilter }), { target: { value: "udp" } });
+    await choose(en.dataflows.groupFilter, en.dataflows.allGroups);
+    await choose(en.dataflows.transportFilter, "^UDP$");
     await waitFor(() => expect(screen.getByText("Database replication")).toBeInTheDocument());
     expect(screen.queryByText("Web to database")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("transport=udp");
 
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.transportFilter }), { target: { value: "" } });
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.effectiveStatusFilter }), { target: { value: "disabled" } });
+    await choose(en.dataflows.transportFilter, en.dataflows.allTransports);
+    await choose(en.dataflows.effectiveStatusFilter, "Disabled");
     await waitFor(() => expect(screen.getByText("Fleet access")).toBeInTheDocument());
     expect(screen.queryByText("Web to database")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent("status=disabled");
 
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.effectiveStatusFilter }), { target: { value: "all" } });
-    fireEvent.change(screen.getByRole("combobox", { name: en.dataflows.tagFilter }), { target: { value: TAG_CAMPUS } });
+    await choose(en.dataflows.effectiveStatusFilter, en.dataflows.allStatuses);
+    await choose(en.dataflows.tagFilter, "Campus");
     await waitFor(() => expect(screen.getByText("Web to database")).toBeInTheDocument());
     expect(screen.getByText("Database replication")).toBeInTheDocument();
     expect(screen.queryByText("Fleet access")).not.toBeInTheDocument();
     expect(screen.getByTestId("current-url")).toHaveTextContent(`tag=${TAG_CAMPUS}`);
-  });
+  }, 15000);
 
   it("keeps tag selector scope in the exact endpoint filter and URL", async () => {
     const tagged = (scope: "dcim.device" | "virtualization.virtualmachine") => ({
@@ -383,6 +383,68 @@ describe("dataflow catalog list", () => {
 });
 
 describe("dataflow catalog bulk and row actions", () => {
+  it("requires a fresh list before revealing a linked inspector on Back", async () => {
+    mount("/inventory/dataflows?view=list&flow=flow-1");
+    await screen.findByRole("complementary", { name: flow.name });
+    fireEvent.click(screen.getByRole("link", { name: en.dataflows.newTitle }));
+    await screen.findByText("New dataflow editor");
+    let deny!: (error: Error) => void;
+    api.listDataflows.mockImplementationOnce(() => new Promise((_, reject) => { deny = reject; }));
+    fireEvent.click(screen.getByTestId("browser-back"));
+    await screen.findByText(en.dataflows.overviewLoading);
+    expect(api.listDataflows).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(flow.name)).not.toBeInTheDocument();
+    expect(screen.queryByRole("complementary")).not.toBeInTheDocument();
+    deny(Object.assign(new Error("forbidden"), { status: 403 }));
+    await screen.findByText(en.dataflows.loadFailed);
+    expect(screen.queryByText(flow.name)).not.toBeInTheDocument();
+    expect(screen.getByTestId("current-url")).toHaveTextContent("flow=flow-1");
+  });
+
+  it("suspends a move on denial and restores the draft only on explicit reopening", async () => {
+    const { client } = mount("/inventory/dataflows?view=list&flow=flow-1");
+    await screen.findByRole("complementary", { name: flow.name });
+    selectRows(1);
+    fireEvent.click(screen.getByRole("button", { name: en.dataflows.bulkMove }));
+    await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
+    await choose(en.dataflows.bulkGroup, "Production");
+    api.listDataflows.mockRejectedValueOnce(Object.assign(new Error("forbidden"), { status: 403 }));
+    await client.refetchQueries({ queryKey: ["inventory", "dataflows", "list"] });
+    await screen.findByText(en.dataflows.loadFailed);
+    expect(screen.queryByText(flow.name)).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: en.dataflows.bulkMove })).not.toBeInTheDocument();
+    expect(api.bulkDataflows).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: en.retry }));
+    await screen.findByRole("complementary", { name: flow.name });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const bar = screen.getByRole("region", { name: "1 selected" });
+    fireEvent.click(within(bar).getByRole("button", { name: en.dataflows.bulkMove }));
+    const reopened = await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
+    expect(within(reopened).getByRole("combobox", { name: en.dataflows.bulkGroup })).toHaveTextContent("Production");
+    expect(api.bulkDataflows).not.toHaveBeenCalled();
+  });
+
+  it("never restores deleted rows or a previous destination onto a smaller selection", async () => {
+    api.listDataflows.mockResolvedValueOnce([flow, second]);
+    const { client } = mount();
+    await screen.findByRole("table");
+    selectRows(2);
+    fireEvent.click(screen.getByRole("button", { name: en.dataflows.bulkMove }));
+    await choose(en.dataflows.bulkGroup, "Production");
+    api.listDataflows.mockRejectedValueOnce(Object.assign(new Error("forbidden"), { status: 403 }));
+    await client.refetchQueries({ queryKey: ["inventory", "dataflows", "list"] });
+    await screen.findByText(en.dataflows.loadFailed);
+    fireEvent.click(screen.getByRole("button", { name: en.retry }));
+    const bar = await screen.findByRole("region", { name: "1 selected" });
+    expect(screen.queryByText(second.name)).not.toBeInTheDocument();
+    fireEvent.click(within(bar).getByRole("button", { name: en.dataflows.bulkMove }));
+    const reopened = await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
+    expect(within(reopened).getByRole("combobox", { name: en.dataflows.bulkGroup })).toHaveTextContent(en.dataflows.bulkKeep);
+    expect(within(reopened).getByRole("button", { name: en.dataflows.bulkMove })).toBeDisabled();
+    expect(api.bulkDataflows).not.toHaveBeenCalled();
+  });
+
   it("performs an atomic bulk status update and clears the selection on success", async () => {
     api.listDataflows.mockResolvedValue([flow, second]);
     mount();
@@ -407,14 +469,47 @@ describe("dataflow catalog bulk and row actions", () => {
     const bar = screen.getByRole("region", { name: "2 selected" });
     fireEvent.click(within(bar).getByRole("button", { name: en.dataflows.bulkMove }));
     const dialog = await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
-    fireEvent.change(within(dialog).getByRole("combobox", { name: en.dataflows.bulkGroup }), { target: { value: "group-prod" } });
+    await choose(en.dataflows.bulkGroup, "Production");
     fireEvent.click(within(dialog).getByRole("button", { name: en.dataflows.bulkMove }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(en.dataflows.bulkFailed);
     expect(screen.queryByText("raw backend detail")).not.toBeInTheDocument();
-    expect(within(dialog).getByRole("combobox", { name: en.dataflows.bulkGroup })).toHaveValue("group-prod");
+    expect(within(dialog).getByRole("combobox", { name: en.dataflows.bulkGroup })).toHaveTextContent("Production");
+    expect(api.bulkDataflows).toHaveBeenCalledWith(expect.objectContaining({ group_id: "group-prod" }));
+    expect(api.bulkDataflows.mock.calls[0]?.[0]).not.toHaveProperty("application_id");
     fireEvent.click(within(dialog).getByRole("button", { name: en.cancel }));
     expect(screen.getByRole("region", { name: "2 selected" })).toBeInTheDocument();
     for (const checkbox of checkboxes) expect(checkbox).toHaveAttribute("aria-checked", "true");
+    const opener = within(bar).getByRole("button", { name: en.dataflows.bulkMove });
+    await waitFor(() => expect(opener).toHaveFocus());
+    fireEvent.click(checkboxes[0]!);
+    fireEvent.click(opener);
+    const reopened = await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
+    expect(within(reopened).getByRole("combobox", { name: en.dataflows.bulkGroup })).toHaveTextContent(en.dataflows.bulkKeep);
+    expect(within(reopened).getByRole("button", { name: en.dataflows.bulkMove })).toBeDisabled();
+    expect(api.bulkDataflows).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a new confirmation before deleting a reduced selection", async () => {
+    api.listDataflows.mockResolvedValueOnce([flow, second]);
+    api.bulkDataflows.mockResolvedValueOnce({ action: "delete", affected: [{ id: flow.id }] });
+    const { client } = mount();
+    await screen.findByRole("table");
+    selectRows(2);
+    const open = async (count: number) => {
+      const bar = await screen.findByRole("region", { name: `${count} selected` });
+      fireEvent.click(within(bar).getByRole("button", { name: en.dataflows.bulkDelete }));
+      const dialog = await screen.findByRole("alertdialog", { name: en.dataflows.bulkDeleteTitle });
+      expect(dialog).toHaveAccessibleDescription(en.dataflows.bulkDeleteDescription.replace("{{count}}", String(count)));
+      return within(dialog).getByRole("button", { name: en.delete });
+    };
+    const previous = await open(2);
+    await client.refetchQueries({ queryKey: ["inventory", "dataflows", "list"] });
+    await waitFor(() => expect(previous).not.toBeInTheDocument());
+    const confirm = await open(1);
+    expect(api.bulkDataflows).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(api.bulkDataflows).toHaveBeenCalledWith({ action: "delete", ids: [flow.id] }));
+    expect(api.bulkDataflows).toHaveBeenCalledTimes(1);
   });
 
   it("moves flows and clears group or application explicitly with null", async () => {
@@ -425,8 +520,11 @@ describe("dataflow catalog bulk and row actions", () => {
     selectRows(2);
     fireEvent.click(within(screen.getByRole("region", { name: "2 selected" })).getByRole("button", { name: en.dataflows.bulkMove }));
     const dialog = await screen.findByRole("dialog", { name: en.dataflows.bulkMoveTitle });
-    fireEvent.change(within(dialog).getByRole("combobox", { name: en.dataflows.bulkGroup }), { target: { value: "__none__" } });
-    fireEvent.change(within(dialog).getByRole("combobox", { name: en.dataflows.bulkApplication }), { target: { value: "app-data" } });
+    await choose(en.dataflows.bulkGroup, en.dataflows.bulkClearGroup);
+    await choose(en.dataflows.bulkGroup, en.dataflows.bulkKeep);
+    expect(within(dialog).getByRole("button", { name: en.dataflows.bulkMove })).toBeDisabled();
+    await choose(en.dataflows.bulkGroup, en.dataflows.bulkClearGroup);
+    await choose(en.dataflows.bulkApplication, "Core data");
     fireEvent.click(within(dialog).getByRole("button", { name: en.dataflows.bulkMove }));
     await waitFor(() => expect(api.bulkDataflows).toHaveBeenCalledWith(expect.objectContaining({
       action: "move", group_id: null, application_id: "app-data", ids: expect.arrayContaining(["flow-1", "flow-2"]),

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useTranslation, Trans } from "react-i18next";
 import { useNavigate } from "react-router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,14 +9,15 @@ import { Hint } from "@/shared/ui-shared/Hint";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { useServerTable } from "@/shared/ui-shared/useServerTable";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EmptyState from "@/shared/ui-shared/EmptyState";
-import { Button } from "@/shared/ui-primitives/button";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
 import { Plus, Pencil, Play, Trash2, FileText, Copy, ChevronDown, ChevronRight } from "lucide-react";
 import { notify } from "@/shared/lib/notifications";
 import TemplateRunDialog from "@/features/inventory/components/inventory/TemplateRunDialog";
@@ -332,6 +333,7 @@ const InventoryTemplates = () => {
   const templatesQuery = table.query;
   const pageItems: InventoryTemplate[] = templatesQuery.data?.items ?? [];
   const totalTemplates = templatesQuery.data?.total ?? 0;
+  const templatesFiltered = Boolean(table.search) || Object.keys(table.columnFilters).length > 0;
 
   // RecentRuns needs the full template list to fan out per-template run fetches
   // and build a global id→name lookup, independent of the table's page/search.
@@ -343,6 +345,7 @@ const InventoryTemplates = () => {
   const allTemplates: InventoryTemplate[] = allTemplatesQuery.data?.items ?? [];
 
   const [runTarget, setRunTarget] = useState<InventoryTemplate | null>(null);
+  const runOpenerRef = useRef<HTMLButtonElement | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<InventoryTemplate | null>(null);
 
   // View-but-not-edit: hide create/run/edit/duplicate/delete affordances the
@@ -438,11 +441,11 @@ const InventoryTemplates = () => {
     {
       key: "actions", label: "", excludeFromSettings: true, render: (r: InventoryTemplate) => (
         <div className="flex gap-1">
-          {canCreate && <Hint content={t("inventory.templates.runTemplate")}><Button variant="ghost" size="icon-sm" className="text-status-positive" aria-label={t("inventory.templates.runTemplate")} onClick={(e) => { e.stopPropagation(); setRunTarget(r); }}><Play className="h-4 w-4" /></Button></Hint>}
+          {canCreate && <Hint content={t("inventory.templates.runTemplate")}><Button variant="ghost" size="icon-sm" className="text-status-positive" aria-label={t("inventory.templates.runTemplate")} onClick={(e) => { runOpenerRef.current = e.currentTarget; setRunTarget(r); }}><Play className="h-4 w-4" /></Button></Hint>}
           {(canUpdate || canCreate || canDelete) && <RowActions label={`${t("actions")}: ${r.name}`} {...triggerProps(r.id)}>
             {canUpdate && <DropdownMenuItem onSelect={() => openEdit(r)}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
             {canCreate && <DropdownMenuItem onSelect={() => handleDuplicate(r)}><Copy className="size-4" />{t("duplicate")}</DropdownMenuItem>}
-            {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTarget(r)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+            {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteTarget(r)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
           </RowActions>}
         </div>
       )
@@ -455,7 +458,7 @@ const InventoryTemplates = () => {
         title={t("inventory.templates.title")}
         icon={FileText}
         description={t("inventory.templates.description")}
-        badge={t("inventory.templates.templatesCount", { count: allTemplates.length })}
+        badge={allTemplatesQuery.data?.total ?? null}
         actions={canCreate ? <Button size="sm" className="h-9 text-sm gap-1" onClick={openCreate}><Plus className="h-3 w-3" /> {t("inventory.templates.createTemplate")}</Button> : undefined}
       />
       <DataTable
@@ -463,7 +466,6 @@ const InventoryTemplates = () => {
         columns={columns}
         data={pageItems}
         getRowKey={r => r.id}
-        onRowClick={(r) => setRunTarget(r)}
         loading={templatesQuery.isPending}
         error={templatesQuery.error}
         onRetry={table.refresh}
@@ -478,7 +480,7 @@ const InventoryTemplates = () => {
         onSortChange={table.setSortState}
         columnFilters={table.columnFilters}
         onColumnFilterChange={table.setColumnFilter}
-        emptyState={<EmptyState icon={FileText} title={t("inventory.templates.noTemplates")} description={t("inventory.templates.noTemplatesDescription")} actionLabel={canCreate ? t("inventory.templates.createTemplate") : undefined} onAction={canCreate ? openCreate : undefined} />}
+        emptyState={<EmptyState icon={FileText} title={templatesFiltered ? t("noResults") : t("inventory.templates.noTemplates")} description={templatesFiltered ? t("noResultsDescription") : t("inventory.templates.noTemplatesDescription")} />}
         toolbar={
           <SearchInput
             value={table.search}
@@ -495,6 +497,7 @@ const InventoryTemplates = () => {
         onOpenChange={(o) => !o && setRunTarget(null)}
         template={runTarget}
         onRun={handleRun}
+        onCloseAutoFocus={() => runOpenerRef.current?.focus()}
       />
 
       <AlertDialog open={!!deleteTarget} onOpenChange={open => !open && setDeleteTarget(null)}>
@@ -509,10 +512,10 @@ const InventoryTemplates = () => {
               />
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </div>

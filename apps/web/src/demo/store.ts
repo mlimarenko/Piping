@@ -19,7 +19,30 @@
 import type { InventoryEntityKey } from "@/shared/api/types";
 import type { components } from "@/shared/api/schema.gen";
 import { inventoryModelCapabilities } from "@/features/inventory/components/inventory/inventoryTypes";
+import { SYNTHETIC_RUN_GROUP_ID } from "./native-run-fixture";
 import { createDemoDataflows, DEMO_APP_WEB, DEMO_APPLICATION_CONTENT_TYPE, demoAddressGroups, demoApplicationRoles, demoApplications, demoDataflowGroups } from "./dataflows";
+import {
+  DEMO_CABLE_AMS_UPLINK,
+  DEMO_DEVICE_EDGE_ROUTER,
+  DEMO_DEVICE_PATCH_PANEL,
+  DEMO_DEVICE_PDU,
+  DEMO_DEVICE_WEB_PROD,
+  DEMO_PREFIX_V4_AMS,
+  DEMO_PREFIX_V4_FRA,
+  DEMO_RACK_AMS,
+  DEMO_ROLE_CAMERA as ROLE_CAMERA,
+  DEMO_ROLE_JUMP as ROLE_JUMP,
+  DEMO_ROLE_LAB as ROLE_LAB,
+  DEMO_ROLE_PATCH_PANEL as ROLE_PATCH_PANEL,
+  DEMO_ROLE_PDU as ROLE_PDU,
+  DEMO_ROLE_ROUTER as ROLE_ROUTER,
+  DEMO_ROLE_SERVER as ROLE_SERVER,
+  DEMO_SITE_AMS as SITE_AMS,
+  DEMO_SITE_FRA as SITE_FRA,
+  DEMO_SITE_LAB as SITE_LAB,
+  DEMO_TENANT_CORE as TENANT_CORE,
+  DEMO_TENANT_CORP as TENANT_CORP,
+} from "./inventory-identities";
 
 const NOW = Date.parse("2026-06-02T11:20:00Z");
 const iso = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -66,6 +89,10 @@ function ensureSeeded(): void {
 /** True when `key` is a registered store collection (has a seed spec). */
 export function isCollection(key: string): boolean {
   return SPECS.has(key);
+}
+
+export function collectionModel(key: string): InventoryEntityKey | undefined {
+  return SPECS.get(key)?.model;
 }
 
 /** Returns the live rows for a key, creating an empty collection if needed. */
@@ -125,7 +152,7 @@ function componentTemplateDefaults(model?: InventoryEntityKey): Record<string, u
 export function insert(key: string, body: Record<string, unknown>): DemoRecord {
   const list = rows(key);
   const id = typeof body.id === "string" && body.id ? body.id : crypto.randomUUID();
-  const model = SPECS.get(key)?.model;
+  const model = collectionModel(key);
   const hasChangeDates = !model || inventoryModelCapabilities(model)?.change_dates !== false;
   const cooling = model?.startsWith("Cooling ");
   const collectionDates = cooling || model === "Rack Groups" || model === "Cable Bundles";
@@ -151,7 +178,7 @@ export function update(key: string, id: string, body: Record<string, unknown>): 
     // Unknown id: synthesize a record so edit-on-a-fresh-seed never errors.
     return insert(key, { ...body, id });
   }
-  const model = SPECS.get(key)?.model;
+  const model = collectionModel(key);
   const dates = model?.startsWith("Cooling ") || model === "Rack Groups" || model === "Cable Bundles"
     ? { last_updated: iso(0) }
     : !model || inventoryModelCapabilities(model)?.change_dates !== false ? { updated_at: iso(0) } : {};
@@ -169,9 +196,16 @@ export function remove(key: string, id: string): void {
 /** Build the canonical paginated envelope, honouring limit/offset/search. */
 export function listEnvelope(
   key: string,
-  opts: { limit?: number; offset?: number; search?: string; filter?: (record: DemoRecord) => boolean } = {},
+  opts: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+    filter?: (record: DemoRecord) => boolean;
+    compare?: (left: DemoRecord, right: DemoRecord) => number;
+  } = {},
 ): { items: DemoRecord[]; total: number; limit: number; offset: number } {
   const all = filtered(key, opts.search).filter(record => !opts.filter || opts.filter(record));
+  if (opts.compare) all.sort(opts.compare);
   const offset = opts.offset ?? 0;
   const limit = opts.limit ?? 1000;
   const items = all.slice(offset, offset + limit).map((record) => hydrateCablingRelation(key, record));
@@ -195,17 +229,12 @@ function filtered(key: string, search?: string): DemoRecord[] {
 // handlers.ts; everything else the navigable screens read lives here.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const SITE_AMS = { id: "site-ams-0000-0000-0000-000000000001", name: "Amsterdam Edge", slug: "ams" };
-const SITE_FRA = { id: "site-fra-0000-0000-0000-000000000002", name: "Frankfurt DC", slug: "fra" };
-const TENANT_CORE = { id: "ten-core-0000-0000-0000-000000000001", name: "Core Infrastructure" };
-const TENANT_CORP = { id: "ten-corp-0000-0000-0000-000000000002", name: "Corporate IT" };
-
 register("inventory/dataflows", createDemoDataflows());
 register("inventory/application-roles", demoApplicationRoles);
 register("inventory/applications", demoApplications);
 register("inventory/contact-assignments", [{
   id: "00000000-0000-4000-8000-000000002121", object_type: "inventory.application", object_id: DEMO_APP_WEB,
-  content_type: DEMO_APPLICATION_CONTENT_TYPE, contact_id: "ct-0000-0000-0000-000000000001", role_id: "cr-0000-0000-0000-000000000001", priority: "primary",
+  content_type: DEMO_APPLICATION_CONTENT_TYPE, contact_id: "00000000-0000-4000-8000-000000006001", role_id: "00000000-0000-4000-8000-000000006101", priority: "primary",
 }], "Contact Assignments");
 register("inventory/dataflow-groups", demoDataflowGroups);
 register("inventory/address-groups", demoAddressGroups);
@@ -219,10 +248,6 @@ register("inventory/fhrp-group-assignments", [{
   interface_type: "dcim.interface", interface_id: "a0000000-0000-4000-8000-000000000003",
   priority: 100, created: iso(100), last_updated: iso(10), external_id: null, piping_synced_at: null,
 }], "FHRP Group Assignments");
-register("inventory/interfaces", [{
-  id: "a0000000-0000-4000-8000-000000000003", name: "ether1", type: "1000base-t", enabled: true,
-  device_id: "00000000-0000-4000-8001-000000000005", device_name: "edge-router-01",
-}], "Interfaces");
 register("custom-fields", [{
   id: "demo-cf-asset-code", name: "asset_code", label: "Asset code", field_type: "text",
   description: "", group_name: "Assets", required: false, enforce_unique: false,
@@ -252,8 +277,8 @@ register("inventory/owners", [
 register("inventory/sites", [
   { id: SITE_AMS.id, name: SITE_AMS.name, slug: SITE_AMS.slug, latitude: "52.3676", longitude: "4.9041", status: "active", tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name },
   { id: SITE_FRA.id, name: SITE_FRA.name, slug: SITE_FRA.slug, latitude: "50.1109", longitude: "8.6821", status: "active", tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name },
-  { id: "site-lab-0000-0000-0000-000000000003", name: "Remote Lab", slug: "remote-lab", status: "active", tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name },
-]);
+  { id: SITE_LAB.id, name: SITE_LAB.name, slug: SITE_LAB.slug, status: "active", tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name },
+], "Sites");
 
 register("inventory/tenants", [
   { id: TENANT_CORE.id, name: TENANT_CORE.name, slug: "core-infra", status: "active" },
@@ -261,18 +286,18 @@ register("inventory/tenants", [
 ]);
 
 register("inventory/tenant_groups", [
-  { id: "tg-0000-0000-0000-000000000001", name: "Production", slug: "production", status: "active" },
-  { id: "tg-0000-0000-0000-000000000002", name: "Staging", slug: "staging", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005201", name: "Production", slug: "production", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005202", name: "Staging", slug: "staging", status: "active" },
 ]);
 
 register("inventory/regions", [
-  { id: "rg-0000-0000-0000-000000000001", name: "EU West", slug: "eu-west", status: "active" },
-  { id: "rg-0000-0000-0000-000000000002", name: "EU Central", slug: "eu-central", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005301", name: "EU West", slug: "eu-west", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005302", name: "EU Central", slug: "eu-central", status: "active" },
 ]);
 
 register("inventory/site_groups", [
-  { id: "sg-0000-0000-0000-000000000001", name: "Edge Sites", slug: "edge", status: "active" },
-  { id: "sg-0000-0000-0000-000000000002", name: "Core Datacenters", slug: "core-dc", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005401", name: "Edge Sites", slug: "edge", status: "active" },
+  { id: "00000000-0000-4000-8000-000000005402", name: "Core Datacenters", slug: "core-dc", status: "active" },
 ]);
 
 register("inventory/site_types", [
@@ -296,7 +321,7 @@ register("inventory/module-bay-types", [
   { id: MODULE_BAY_TYPE_ID, name: "SFP uplink", slug: "sfp-uplink", manufacturer_id: null, color: "155dfc", description: "Pluggable uplink modules", comments: "Synthetic demo data", owner_id: null, tags: [], custom_fields: {}, created: iso(60), last_updated: null },
 ]);
 register("inventory/module-types", [
-  { id: MODULE_TYPE_ID, model: "10G SFP+", manufacturer_id: "mf-0000-0000-0000-000000000003", module_bay_types: [MODULE_BAY_TYPE_ID] },
+  { id: MODULE_TYPE_ID, model: "10G SFP+", manufacturer_id: "00000000-0000-4000-8000-000000005603", module_bay_types: [MODULE_BAY_TYPE_ID] },
 ]);
 register("inventory/module-bays", [
   { id: MODULE_BAY_ID, name: "Uplink 1", device_id: "00000000-0000-4000-8001-000000000005", device_name: "edge-router-01", module_id: null, enabled: true, module_bay_types: [MODULE_BAY_TYPE_ID], parent_id: null, installed_module: null, occupied: false, is_module_compatible: true, label: "WAN", position: "1", description: "Uplink slot" },
@@ -305,7 +330,8 @@ register("inventory/module-bay-templates", [
   { id: "00000000-0000-4000-8000-000000009204", name: "Uplink Slot Template", label: "WAN", position: "2", enabled: false, description: "Synthetic module slot template", device_type_id: null, module_type_id: MODULE_TYPE_ID, module_bay_types: [MODULE_BAY_TYPE_ID] },
 ], "Module Bay Templates");
 // Native DCIM component templates: one hardware parent, no tags/CF/status.
-const DEMO_DEVICE_TYPE_ID = "dt-0000-0000-0000-000000000001";
+const DEMO_DEVICE_TYPE_ID = "00000000-0000-4000-8000-000000005801";
+const DEMO_DEVICE_TYPE_DL360_ID = "00000000-0000-4000-8000-000000005802";
 const INVENTORY_ITEM_ROLE_ID = "00000000-0000-4000-8000-000000009601";
 const POWER_PORT_TEMPLATE_ID = "00000000-0000-4000-8000-000000009703";
 const REAR_PORT_TEMPLATE_ID = "00000000-0000-4000-8000-000000009707";
@@ -339,7 +365,7 @@ register("inventory/device-bay-templates", [
   { id: "00000000-0000-4000-8000-000000009708", name: "Bay 1", label: "GPU", description: "Accelerator bay", device_type_id: DEMO_DEVICE_TYPE_ID },
 ], "Device Bay Templates");
 register("inventory/inventory-item-templates", [
-  { id: "00000000-0000-4000-8000-000000009709", name: "PSU", label: "Power supply", description: "", device_type_id: DEMO_DEVICE_TYPE_ID, parent_id: null, manufacturer_id: "mf-0000-0000-0000-000000000003", role_id: INVENTORY_ITEM_ROLE_ID, part_id: "74-000123", component_type_id: "ct-dcim-powerporttemplate", component_id: POWER_PORT_TEMPLATE_ID },
+  { id: "00000000-0000-4000-8000-000000009709", name: "PSU", label: "Power supply", description: "", device_type_id: DEMO_DEVICE_TYPE_ID, parent_id: null, manufacturer_id: "00000000-0000-4000-8000-000000005603", role_id: INVENTORY_ITEM_ROLE_ID, part_id: "74-000123", component_type_id: "ct-dcim-powerporttemplate", component_id: POWER_PORT_TEMPLATE_ID },
 ], "Inventory Item Templates");
 register("inventory/modules", []);
 const COOLING_SOURCE_ID = "00000000-0000-4000-8000-000000009301";
@@ -348,7 +374,7 @@ register("inventory/cooling-sources", [
   { id: COOLING_SOURCE_ID, name: "AMS Chiller", type: "chiller", status: "active", fluid_type: "water-glycol", cooling_capacity: 120.5, site_id: SITE_AMS.id, location_id: null, description: "Synthetic facility cooling source", comments: "Synthetic demo data", owner_id: null, tags: [], custom_fields: {}, created: iso(60), last_updated: null },
 ], "Cooling Sources");
 register("inventory/cooling-feeds", [
-  { id: "00000000-0000-4000-8000-000000009302", name: "AMS Rack Loop", status: "active", cooling_source_id: COOLING_SOURCE_ID, rack_id: "rk-0000-0000-0000-000000000001", tenant_id: null, cooling_capacity: 30, max_flow: 12.5, max_flow_unit: "lpm", description: "Supply and return loop", comments: "", owner_id: null, tags: [], custom_fields: {}, created: iso(50), last_updated: null },
+  { id: "00000000-0000-4000-8000-000000009302", name: "AMS Rack Loop", status: "active", cooling_source_id: COOLING_SOURCE_ID, rack_id: "00000000-0000-4000-8000-000000005901", tenant_id: null, cooling_capacity: 30, max_flow: 12.5, max_flow_unit: "lpm", description: "Supply and return loop", comments: "", owner_id: null, tags: [], custom_fields: {}, created: iso(50), last_updated: null },
 ], "Cooling Feeds");
 register("inventory/cooling-intakes", [
   { id: COOLING_INTAKE_ID, name: "CDU Inlet", label: "Supply", type: "qdc", device_id: "00000000-0000-4000-8001-000000000005", module_id: null, cooling_outflow_id: null, diameter: 12.7, diameter_unit: "mm", max_flow: 12.5, max_flow_unit: "lpm", description: "Manifold supply inlet", owner_id: null, tags: [], custom_fields: {}, created: iso(40), last_updated: null },
@@ -369,49 +395,58 @@ register("inventory/wireless_links", [
   { id: "00000000-0000-4000-8000-000000009103", ssid: "Campus Bridge", interface_a_id: "00000000-0000-4000-8000-000000009104", interface_b_id: "00000000-0000-4000-8000-000000009105", status: "connected", distance: 120.5, distance_unit: "m", auth_psk: "", description: "Building-to-building bridge", comments: "", tags: [], custom_fields: {} },
 ]);
 register("inventory/interfaces", [
+  { id: "a0000000-0000-4000-8000-000000000003", name: "ether1", type: "1000base-t", enabled: true, device_id: "00000000-0000-4000-8001-000000000005", device_name: "edge-router-01" },
   { id: "00000000-0000-4000-8000-000000009104", name: "AP East · wlan0", type: "ieee802.11ax", enabled: true },
   { id: "00000000-0000-4000-8000-000000009105", name: "AP West · wlan0", type: "ieee802.11ax", enabled: true },
-]);
+], "Interfaces");
+register("inventory/vm-interfaces", [], "VM Interfaces");
+register("inventory/ip-addresses", [], "IP Addresses");
 
 register("inventory/device_roles", [
-  { id: "role-srv-0000-0000-0000-000000000001", name: "Linux Server", slug: "linux-server", status: "active", custom_fields: { piping_icon: { name: "server" } } },
-  { id: "role-jump-0000-0000-0000-00000000002", name: "Jump Host", slug: "jump-host", status: "active", custom_fields: { piping_icon: { name: "monitor" } } },
-  { id: "role-rtr-0000-0000-0000-000000000004", name: "Router", slug: "router", status: "active", custom_fields: { piping_icon: { name: "router" } } },
-]);
+  { ...ROLE_SERVER, status: "active" },
+  { ...ROLE_JUMP, status: "active" },
+  { ...ROLE_LAB, status: "active" },
+  { ...ROLE_ROUTER, status: "active" },
+  { ...ROLE_CAMERA, status: "active" },
+  { ...ROLE_PATCH_PANEL, status: "active" },
+  { ...ROLE_PDU, status: "active" },
+], "Device Roles");
 
 register("inventory/manufacturers", [
-  { id: "mf-0000-0000-0000-000000000001", name: "Dell", slug: "dell" },
-  { id: "mf-0000-0000-0000-000000000002", name: "HPE", slug: "hpe" },
-  { id: "mf-0000-0000-0000-000000000003", name: "Cisco", slug: "cisco" },
+  { id: "00000000-0000-4000-8000-000000005601", name: "Dell", slug: "dell" },
+  { id: "00000000-0000-4000-8000-000000005602", name: "HPE", slug: "hpe" },
+  { id: "00000000-0000-4000-8000-000000005603", name: "Cisco", slug: "cisco" },
 ]);
 
 register("inventory/platforms", [
-  { id: "pf-0000-0000-0000-000000000001", name: "Ubuntu 22.04", slug: "ubuntu-2204" },
-  { id: "pf-0000-0000-0000-000000000002", name: "Debian 12", slug: "debian-12" },
-  { id: "pf-0000-0000-0000-000000000003", name: "Windows Server 2022", slug: "win-2022" },
+  { id: "00000000-0000-4000-8000-000000005701", name: "Ubuntu 22.04", slug: "ubuntu-2204" },
+  { id: "00000000-0000-4000-8000-000000005702", name: "Debian 12", slug: "debian-12" },
+  { id: "00000000-0000-4000-8000-000000005703", name: "Windows Server 2022", slug: "win-2022" },
 ]);
 
 register("inventory/device_types", [
-  { id: "dt-0000-0000-0000-000000000001", name: "PowerEdge R650", slug: "r650", model: "PowerEdge R650", manufacturer_id: "mf-0000-0000-0000-000000000001", manufacturer_name: "Dell", u_height: 1, status: "active", subdevice_role: "parent" },
-  { id: "dt-0000-0000-0000-000000000002", name: "ProLiant DL360", slug: "dl360", model: "ProLiant DL360", manufacturer_id: "mf-0000-0000-0000-000000000002", manufacturer_name: "HPE", u_height: 1, status: "active", subdevice_role: "child" },
-]);
+  { id: DEMO_DEVICE_TYPE_ID, name: "PowerEdge R650", slug: "r650", model: "PowerEdge R650", manufacturer_id: "00000000-0000-4000-8000-000000005601", manufacturer_name: "Dell", u_height: 1, status: "active", subdevice_role: "parent" },
+  { id: DEMO_DEVICE_TYPE_DL360_ID, name: "ProLiant DL360", slug: "dl360", model: "ProLiant DL360", manufacturer_id: "00000000-0000-4000-8000-000000005602", manufacturer_name: "HPE", u_height: 1, status: "active", subdevice_role: "child" },
+], "Device Types");
 
 register("inventory/devices", [
-  { id: "00000000-0000-4000-8001-000000000004", name: "win-rdp-jump", status: "active", primary_ip: "192.0.2.41", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: "role-jump-0000-0000-0000-00000000002", role_name: "Jump Host" },
-  { id: "00000000-0000-4000-8001-000000000012", name: "fra-db-01", status: "active", primary_ip: "198.51.100.21", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-srv-0000-0000-0000-000000000001", role_name: "Linux Server" },
-  { id: "00000000-0000-4000-8001-000000000014", name: "fra-rdp-jump", status: "active", primary_ip: "198.51.100.41", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: "role-jump-0000-0000-0000-00000000002", role_name: "Jump Host" },
-  { id: "00000000-0000-4000-8001-000000000021", name: "nvr-ams-01", status: "active", primary_ip: "192.0.2.90", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_name: "CCTV Recorder" },
-  { id: "00000000-0000-4000-8001-000000000022", name: "cam-fra-entrance", status: "active", primary_ip: "198.51.100.90", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_name: "CCTV Recorder" },
-  { id: "00000000-0000-4000-8001-000000000001", name: "web-prod-01", status: "active", primary_ip: "192.0.2.11", oob_ip: "192.0.2.111", tags: [CORE_TAG_ID], site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-srv-0000-0000-0000-000000000001", role_name: "Linux Server", device_type_name: "PowerEdge R650" },
-  { id: "00000000-0000-4000-8001-000000000002", name: "db-primary-01", status: "active", primary_ip: "192.0.2.21", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-srv-0000-0000-0000-000000000001", role_name: "Linux Server", device_type_name: "PowerEdge R650" },
-  { id: "00000000-0000-4000-8001-000000000005", name: "edge-router-01", status: "active", primary_ip: "192.0.2.1", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-rtr-0000-0000-0000-000000000004", role_name: "Router", device_type_name: "ProLiant DL360" },
-  { id: "00000000-0000-4000-8001-000000000011", name: "fra-web-01", status: "active", primary_ip: "198.51.100.11", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-srv-0000-0000-0000-000000000001", role_name: "Linux Server", device_type_name: "PowerEdge R650" },
-]);
+  { id: "00000000-0000-4000-8001-000000000004", name: "win-rdp-jump", status: "active", primary_ip: "192.0.2.41", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: ROLE_JUMP.id, role_name: "Jump Host" },
+  { id: "00000000-0000-4000-8001-000000000012", name: "fra-db-01", status: "active", primary_ip: "198.51.100.21", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_SERVER.id, role_name: "Linux Server" },
+  { id: "00000000-0000-4000-8001-000000000014", name: "fra-rdp-jump", status: "active", primary_ip: "198.51.100.41", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: ROLE_JUMP.id, role_name: "Jump Host" },
+  { id: "00000000-0000-4000-8001-000000000021", name: "nvr-ams-01", status: "active", primary_ip: "192.0.2.90", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: ROLE_CAMERA.id, role_name: ROLE_CAMERA.name },
+  { id: "00000000-0000-4000-8001-000000000022", name: "cam-fra-entrance", status: "active", primary_ip: "198.51.100.90", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: ROLE_CAMERA.id, role_name: ROLE_CAMERA.name },
+  { id: DEMO_DEVICE_PATCH_PANEL.id, name: DEMO_DEVICE_PATCH_PANEL.name, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name, rack_id: DEMO_RACK_AMS.id, rack_name: DEMO_RACK_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_PATCH_PANEL.id, role_name: ROLE_PATCH_PANEL.name },
+  { id: DEMO_DEVICE_PDU.id, name: DEMO_DEVICE_PDU.name, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name, rack_id: DEMO_RACK_AMS.id, rack_name: DEMO_RACK_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_PDU.id, role_name: ROLE_PDU.name },
+  { id: DEMO_DEVICE_WEB_PROD.id, name: DEMO_DEVICE_WEB_PROD.name, status: "active", primary_ip: "192.0.2.11", oob_ip: "192.0.2.111", tags: [CORE_TAG_ID], site_id: SITE_AMS.id, site_name: SITE_AMS.name, rack_id: DEMO_RACK_AMS.id, rack_name: DEMO_RACK_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_SERVER.id, role_name: "Linux Server", device_type_id: DEMO_DEVICE_TYPE_ID, device_type_name: "PowerEdge R650" },
+  { id: "00000000-0000-4000-8001-000000000002", name: "db-primary-01", status: "active", primary_ip: "192.0.2.21", site_id: SITE_AMS.id, site_name: SITE_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_SERVER.id, role_name: "Linux Server", device_type_id: DEMO_DEVICE_TYPE_ID, device_type_name: "PowerEdge R650" },
+  { id: DEMO_DEVICE_EDGE_ROUTER.id, name: DEMO_DEVICE_EDGE_ROUTER.name, status: "active", primary_ip: "192.0.2.1", site_id: SITE_AMS.id, site_name: SITE_AMS.name, rack_id: DEMO_RACK_AMS.id, rack_name: DEMO_RACK_AMS.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_ROUTER.id, role_name: "Router", device_type_id: DEMO_DEVICE_TYPE_DL360_ID, device_type_name: "ProLiant DL360" },
+  { id: "00000000-0000-4000-8001-000000000011", name: "fra-web-01", status: "active", primary_ip: "198.51.100.11", site_id: SITE_FRA.id, site_name: SITE_FRA.name, tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_SERVER.id, role_name: "Linux Server", device_type_id: DEMO_DEVICE_TYPE_ID, device_type_name: "PowerEdge R650" },
+], "Devices");
 
 register("inventory/virtual_machines", [
-  { id: "00000000-0000-4000-8001-000000000003", name: "app-node-02", status: "active", primary_ip: "192.0.2.32", tags: [CORE_TAG_ID], tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: "role-srv-0000-0000-0000-000000000001", role_name: "Linux Server" },
-  { id: "00000000-0000-4000-8001-000000000013", name: "vnc-lab-01", status: "active", primary_ip: "198.51.100.51", site_id: "site-lab-0000-0000-0000-000000000003", site_name: "Remote Lab", tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: "role-jump-0000-0000-0000-00000000002", role_name: "Lab Workstation" },
-]);
+  { id: "00000000-0000-4000-8001-000000000003", name: "app-node-02", status: "active", primary_ip: "192.0.2.32", tags: [CORE_TAG_ID], tenant_id: TENANT_CORE.id, tenant_name: TENANT_CORE.name, role_id: ROLE_SERVER.id, role_name: "Linux Server" },
+  { id: "00000000-0000-4000-8001-000000000013", name: "vnc-lab-01", status: "active", primary_ip: "198.51.100.51", site_id: SITE_LAB.id, site_name: SITE_LAB.name, tenant_id: TENANT_CORP.id, tenant_name: TENANT_CORP.name, role_id: ROLE_LAB.id, role_name: ROLE_LAB.name },
+], "Virtual Machines");
 
 const RACK_GROUP_ID = "a8400000-0000-4000-8000-000000000001";
 const CABLE_BUNDLE_ID = "a8400000-0000-4000-8000-000000000002";
@@ -422,43 +457,43 @@ register("inventory/cable-bundles", [
   { id: CABLE_BUNDLE_ID, name: "AMS Overhead Fiber", description: "Overhead fiber route", comments: "Keep service loops above the rack", custom_fields: {} },
 ], "Cable Bundles");
 register("inventory/cables", [
-  { id: "a8400000-0000-4000-8000-000000000003", label: "AMS uplink 01", status: "connected", type: "smf", bundle_id: CABLE_BUNDLE_ID, bundle_name: "AMS Overhead Fiber", color: "00aaff", length: 10, length_unit: "m" },
+  { ...DEMO_CABLE_AMS_UPLINK, type: "smf", bundle_id: CABLE_BUNDLE_ID, bundle_name: "AMS Overhead Fiber", length: 10, length_unit: "m" },
 ]);
 register("inventory/racks", [
-  { id: "rk-0000-0000-0000-000000000001", name: "AMS-R01", status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name, u_height: 42, group_id: RACK_GROUP_ID, group_name: "Amsterdam Network Row" },
-  { id: "rk-0000-0000-0000-000000000002", name: "FRA-R01", status: "active", site_id: SITE_FRA.id, site_name: SITE_FRA.name, u_height: 42 },
+  { id: DEMO_RACK_AMS.id, name: DEMO_RACK_AMS.name, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name, u_height: 42, group_id: RACK_GROUP_ID, group_name: "Amsterdam Network Row" },
+  { id: "00000000-0000-4000-8000-000000005902", name: "FRA-R01", status: "active", site_id: SITE_FRA.id, site_name: SITE_FRA.name, u_height: 42 },
 ]);
 
 register("inventory/contacts", [
-  { id: "ct-0000-0000-0000-000000000001", name: "Alice Operator", title: "SRE Lead", email: "alice@piping.demo", phone: "+31 20 555 0101" },
-  { id: "ct-0000-0000-0000-000000000002", name: "Bob Netadmin", title: "Network Engineer", email: "bob@piping.demo", phone: "+49 69 555 0202" },
+  { id: "00000000-0000-4000-8000-000000006001", name: "Alice Operator", title: "SRE Lead", email: "alice@piping.demo", phone: "+31 20 555 0101" },
+  { id: "00000000-0000-4000-8000-000000006002", name: "Bob Netadmin", title: "Network Engineer", email: "bob@piping.demo", phone: "+49 69 555 0202" },
 ]);
 
 register("inventory/contact-roles", [
-  { id: "cr-0000-0000-0000-000000000001", name: "Primary", slug: "primary" },
-  { id: "cr-0000-0000-0000-000000000002", name: "Escalation", slug: "escalation" },
+  { id: "00000000-0000-4000-8000-000000006101", name: "Primary", slug: "primary" },
+  { id: "00000000-0000-4000-8000-000000006102", name: "Escalation", slug: "escalation" },
 ]);
 
 register("inventory/contact-groups", [
-  { id: "cg-0000-0000-0000-000000000001", name: "On-call", slug: "on-call" },
+  { id: "00000000-0000-4000-8000-000000006201", name: "On-call", slug: "on-call" },
 ]);
 
 register("inventory/vlans", [
-  { id: "vl-0000-0000-0000-000000000001", name: "mgmt", vid: 10, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
-  { id: "vl-0000-0000-0000-000000000002", name: "storage", vid: 20, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
+  { id: "00000000-0000-4000-8000-000000006301", name: "mgmt", vid: 10, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
+  { id: "00000000-0000-4000-8000-000000006302", name: "storage", vid: 20, status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
 ]);
 
 register("inventory/prefixes", [
-  { id: "px-0000-0000-0000-000000000001", prefix: "192.0.2.0/24", status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
-  { id: "px-0000-0000-0000-000000000002", prefix: "198.51.100.0/24", status: "active", site_id: SITE_FRA.id, site_name: SITE_FRA.name },
+  { id: DEMO_PREFIX_V4_AMS, prefix: "192.0.2.0/24", status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
+  { id: DEMO_PREFIX_V4_FRA, prefix: "198.51.100.0/24", status: "active", site_id: SITE_FRA.id, site_name: SITE_FRA.name },
 ]);
 
 register("inventory/clusters", [
-  { id: "cl-0000-0000-0000-000000000001", name: "vmware-ams", status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
+  { id: "00000000-0000-4000-8000-000000006501", name: "vmware-ams", status: "active", site_id: SITE_AMS.id, site_name: SITE_AMS.name },
 ]);
 
 register("inventory/cluster_types", [
-  { id: "clt-0000-0000-0000-000000000001", name: "VMware vSphere", slug: "vmware" },
+  { id: "00000000-0000-4000-8000-000000006601", name: "VMware vSphere", slug: "vmware" },
 ]);
 
 register("inventory/virtual-machine-types", [
@@ -466,7 +501,7 @@ register("inventory/virtual-machine-types", [
 ]);
 
 register("inventory/cluster_groups", [
-  { id: "clg-0000-0000-0000-000000000001", name: "Primary Clusters", slug: "primary" },
+  { id: "00000000-0000-4000-8000-000000006701", name: "Primary Clusters", slug: "primary" },
 ]);
 
 // Templates (Inventory automation). The list endpoint returns the canonical envelope.
@@ -516,17 +551,37 @@ register("connection-config/assignments", []);
 
 // ── Config contexts ──────────────────────────────────────────────────────────
 register("config-contexts", [
-  { id: "cfx-0000-0000-0000-000000000001", name: "Global Defaults", weight: 1000, is_active: true, description: "Baseline configuration" },
+  { id: "00000000-0000-4000-8000-000000007001", name: "Global Defaults", weight: 1000, is_active: true, description: "Baseline configuration", data: {} },
 ]);
 
 register("config-context-bindings", []);
 
 // ── Webhooks ─────────────────────────────────────────────────────────────────
+export const demoWebhookEvents = [
+  { group: "inventory", prefix: "inventory", object: "tenant", actions: ["created", "updated", "deleted"] },
+  { group: "connections", prefix: "connection", object: "session", actions: ["created", "activated", "disconnected", "failed", "terminated"] },
+  { group: "sync", prefix: "sync", object: "mapping", actions: ["created", "updated", "deleted"] },
+].flatMap(({ group, prefix, object, actions }) =>
+  actions.map(action => ({ group, object, action, value: `${prefix}.${object}.${action}` })),
+) satisfies components["schemas"]["WebhookEventCatalogItemResponse"][];
+
 register("webhooks", [
-  { id: "wh-0000-0000-0000-000000000001", name: "Audit Sink", url: "https://hooks.piping.demo/audit", enabled: true, event_types: ["session.started", "session.ended"] },
-]);
+  {
+    id: "wh-0000-0000-0000-000000000001", name: "Audit Sink", target_url: "https://hooks.demo.invalid/audit",
+    enabled: true, secret_set: false, created_at: iso(120), updated_at: iso(120),
+    event_types: demoWebhookEvents.filter(event => event.group === "connections").map(event => event.value),
+  },
+] satisfies components["schemas"]["WebhookSubscriptionResponse"][]);
 
 // ── User settings: personal credentials + API tokens ─────────────────────────
+export const demoTokenScopes = ([
+  ["read", "inventory"], ["update", "inventory"], ["read", "connection_target"],
+  ["connect", "connection_target"], ["cctv", "view"], ["cctv", "recordings"],
+] as const).map(([action, resource_type]) => {
+  const value = `${action}:${resource_type}`;
+  return { action, resource_type, label: value, value };
+}) satisfies components["schemas"]["UserApiTokenScopeCatalogItemResponse"][];
+
 register("user/settings/credentials", [
   { id: "pc-0000-0000-0000-000000000001", user_id: "u-admin", protocol: "ssh", name: "My SSH key", is_default: true, params: { credentials: { username: "admin" } } },
   { id: "pc-0000-0000-0000-000000000002", user_id: "u-admin", protocol: "rdp", name: "Corp RDP", is_default: false, params: { credentials: { username: "admin" } } },
@@ -556,9 +611,9 @@ register("monitoring/profiles", [
 ].map(({ exporter_id, ...profile }) => ({ ...profile, enabled: true, description: null, metric_set_id: null, query_source_id: null, alert_source_id: null, created_at: iso(60 * 24 * 5), updated_at: iso(120), items: [{ id: `${profile.id}-item`, profile_id: profile.id, exporter_id, enabled: true, sort_order: 0, labels: {}, job: null }] })));
 
 register("monitoring/profile-assignments", [
-  { id: "ea-0000-0000-0000-000000000001", profile_id: "profile-node", scope_id: "role-srv-0000-0000-0000-000000000001", scope_type: "role", enabled: true, weight: 100 },
-  { id: "ea-0000-0000-0000-000000000003", profile_id: "profile-snmp", scope_id: "role-rtr-0000-0000-0000-000000000004", scope_type: "role", enabled: false, weight: 80 },
-  { id: "ea-0000-0000-0000-000000000004", profile_id: "profile-node", scope_id: "site-fra-0000-0000-0000-000000000002", scope_type: "site", enabled: true, weight: 60 },
+  { id: "ea-0000-0000-0000-000000000001", profile_id: "profile-node", scope_id: "00000000-0000-4000-8000-000000005501", scope_type: "role", enabled: true, weight: 100 },
+  { id: "ea-0000-0000-0000-000000000003", profile_id: "profile-snmp", scope_id: "00000000-0000-4000-8000-000000005504", scope_type: "role", enabled: false, weight: 80 },
+  { id: "ea-0000-0000-0000-000000000004", profile_id: "profile-node", scope_id: "00000000-0000-4000-8000-000000005002", scope_type: "site", enabled: true, weight: 60 },
 ].map(assignment => ({ ...assignment, target: null, created_at: iso(60 * 24 * 5), updated_at: iso(120) })));
 
 register("automation-secrets", [{
@@ -576,7 +631,7 @@ register("automation-secrets", [{
 // group for an external PostgreSQL exporter. Nothing here resolves to a host.
 register("monitoring/static-target-groups", [
   {
-    id: "stg-0000-0000-0000-000000000001", name: "Istio metrics endpoints", slug: "istio-metrics",
+    id: "s00000000-0000-4000-8000-000000005201", name: "Istio metrics endpoints", slug: "istio-metrics",
     exporter_id: "exp-istio-0000-0000-0000-000000000004", exporter_slug: "istio", exporter_name: "Istio metrics",
     description: "EU ClusterIP endpoints and RU NodePorts for the four Istio scrape pools", owner: "Monitoring",
     scheme: "http", default_port: null, metrics_path: "/metrics", job: null, labels: { source: "istio" },
@@ -594,7 +649,7 @@ register("monitoring/static-target-groups", [
     created_at: iso(60 * 24 * 4), updated_at: iso(45),
   },
   {
-    id: "stg-0000-0000-0000-000000000002", name: "External PostgreSQL exporter", slug: "external-postgres",
+    id: "s00000000-0000-4000-8000-000000005202", name: "External PostgreSQL exporter", slug: "external-postgres",
     exporter_id: "exp-node-0000-0000-0000-000000000001", exporter_slug: "node", exporter_name: "Node Exporter",
     description: "postgres_exporter next to the managed database", owner: "Database team",
     scheme: "https", default_port: 9187, metrics_path: "/metrics", job: "external-postgres", labels: { env: "production" },
@@ -728,7 +783,7 @@ register("monitoring/metric-queries", [
 ] satisfies components["schemas"]["MetricQueryItem"][]);
 
 register("monitoring/metric-set-assignments", [
-  { id: "msa-0000-0000-0000-000000000001", enabled: true, metric_set_id: "ms-0000-0000-0000-000000000001", metric_set_name: "Host vitals", scope_type: "role", scope_id: "role-srv-0000-0000-0000-000000000001", weight: 100, created_at: iso(60 * 24 * 6), updated_at: iso(60 * 24) },
+  { id: "msa-0000-0000-0000-000000000001", enabled: true, metric_set_id: "ms-0000-0000-0000-000000000001", metric_set_name: "Host vitals", scope_type: "role", scope_id: "00000000-0000-4000-8000-000000005501", weight: 100, created_at: iso(60 * 24 * 6), updated_at: iso(60 * 24) },
 ]);
 
 // ── Playbook execution environments ──────────────────────────────────────────
@@ -744,7 +799,7 @@ register("playbooks/projects", [{
 }] satisfies components["schemas"]["Project"][]);
 
 register("playbooks/job-templates", [{
-  id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo check", enabled: true,
+  id: "00000000-0000-4000-8000-000000000197", name: "Synthetic certificate check", enabled: true,
   project_id: "00000000-0000-4000-8000-000000000196", playbook_paths: ["site.yml"], workdir: ".",
   execution_environment_id: "00000000-0000-4000-8000-000000000205", revision: { kind: "current" },
   inventory: { kind: "native", sources: ["inventory.ini"] },
@@ -762,17 +817,25 @@ register("playbooks/job-templates", [{
   execution_environment_id: "00000000-0000-4000-8000-000000000205", revision: { kind: "current" },
   inventory: { kind: "native", sources: ["inventory.ini"] },
   options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 },
+}, {
+  id: "00000000-0000-4000-8000-000000000220", name: "Synthetic managed check", enabled: true,
+  project_id: "00000000-0000-4000-8000-000000000196", playbook_paths: ["site.yml"], workdir: ".",
+  execution_environment_id: "00000000-0000-4000-8000-000000000205", revision: { kind: "current" },
+  inventory: { kind: "managed", target_set_id: "00000000-0000-4000-8000-000000000201" },
+  options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 },
 }] satisfies components["schemas"]["JobTemplate"][]);
 
 register("playbooks/run-groups", [{
-  id: "00000000-0000-4000-8000-000000000198", template_id: "00000000-0000-4000-8000-000000000218", status: "succeeded", trigger_kind: "manual",
+  id: SYNTHETIC_RUN_GROUP_ID, template_id: "00000000-0000-4000-8000-000000000218", status: "succeeded", trigger_kind: "manual",
+  dispatch_id: "00000000-0000-4000-8000-000000000199",
+  requested_by_user_id: "a1000000-0000-4000-8000-000000000001",
   launch_spec: { template_id: "00000000-0000-4000-8000-000000000218", project_id: "00000000-0000-4000-8000-000000000216", revision_id: "00000000-0000-4000-8000-000000000217", tree_sha256: "0".repeat(64), execution_environment_id: "00000000-0000-4000-8000-000000000205", image: "synthetic-demo", image_digest: "synthetic-demo", inventory: { kind: "native", sources: ["inventory.ini"] }, options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 }, playbook_paths: ["site.yml"], targets: [], workdir: "." },
   total_runs: 1, succeeded_runs: 1, failed_runs: 0, canceled_runs: 0, timeout_runs: 0, unreported_runs: 0, dispatch_attempt: 1,
   metadata: { synthetic: true }, created_at: iso(60), updated_at: iso(58), started_at: iso(59), finished_at: iso(58),
 }] satisfies components["schemas"]["PlaybookRunGroup"][]);
 
 register("playbooks/runs", [{
-  id: "00000000-0000-4000-8000-000000000203", run_group_id: "00000000-0000-4000-8000-000000000198",
+  id: "00000000-0000-4000-8000-000000000203", run_group_id: SYNTHETIC_RUN_GROUP_ID,
   hostname: "Synthetic demo host",
   status: "succeeded", attempt: 1, source_id: "00000000-0000-4000-8000-000000000201", source_kind: "manual",
   target_id: "00000000-0000-4000-8001-000000000001", target_kind: "device", target_name: "web-prod-01",
@@ -797,7 +860,7 @@ register("playbooks/service-principals", [
   { id: "00000000-0000-4000-8000-000000000303", name: "Legacy backup identity", description: null, status: "revoked" },
 ]);
 register("playbooks/target-sets", [
-  { id: "00000000-0000-4000-8000-000000000201", name: "Synthetic demo targets", mode: "static", entity_kind: "connection_target", selector: {}, created_at: iso(1440), updated_at: iso(60), resolved_count: 2, usage: { job_templates: [{ id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo job" }], assignments: [], schedules: [{ id: "00000000-0000-4000-8000-000000000200", name: "Synthetic demo schedule" }] }, created_by_username: "demo", updated_by_username: "demo" },
+  { id: "00000000-0000-4000-8000-000000000201", name: "Synthetic demo targets", mode: "static", entity_kind: "connection_target", selector: {}, created_at: iso(1440), updated_at: iso(60), resolved_count: 2, usage: { job_templates: [{ id: "00000000-0000-4000-8000-000000000197", name: "Synthetic demo job" }, { id: "00000000-0000-4000-8000-000000000220", name: "Synthetic managed check" }], assignments: [], schedules: [{ id: "00000000-0000-4000-8000-000000000200", name: "Synthetic demo schedule" }] }, created_by_username: "demo", updated_by_username: "demo" },
   { id: "00000000-0000-4000-8000-000000000206", name: "Active hosts with an address", mode: "dynamic", entity_kind: "connection_target", selector: { status: ["active"], address_bound: true }, created_at: iso(2880), updated_at: iso(120), resolved_count: 0, usage: { job_templates: [], assignments: [], schedules: [] }, created_by_username: "demo", updated_by_username: "demo" },
   { id: "00000000-0000-4000-8000-000000000207", name: "Single host", mode: "static", entity_kind: "connection_target", selector: {}, created_at: iso(4320), updated_at: iso(180), resolved_count: 1, usage: { job_templates: [], assignments: [], schedules: [] }, created_by_username: "demo", updated_by_username: null },
   { id: "00000000-0000-4000-8000-000000000208", name: "Large fleet", mode: "dynamic", entity_kind: "connection_target", selector: { region: ["eu-west"] }, created_at: iso(5760), updated_at: iso(240), resolved_count: 1000, usage: { job_templates: [], assignments: [], schedules: [] }, created_by_username: "demo", updated_by_username: "demo" },
@@ -809,6 +872,7 @@ register("playbooks/target-sets", [
 // obvious seed, and it is what `compose.yaml` builds.
 register("playbooks/execution-environments", [
   { id: "00000000-0000-4000-8000-000000000205", name: "Synthetic demo environment", description: "Demo only; no runner is started.", image: "piping-ansible-runner:local", pull_policy: "if_not_present", runner_group: "default", enabled: true, env: {}, settings: {}, metadata: {}, created_at: iso(60 * 24 * 30), updated_at: iso(60 * 24 * 2) },
+  { id: "00000000-0000-4000-8000-000000000206", name: "Packaged Ansible", description: "Installation-owned runner image shipped with Piping.", image: "piping-ansible-runner@sha256:9f2c4b7e1a3d5f6078b9c2e4d6a8f0b1c3e5d7f9a2b4c6e8d0f1a3b5c7e9d2f4", pull_policy: "never", runner_group: "default", enabled: true, env: {}, settings: {}, metadata: { system: true, owner: "packaged_runner" }, created_at: iso(60 * 24 * 30), updated_at: iso(60) },
 ]);
 
 // ── Sync providers, mapping versions and pull schedules ──────────────────────
@@ -818,6 +882,38 @@ register("playbooks/execution-environments", [
 // does not contain the search fixture's label: the list filter therefore drops
 // the row and only the id lookup can still open it.
 const DEMO_SYNC_PROVIDER_ID = "7f1e1b2a-0000-4000-8000-000000000001";
+const demoSourceResource: components["schemas"]["SourceResourceSchema"] = {
+  entity: "dcim.devices",
+  operations: ["read_one", "read_page"],
+  fields: [{
+    name: "name", value: { kind: "scalar", scalar: "text" },
+    required: true, nullable: false, read_only: true, constraints: {}, description: "Device name",
+  }],
+  unmapped_operations: [],
+};
+
+export const demoInventoryTargets: components["schemas"]["LocalInventoryResource"][] = [
+  { source_entity: demoSourceResource.entity, target_entity: "devices", fields: [
+    { name: "name", field_type: "string", required: true },
+    { name: "serial", field_type: "string", required: false },
+  ] },
+  { source_entity: "dcim.sites", target_entity: "sites", fields: [
+    { name: "name", field_type: "string", required: true },
+    { name: "slug", field_type: "string", required: true },
+  ] },
+];
+
+export function demoSourceCatalogue(id: string, direction: "pull" | "push" | "bidirectional"): components["schemas"]["SourceCatalogueResponse"] | undefined {
+  if (id !== DEMO_SYNC_PROVIDER_ID) return undefined;
+  return {
+    catalogue: { coverage: "partial", resources: [demoSourceResource] },
+    capabilities: direction === "pull"
+      ? [{ entity: demoSourceResource.entity, operations: demoSourceResource.operations, fields: demoSourceResource.fields.map(field => field.name) }]
+      : [],
+    rule_applied: false,
+  };
+}
+
 export function demoSourcePrincipal(id: string): components["schemas"]["SourceServicePrincipalResponse"] | undefined {
   if (id !== DEMO_SYNC_PROVIDER_ID || !findById("providers", id)) return undefined;
   return {
@@ -851,7 +947,7 @@ register("sync/mapping-configurations", [{
   target: { kind: "local_inventory" },
   status: "active",
   direction: "pull",
-  conflict_mode: "netbox_wins",
+  conflict_mode: "source_wins",
   absence_policy: "retain_and_report",
   entity_mappings: [],
   created_at: iso(120),

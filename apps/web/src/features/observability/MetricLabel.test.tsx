@@ -177,11 +177,25 @@ describe("HostAvailabilityIndicator", () => {
     });
   }
 
-  it("renders a named dot, with no visible label or metric value", () => {
+  it("renders a named icon, with no visible label or metric value", () => {
     const sample = availability();
     render(<HostAvailabilityIndicator selection={selection(sample)} entry={hostEntry({ metrics: [sample] })} showNoData />);
     const indicator = screen.getByRole("img", { name: "Host reachable" });
     expect(indicator.textContent).toBe("");
+  });
+
+  it("explains a missing ping without presenting a successful scrape as reachability", () => {
+    const ping = nativePing({ value: null });
+    const scrape = availability();
+    const entry = hostEntry({ metrics: [scrape, ping] });
+    const { rerender } = render(<HostAvailabilityIndicator selection={selection(ping)} entry={entry} showNoData />);
+    expect(screen.getByRole("img", { name: /No recent ping data/ })).toBeVisible();
+    rerender(<HostAvailabilityIndicator selection={selection(ping)} entry={entry} showNoData={false} />);
+    expect(screen.queryByRole("img")).toBeNull();
+    rerender(<HostAvailabilityIndicator selection={selection(scrape)} entry={entry} showNoData />);
+    expect(screen.getByRole("img", { name: "Host reachable" })).toBeVisible();
+    rerender(<HostAvailabilityIndicator selection={selection(availability({ query: "changed" }))} entry={entry} showNoData />);
+    expect(screen.queryByRole("img", { name: "Host reachable" })).toBeNull();
   });
 
   it("does not use a cached metric outside the authorized selection, even with the same query", () => {
@@ -222,7 +236,7 @@ describe("HostAvailabilityIndicator", () => {
   it("does not fall back to scrape health when the selected ping has no binding", () => {
     const scrape = availability({ query: "up", source_type: "zabbix" });
     const unbound = nativePing({ options: { native_ping_max_age_seconds: 120 } });
-    const selected = { ...selection(scrape, unbound), resolved_source_types: ["zabbix"] };
+    const selected = { ...selection(unbound), resolved_source_types: ["zabbix"] };
     expect(resolveHostAvailability(selected, hostEntry({ metrics: [scrape] }), now).state).toBe("unknown");
   });
 

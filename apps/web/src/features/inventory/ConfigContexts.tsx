@@ -24,6 +24,9 @@ import { PageActions } from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
@@ -32,7 +35,7 @@ import DataTable, {
   type DataTableSortState,
 } from "@/shared/ui-shared/DataTable";
 import { boolFilterOptions } from "@/shared/ui-shared/dataTableLocal";
-import FormField from "@/shared/ui-shared/FormField";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import {
   sanitizeDataTableColumnFilters,
   sanitizeDataTableSortState,
@@ -47,17 +50,14 @@ import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
 import ConfigContextScopeBindings from "@/features/inventory/components/config-contexts/ConfigContextScopeBindings";
 import CodeEditor from "@/shared/ui-shared/CodeEditor";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { Button } from "@/shared/ui-primitives/button";
-import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Label } from "@/shared/ui-primitives/label";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { cn } from "@/shared/lib/utils";
 import {
   Plus, Trash2, Layers, AlertCircle, CheckCircle2, Pencil, Download,
 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel,
-  AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogContent, AlertDialogDescription,
   AlertDialogHeader, AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
 
@@ -115,6 +115,7 @@ const ConfigContexts = () => {
       }),
   });
   const contexts = useMemo(() => contextsQuery.data?.items ?? [], [contextsQuery.data]);
+  const filtered = Boolean(searchQuery.trim() || filterParams.is_active);
   // `null` = closed; `{ id: undefined }` is never used — `editing` carries the
   // full row when editing and `undefined` when creating, while `dialogOpen`
   // gates visibility so the form keeps its draft during the close animation.
@@ -237,7 +238,7 @@ const ConfigContexts = () => {
       render: (c) => canUpdate || canDelete ? (
         <RowActions label={`${t("actions")}: ${c.name}`} {...triggerProps(c.id)}>
           {canUpdate && <DropdownMenuItem onSelect={() => { restoreFocus(); openEdit(c); }}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
-          {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTarget(c)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+          {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteTarget(c)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
         </RowActions>
       ) : null,
     },
@@ -246,8 +247,8 @@ const ConfigContexts = () => {
   const content = (
     <div className="flex min-w-0 flex-col gap-4">
         <PageActions>{canCreate ? (
-            <Button size="sm" className="h-9 text-sm gap-1.5" onClick={openCreate}>
-              <Plus className="h-3 w-3" /> {t("configContexts.newContext")}
+            <Button onClick={openCreate}>
+              <Plus /> {t("configContexts.newContext")}
             </Button>
            ) : null}</PageActions>
 
@@ -267,10 +268,8 @@ const ConfigContexts = () => {
         emptyState={
           <EmptyState
             icon={Layers}
-            title={searchQuery ? t("configContexts.noResults") : t("configContexts.selectOrCreate")}
-            description={searchQuery ? undefined : t("configContexts.emptyHint")}
-            actionLabel={searchQuery || !canCreate ? undefined : t("configContexts.newContext")}
-            onAction={searchQuery || !canCreate ? undefined : openCreate}
+            title={t(filtered ? "configContexts.noResults" : "configContexts.selectOrCreate")}
+            description={filtered ? undefined : t("configContexts.emptyHint")}
           />
         }
         toolbar={
@@ -313,7 +312,7 @@ const ConfigContexts = () => {
                 {t("configContexts.deleteConfirm", { name: deleteTarget.name })}
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter>
+            <DialogFooter>
               <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -321,7 +320,7 @@ const ConfigContexts = () => {
               >
                 {t("delete")}
               </AlertDialogAction>
-            </AlertDialogFooter>
+            </DialogFooter>
           </AlertDialogContent>
         </AlertDialog>
       )}
@@ -396,10 +395,7 @@ const ConfigContextEditor = ({
     : lastValidSnapshot
       ? { revision: lastValidSnapshot.revision, parsed: lastValidSnapshot.parsed, stale: true }
       : null;
-  const previewSerialized = useMemo(
-    () => (previewSnapshot ? serializeStructured(previewSnapshot.parsed, previewFormat) : null),
-    [previewSnapshot, previewFormat],
-  );
+  const previewSerialized = previewSnapshot ? serializeStructured(previewSnapshot.parsed, previewFormat) : null;
   const weightValid = Number.isInteger(draft.weight) && draft.weight >= 0 && draft.weight <= 32767;
   const hasData = draft.data.trim().length > 0 && draft.data.trim() !== "{}";
 
@@ -496,9 +492,8 @@ const ConfigContextEditor = ({
           />
         </FormField>
 
-        {/* Weight + active */}
-        <div className="grid grid-cols-[120px_1fr] gap-3 items-end">
-          <FormField label={t("configContexts.weight")} htmlFor="config-context-weight">
+        <FormField label={t("configContexts.weight")} htmlFor="config-context-weight" error={!weightValid && t("configContexts.invalidWeight")}>
+          <FormFieldControl>
             <Input
               id="config-context-weight"
               type="number"
@@ -506,29 +501,14 @@ const ConfigContextEditor = ({
               min={0}
               max={32767}
               step={1}
-              className="h-9 text-sm font-mono tabular-nums"
+              className="max-w-40 font-mono tabular-nums"
               value={draft.weight}
               onChange={(e) => set("weight", Number(e.target.value) || 0)}
-              aria-label={t("configContexts.weight")}
-              aria-invalid={!weightValid}
-              aria-describedby={!weightValid ? "config-context-weight-error" : undefined}
             />
-            {!weightValid && <p id="config-context-weight-error" className="text-xs text-status-negative">{t("configContexts.invalidWeight")}</p>}
-          </FormField>
-          <div className="flex items-center gap-2 h-9">
-            <Switch
-              id="config-context-active"
-              checked={draft.active}
-              onCheckedChange={(v) => set("active", v)}
-            />
-            <Label htmlFor="config-context-active" className="text-sm cursor-pointer">
-              {draft.active ? t("configContexts.active") : t("configContexts.inactive")}
-            </Label>
-          </div>
-        </div>
-        <p className="text-xs text-muted-foreground leading-snug">
-          {t("configContexts.activeHint")}
-        </p>
+          </FormFieldControl>
+        </FormField>
+        <SwitchRow label={t("enabled")} checked={draft.active}
+          description={t("configContexts.activeHint")} onCheckedChange={v => set("active", v)} />
 
         {/* JSON data */}
         <FormSection title={t("configContexts.contextData")} action={

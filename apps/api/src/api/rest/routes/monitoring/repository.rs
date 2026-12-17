@@ -2521,7 +2521,7 @@ pub(super) async fn list_metric_set_items(
         FROM monitoring_metric_set_item i
         JOIN monitoring_metric_query q ON q.id = i.metric_query_id
         WHERE i.metric_set_id = ANY($1::uuid[])
-        ORDER BY i.metric_set_id, i.sort_order, q.name
+        ORDER BY i.metric_set_id, i.sort_order, q.name, i.id
         "#,
     )
     .bind(metric_set_ids)

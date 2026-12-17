@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import en from "@/shared/i18n/locales/en";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import type { ConnConfRecord } from "../api";
@@ -102,7 +103,7 @@ describe("connection configuration pages", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Continue editing"}));
     expect(screen.getByRole("combobox", {name: "Protocol"})).toHaveTextContent("RDP");
     fireEvent.click(screen.getByRole("button", {name: "Cancel"}));
-    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Discard"}));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", {name: "Leave without saving"}));
     expect(await screen.findByRole("heading", {name: "Linux SSH"})).toBeInTheDocument();
     expect(api.updateRecord).not.toHaveBeenCalled();
   });
@@ -161,6 +162,21 @@ describe("connection configuration pages", () => {
     expect(within(screen.getByRole("banner")).getByRole("link", { name: "Create configuration" })).toHaveAttribute("href", "/connections/config/new");
   });
 
+  it("counts the visible configurations once and returns to search on reset", async () => {
+    renderPages("/connections/config");
+    const row = await screen.findByRole("link", { name: "Linux SSH" });
+    expect(row.closest("tr")).not.toHaveAttribute("tabindex");
+    expect(screen.getAllByText("1 item")).toHaveLength(1);
+    const search = screen.getByRole("textbox", { name: /Search configurations/ });
+    fireEvent.change(search, { target: { value: "not-here" } });
+    expect(screen.getByText("0 items")).toBeInTheDocument();
+    expect(screen.queryByText("No configurations yet")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("");
+    expect(screen.getByRole("link", { name: "Linux SSH" })).toHaveAttribute("href", "/connections/config/linux");
+  });
+
   it("canonical configuration edit activates its routed editor", async () => {
     renderPages("/connections/config/linux");
     fireEvent.click(await screen.findByRole("link", { name: "Edit" }));
@@ -199,7 +215,7 @@ describe("connection configuration pages", () => {
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Failed to load connection configurations");
     expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();
-    expect(screen.queryByText(/0 records/)).not.toBeInTheDocument();
+    expect(screen.queryByText("0 items")).not.toBeInTheDocument();
   });
 
   it("keeps secondary identity instead of a raw UUID for an unresolved base record and owner", async () => {
@@ -215,7 +231,7 @@ describe("connection configuration pages", () => {
 
   it.each(["new", "linux/edit"])("denies direct editor access without mutation permissions: %s", async path => {
     renderPages(`/connections/config/${path}`, true);
-    expect(await screen.findByRole("heading", { level: 1, name: "You don't have access to this section" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { level: 1, name: en.accessDenied.title })).toBeInTheDocument();
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
     expect(screen.queryByRole("textbox", {name: /^Name/})).not.toBeInTheDocument();
     expect(api.createRecord).not.toHaveBeenCalled();

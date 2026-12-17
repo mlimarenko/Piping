@@ -12,8 +12,10 @@ import PageChrome from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
-import DataTable from "@/shared/ui-shared/DataTable";
 import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import DataTable from "@/shared/ui-shared/DataTable";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import { Badge } from "@/shared/ui-primitives/badge";
 import {
   AlertDialog,
@@ -21,7 +23,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -30,8 +31,8 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/shared/ui-primitives/popover";
-import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { useSearchParam } from "@/shared/search/useSearchParam";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
@@ -46,21 +47,21 @@ import {
 } from "@/features/inventory/syncMappingsTableConfig";
 import type { MappingConfiguration } from "@/shared/api/types";
 import {
+  isEditableMappingVersion,
   listMappingConfigurations,
   deleteMappingConfiguration,
 } from "@/features/inventory/sync-mapping-api";
-import { getProvider, isCanonicalNotFound } from "@/features/inventory/sync-api";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
+import SyncSourceReference from "./SyncSourceReference";
 import {
-  isSyncId,
-  syncProviderQueryKey,
-  syncSourceDetailHref,
+  syncInFlightRunHref,
   syncSectionLinks,
+  syncSourceDetailHref,
   SYNC_PROVIDER_PARAM,
 } from "./syncSections";
 import {
   SYNC_MAPPINGS_ROUTE,
-  syncMappingNavigation,
+  syncMappingHref,
   type SyncMappingMode,
 } from "./syncMappingRoutes";
 /**
@@ -148,6 +149,11 @@ interface SyncMappingListProps {
 }
 
 const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
+  const { scopeKey } = usePermissions();
+  return <SyncMappingListState key={JSON.stringify([providerId, scopeKey])} providerId={providerId} />;
+};
+
+const SyncMappingListState = ({ providerId }: SyncMappingListProps) => {
   const location = useLocation();
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -172,7 +178,7 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
       { replace },
     );
   };
-  const search = searchParams.get(RULE_SEARCH_PARAM) ?? "";
+  const { search, searchField } = useSearchParam(RULE_SEARCH_PARAM, RULE_PAGE_PARAM);
   const debouncedSearch = useDebouncedValue(search).trim();
 
   const directionFilter = parseDirection(searchParams.get(RULE_DIRECTION_PARAM));
@@ -217,17 +223,20 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
 
   const deleteMutation = useApiMutation({
     mutationFn: (id: string) => deleteMappingConfiguration(id),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ["sync", "mapping-configurations"] });
-      notify("success", t("sync.mapping.deleted", "Configuration deleted"));
-      setDeleteTarget(null);
-    },
-    onError: () => notify("error", t("sync.mapping.deleteFailed", "Delete failed")),
   });
 
+  const deleteCurrent = !!deleteTarget && query.isSuccess && !query.isFetching &&
+    query.data.items.some(version => version.id === deleteTarget.latest.id && isEditableMappingVersion(version));
   const handleDelete = () => {
-    if (!deleteTarget || !canDelete || deleteMutation.isPending) return;
-    deleteMutation.mutate(deleteTarget.latest.id);
+    if (!deleteTarget || !deleteCurrent || !canDelete || deleteMutation.isPending) return;
+    deleteMutation.mutate(deleteTarget.latest.id, {
+      onSuccess: () => {
+        void qc.invalidateQueries({ queryKey: ["sync", "mapping-configurations"] });
+        notify("success", t("sync.mapping.deleted", "Configuration deleted"));
+        setDeleteTarget(null);
+      },
+      onError: () => notify("error", t("sync.mapping.deleteFailed", "Delete failed")),
+    });
   };
 
   /**
@@ -250,8 +259,7 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
         : `${SYNC_MAPPINGS_ROUTE}/new`;
       void navigate(editorTarget(pathname));
     } else {
-      const target = syncMappingNavigation(location, id, mode);
-      void navigate({ ...target, ...editorTarget(target.pathname) });
+      void navigate(editorTarget(syncMappingHref(id, mode)));
     }
   };
 
@@ -279,7 +287,9 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
       label: t("sync.mapping.nameColumn", "Name"),
       getSortValue: (group: GroupedConfig) => group.name,
       render: (group: GroupedConfig) => (
-        <span className="text-sm font-medium text-foreground">{group.name}</span>
+        <CatalogNameButton asChild>
+          <Link to={editorTarget(syncMappingHref(group.latest.id, "readonly"))}>{group.name}</Link>
+        </CatalogNameButton>
       ),
     },
     {
@@ -347,7 +357,11 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
               </PopoverContent>
             </Popover>
           )}
-          <InFlightStatus count={group.latest.in_flight_job_count} providerId={group.provider_id} />
+          <InFlightStatus
+            count={group.latest.in_flight_job_count}
+            jobId={group.latest.in_flight_job_id}
+            providerId={group.provider_id}
+          />
         </div>
       ),
     },
@@ -368,16 +382,16 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
           key: "provider_id",
           label: t("sync.mapping.providerLabel", "Provider"),
           getSortValue: (group: GroupedConfig) => group.provider_id,
-          render: (group: GroupedConfig) => <SourceCell providerId={group.provider_id} />,
+          render: (group: GroupedConfig) => <SyncSourceReference providerId={group.provider_id} linkToSource />,
         }]),
     {
       key: "actions",
       label: "",
       excludeFromSettings: true,
-      render: (group: GroupedConfig) => canUpdate || canDelete ? (
+      render: (group: GroupedConfig) => isEditableMappingVersion(group.latest) && (canUpdate || canDelete) ? (
         <RowActions label={`${t("actions")}: ${group.name}`} {...triggerProps(group.logical_id)}>
           {canUpdate && <DropdownMenuItem onSelect={() => navToEditor(group.latest.id, "edit")}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
-          {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteTarget(group)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+          {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteTarget(group)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
         </RowActions>
       ) : null,
     },
@@ -389,15 +403,13 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
   const table = (
     <DataTable
       tableId="inventory.syncMappings"
-      className="max-h-[65dvh] min-h-0"
+      rowViewport="bounded"
       columns={columns}
       data={pagedGroups}
       getRowKey={(g) => g.logical_id}
-      onRowClick={(group) => navToEditor(group.latest.id, "readonly")}
       loading={query.isLoading}
-      // The table's error state owns the message. A backend body can carry
-      // private detail, so only the fact of the failure is passed down.
-      error={query.isError ? (denied ? t("inventory.sync.sourceDetail.readForbidden") : true) : undefined}
+      error={query.isError}
+      errorDescription={denied ? t("inventory.sync.sourceDetail.readForbidden") : undefined}
       onRetry={denied ? undefined : () => query.refetch()}
       sortState={sortState}
       onSortChange={(next) => {
@@ -440,19 +452,12 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
             "sync.mapping.noConfigurationsDescription",
             "Create your first configuration to define how fields sync.",
           ) : undefined}
-          actionLabel={completeList && canCreate && !filtered && !scopeProviderId ? t("sync.mapping.newConfig", "New Configuration") : undefined}
-          onAction={canCreate ? () => navToEditor("", "create") : undefined}
         />
       }
       toolbar={
         <>
           <SearchInput
-            value={search}
-            onValueChange={(value) => updateRuleParams((params) => {
-              if (value) params.set(RULE_SEARCH_PARAM, value);
-              else params.delete(RULE_SEARCH_PARAM);
-              params.delete(RULE_PAGE_PARAM);
-            }, true)}
+            {...searchField}
             placeholder={t("sync.mapping.searchPlaceholder", "Search configurations…")}
           />
           {/* The section owns its heading; the create action still belongs here
@@ -481,16 +486,16 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
         <AlertDialogHeader>
           <AlertDialogTitle>{t("sync.mapping.deleteTitle", "Delete configuration")}</AlertDialogTitle>
           <AlertDialogDescription>
-            {t("sync.mapping.confirmDelete", "Delete this configuration?")}
-            {" "}{deleteTarget?.name}
+            {deleteTarget?.name} v{deleteTarget?.latest.version}.{" "}
+            {t(!deleteCurrent && !query.isFetching ? "sync.mapping.deleteUnconfirmed" : "sync.mapping.confirmDelete")}
           </AlertDialogDescription>
         </AlertDialogHeader>
-        <AlertDialogFooter>
+        <DialogFooter>
           <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
-          <AlertDialogAction disabled={!canDelete || deleteMutation.isPending} onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
+          <AlertDialogAction disabled={!deleteCurrent || !canDelete || deleteMutation.isPending} onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
             {t("delete")}
           </AlertDialogAction>
-        </AlertDialogFooter>
+        </DialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   );
@@ -513,12 +518,8 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
         description={t("inventory.sync.description")}
         actions={
           canCreate ? (
-            <Button
-              size="sm"
-              className="h-9 text-sm gap-1"
-              onClick={() => navToEditor("", "create")}
-            >
-              <Plus className="h-3 w-3" />
+            <Button onClick={() => navToEditor("", "create")}>
+              <Plus />
               {t("sync.mapping.newConfig", "New Configuration")}
             </Button>
           ) : undefined
@@ -535,77 +536,27 @@ const SyncMappingList = ({ providerId }: SyncMappingListProps) => {
   );
 };
 
-// ── Source cell ──────────────────────────────────────────────────────────────
-
-interface SourceCellProps {
-  providerId: string;
-}
-
-/**
- * Readable source name for a global rules row. Only UUIDs address the provider
- * API; an unreadable id is never sent. The name is a read of the same canonical
- * provider record the source detail shows (`syncProviderQueryKey`), deduplicated
- * across rows. A failed read is stated as unavailable, never as a raw backend
- * error, and the UUID stays as the copyable secondary identifier.
- */
-const SourceCell = ({ providerId }: SourceCellProps) => {
-  const { t } = useTranslation();
-  const { scopeKey } = usePermissions();
-  const location = useLocation();
-  const valid = isSyncId(providerId);
-  const providerQuery = useQuery({
-    queryKey: syncProviderQueryKey(providerId, scopeKey),
-    queryFn: () => getProvider(providerId),
-    enabled: valid,
-    retry: false,
-  });
-  const status = providerQuery.error instanceof ApiError ? providerQuery.error.status : undefined;
-  const denied = status === 401 || status === 403;
-  const missing = isCanonicalNotFound(providerQuery.error);
-  const name = providerQuery.isSuccess ? providerQuery.data.name : undefined;
-  const label = name ?? (!valid
-    ? t("inventory.sync.sourceDetail.notFound", "Source not found")
-    : providerQuery.isError
-      ? denied
-        ? t("inventory.sync.sourceDetail.readForbidden", "Source access denied")
-        : missing
-          ? t("inventory.sync.sourceDetail.notFound", "Source not found")
-          : t("sync.mapping.sourceNameUnavailable", "Source name unavailable")
-      : t("loading"));
-
-  return (
-    <span className="flex min-w-0 flex-col gap-0.5">
-      <Link
-        to={syncSourceDetailHref(providerId, "overview", location)}
-        className="truncate text-sm font-medium text-foreground hover:text-primary"
-      >
-        {label}
-      </Link>
-      <span className="group/inspector-row inline-flex min-w-0 items-center gap-1">
-        <span className="break-all font-mono text-[11px] text-muted-foreground">{providerId}</span>
-        <InspectorCopyButton label={t("sync.mapping.providerLabel", "Provider")} value={providerId} />
-      </span>
-    </span>
-  );
-};
-
 // ── In-flight status ─────────────────────────────────────────────────────────
 
 interface InFlightStatusProps {
   count: number | null | undefined;
+  /** Newest queued or running job pinned to this exact version, when observed. */
+  jobId?: string | null;
   providerId: string;
 }
 
 /**
- * Truthful in-flight count. The mapping API reports a count, not run ids, and
- * the current wire constant is 0 even while a run is seeded, so 0/absent is an
- * unknown, not "no runs": only a positive count is displayed. The label links to
- * the source's run section, which exists independently of this mapping version.
+ * Truthful in-flight count of the displayed version. The count names persisted
+ * queued or running jobs, not worker liveness, and only a positive count is
+ * shown. The link goes to the exact run the server identified; a missing or
+ * unusable id keeps the count without a destination rather than pointing at the
+ * source's generic run list.
  */
-const InFlightStatus = ({ count, providerId }: InFlightStatusProps) => {
+const InFlightStatus = ({ count, jobId, providerId }: InFlightStatusProps) => {
   const { t } = useTranslation();
   const location = useLocation();
   if (typeof count !== "number" || count <= 0) return null;
+  const runHref = syncInFlightRunHref(providerId, jobId, location);
 
   return (
     <span className="inline-flex flex-wrap items-center gap-2">
@@ -622,12 +573,9 @@ const InFlightStatus = ({ count, providerId }: InFlightStatusProps) => {
           {count} {t("sync.mapping.inFlightSuffix", "in-flight")}
         </Badge>
       </span>
-      {isSyncId(providerId) && (
-        <Link
-          to={syncSourceDetailHref(providerId, "runs", location)}
-          className="text-xs font-medium text-primary hover:underline"
-        >
-          {t("sync.mapping.sourceRunsAction", "Source runs")}
+      {runHref && (
+        <Link to={runHref} className="text-xs font-medium text-primary hover:underline">
+          {t("sync.mapping.inFlightRunAction", "View run")}
         </Link>
       )}
     </span>

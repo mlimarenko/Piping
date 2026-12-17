@@ -35,6 +35,7 @@ const VIEWPORTS: readonly Viewport[] = [
 // The trigger's accessible name grows to "Filters (N active)" once a filter is
 // applied, so the matcher is a prefix rather than an exact name.
 const FILTER_TRIGGER = /^(Filters|Фильтры)/;
+const ACTIVE_STATUS = /^(active|активен)$/i;
 const RESET = /^(Reset draft|Сбросить черновик)$/;
 const CANCEL = /^(Cancel|Отмена)$/;
 const APPLY = /^(Apply|Применить)$/;
@@ -124,14 +125,14 @@ for (const viewport of VIEWPORTS) {
 
       // Choose an option, then clear it again through Reset: the draft returns
       // to the applied selection and Apply is inert once more.
-      await dialog.getByRole("button", { name: /^(active|активн)/ }).first().click();
+      await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
       await expect(apply).toBeEnabled();
       await reset.click();
       await expect(apply).toBeDisabled();
 
       // Choose again, activate the primary action from the keyboard: the point
       // is hit-testable and the draft is published without a pointer.
-      await dialog.getByRole("button", { name: /^(active|активн)/ }).first().click();
+      await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
       await expect(apply).toBeEnabled();
       await apply.focus();
       await page.keyboard.press("Enter");
@@ -141,7 +142,7 @@ for (const viewport of VIEWPORTS) {
       // inert immediately and Cancel cannot resurrect the discarded draft.
       const reopened = await openFilters(page);
       await expect(reopened.getByRole("button", { name: APPLY })).toBeDisabled();
-      await reopened.getByRole("button", { name: /^(active|активн)/ }).first().click();
+      await reopened.getByRole("button", { name: ACTIVE_STATUS }).click();
       await expect(reopened.getByRole("button", { name: APPLY })).toBeEnabled();
       await reopened.getByRole("button", { name: CANCEL }).click();
       await expect(reopened).toBeHidden();
@@ -155,7 +156,7 @@ for (const viewport of VIEWPORTS) {
       await waitForConnectionsPageReady(page);
 
       const dialog = await openFilters(page);
-      await dialog.getByRole("button", { name: /^(active|активн)/ }).first().click();
+      await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
       await dialog.getByRole("button", { name: APPLY }).click();
       await expect(dialog).toBeHidden();
 
@@ -164,6 +165,7 @@ for (const viewport of VIEWPORTS) {
       const clearBox = await box(clear);
       const closeBox = await box(reopened.getByRole("button", { name: CLOSE, exact: true }));
       expect(clearBox.x + clearBox.width).toBeLessThanOrEqual(closeBox.x);
+      await captureLayoutThemes(page, process.env.PIP103_APP_PROOF_DIR, `connections-filter-selected-${viewport.name}`);
       await clear.click({ position: { x: clearBox.width - 4, y: clearBox.height / 2 } });
       await expect(reopened).toBeVisible();
       await expect(clear).toBeHidden();
@@ -210,6 +212,33 @@ for (const viewport of BOUNDARY_VIEWPORTS) {
 test.describe("connections filter save dialog at the 320px/288px Cloud width", () => {
   test.use({ locale: "ru-RU" });
 
+  test("clear and reset stay distinct and readable at 200% text", async ({ page }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto("/connections");
+    await waitForConnectionsPageReady(page);
+    const dialog = await openFilters(page);
+    await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
+    await dialog.getByRole("button", { name: APPLY }).click();
+    await openFilters(page);
+    await page.addStyleTag({ content: "html { font-size: 200% !important }" });
+    const bounds = await box(dialog);
+    const clear = dialog.getByRole("button", { name: CLEAR_ALL });
+    const close = dialog.getByRole("button", { name: CLOSE });
+    expect((await box(clear)).x + (await box(clear)).width).toBeLessThanOrEqual((await box(close)).x);
+    for (const name of [CLEAR_ALL, RESET, CANCEL, APPLY]) {
+      const action = dialog.getByRole("button", { name });
+      expect(inside(await box(action), bounds)).toBe(true);
+      expect(await action.evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)).toBe(true);
+    }
+    await captureLayoutThemes(page, process.env.PIP103_APP_PROOF_DIR, "connections-filters-double-text");
+    await clear.click();
+    await dialog.getByRole("button", { name: RESET }).press("Enter");
+    await expect(dialog.getByRole("button", { name: APPLY })).toBeDisabled();
+    await expect(dialog.getByRole("button", { name: /^Удалить Статус: активен$/i })).toBeVisible();
+    await close.click();
+    await expect(dialog).toBeHidden();
+  });
+
   test("save dialog fits 288px and keyboard cancel keeps the draft", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.goto("/connections");
@@ -221,7 +250,7 @@ test.describe("connections filter save dialog at the 320px/288px Cloud width", (
 
     // The Save action carries the draft, so it is inert until a filter is chosen.
     await expect(saveTrigger).toBeDisabled();
-    await dialog.getByRole("button", { name: /^(active|активн)/ }).first().click();
+    await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
     await expect(saveTrigger).toBeEnabled();
     await saveTrigger.click();
 
@@ -249,4 +278,39 @@ test.describe("connections filter save dialog at the 320px/288px Cloud width", (
     await expect(dialog).toBeVisible();
     await expect(apply).toBeEnabled();
   });
+});
+
+test("short selected dialog scrolls its body and preserves chip, cancel and demo save", async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto("/connections");
+  await waitForConnectionsPageReady(page);
+  const dialog = await openFilters(page);
+  await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
+  const chip = dialog.getByRole("button", { name: /^Remove Status: active$/i });
+  const body = chip.locator("..").locator("..");
+  const chipBox = await box(chip);
+  expect(chipBox.height).toBeGreaterThanOrEqual(44);
+  expect(inside(chipBox, await box(body))).toBe(true);
+  const savedLabel = dialog.getByText("Saved filters", { exact: true });
+  expect(await savedLabel.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await captureLayoutThemes(page, process.env.PIP103_APP_PROOF_DIR, "connections-filter-short-selected");
+  await chip.click();
+  await expect(chip).toBeHidden();
+  await expect(dialog.getByRole("button", { name: APPLY })).toBeDisabled();
+  await dialog.getByRole("button", { name: ACTIVE_STATUS }).click();
+  await body.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect(dialog.getByRole("button", { name: APPLY })).toBeInViewport();
+  await expect(dialog.getByRole("button", { name: CLOSE, exact: true })).toBeInViewport();
+  await dialog.getByRole("button", { name: CANCEL }).click();
+  const reopened = await openFilters(page);
+  await expect(reopened.getByRole("button", { name: APPLY })).toBeDisabled();
+  await reopened.getByRole("button", { name: ACTIVE_STATUS }).click();
+  await reopened.getByRole("button", { name: SAVE_TRIGGER }).click();
+  const saveDialog = page.getByRole("dialog", { name: SAVE });
+  await saveDialog.getByLabel("Filter name").fill("Synthetic demo filter");
+  await saveDialog.getByRole("button", { name: SAVE }).click();
+  await expect(saveDialog).toBeHidden();
+  await expect(reopened).toBeVisible();
+  await reopened.getByRole("button", { name: /Saved filters/ }).click();
+  await expect(reopened.getByText("Synthetic demo filter", { exact: true })).toBeVisible();
 });

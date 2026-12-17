@@ -3,6 +3,16 @@ use uuid::Uuid;
 
 use super::{Action, ResourceType};
 
+const RECOVERY_ROLE_ASSIGNMENT_PREFIX: &str = "recovery-role-assignment:";
+
+pub fn recovery_role_assignment_pattern(role_id: Uuid, recipient_id: Uuid) -> String {
+    format!("{RECOVERY_ROLE_ASSIGNMENT_PREFIX}{role_id}:{recipient_id}")
+}
+
+pub fn is_recovery_token_pattern(pattern: &str) -> bool {
+    pattern.trim().starts_with(RECOVERY_ROLE_ASSIGNMENT_PREFIX)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserApiTokenStatus {
     Active,
@@ -58,6 +68,12 @@ pub struct UserApiToken {
 }
 
 impl UserApiToken {
+    pub fn is_recovery(&self) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| is_recovery_token_pattern(&scope.resource_pattern))
+    }
+
     pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
         self.expires_at.is_some_and(|value| value <= now)
     }

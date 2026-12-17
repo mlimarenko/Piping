@@ -288,6 +288,13 @@ pub fn resource_governance(resource: ResourceType) -> ResourceGovernance {
             status: Enforced,
             pat_grantable_actions: &[Read, Create, Update, Delete],
         },
+        // The runner is an object-scoped execution resource: only an explicit
+        // ExecuteNative grant on its authoritative UUID authorizes selection.
+        // Human API-token scopes stay closed until that is a separate decision.
+        SiteRunner => ResourceGovernance {
+            status: Enforced,
+            pat_grantable_actions: &[],
+        },
         Monitoring => ResourceGovernance {
             status: Enforced,
             pat_grantable_actions: &[Read, Create, Update, Delete],

@@ -19,18 +19,26 @@ export function useCollectionPreviewFocus(anchor: RefObject<HTMLElement | null>,
     if (!active) opener.current = null;
     return () => { allowed.current = false; opener.current = null; };
   }, [active]);
-  const capture = useCallback((element: HTMLElement) => {
+  const capture = useCallback((element: HTMLElement | null) => {
+    // A selected row's ref detaches before the closing dialog restores focus.
+    if (!element) return;
     opener.current = element;
     suppressed.current = false;
   }, []);
   const suppress = useCallback(() => { suppressed.current = true; opener.current = null; }, []);
+  const focusInline = useCallback((heading: HTMLElement, header: HTMLElement) => {
+    if (opener.current && document.activeElement === opener.current) {
+      heading.focus({ preventScroll: true });
+      header.scrollIntoView?.({ block: "start" });
+    }
+  }, []);
   const restoreFocus = useCallback(() => {
     const target = opener.current;
     opener.current = null;
     if (!allowed.current || suppressed.current) return;
     for (const candidate of [target, anchor.current]) {
       if (!eligible(candidate)) continue;
-      candidate.focus({ preventScroll: true });
+      candidate.focus();
       if (document.activeElement === candidate) break;
     }
   }, [anchor]);
@@ -42,5 +50,5 @@ export function useCollectionPreviewFocus(anchor: RefObject<HTMLElement | null>,
         !(event.target instanceof HTMLElement && event.target.contains(focused))) return;
     restoreFocus();
   }, [restoreFocus]);
-  return { capture, suppress, restoreFocus, onCloseAutoFocus };
+  return { capture, suppress, focusInline, restoreFocus, onCloseAutoFocus };
 }

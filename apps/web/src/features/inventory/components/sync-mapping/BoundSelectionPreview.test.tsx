@@ -189,10 +189,8 @@ describe("bound selection preview", () => {
         items: [row("vm-1", "included", { reason: "unfiltered" })],
       }),
     );
-    fireEvent.change(
-      screen.getByRole("combobox", { name: "Rows per page" }),
-      { target: { value: "50" } },
-    );
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Rows per page" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "50" }));
     await waitFor(() =>
       expect(api.previewBoundSelection).toHaveBeenLastCalledWith(
         MAPPING_ID,

@@ -130,9 +130,9 @@ test("keeps hidden, absent and readable cabling references apart on desktop", as
   const getRuntimeErrors = collectConsoleErrors(page);
   await stubCablingResponses(page);
   await page.goto(RAIL_URL);
-  await page.getByPlaceholder(SEARCH_PLACEHOLDER).fill("pdu");
+  await page.getByRole("textbox", { name: SEARCH_PLACEHOLDER }).fill("pdu");
 
-  const rows = page.getByRole("listbox", { name: "Endpoint Finder" }).getByRole("option");
+  const rows = page.getByRole("list", { name: "Endpoint Finder" }).getByRole("listitem");
   await expect(rows).toHaveCount(3);
   const hiddenRow = rows.filter({ hasText: "pdu-b · outlet 03" });
   const absentRow = rows.filter({ hasText: "pdu-c · outlet 04" });
@@ -140,7 +140,7 @@ test("keeps hidden, absent and readable cabling references apart on desktop", as
 
   // Present reference, hidden name: not "no parent", and the location keeps the
   // slot order while marking only the unreadable site.
-  await expect(hiddenRow).toHaveAttribute("aria-selected", "true");
+  await expect(hiddenRow.getByRole("button", { pressed: true })).toBeVisible();
   await expect(hiddenRow.getByText("Name unavailable", { exact: true })).toBeVisible();
   await expect(hiddenRow.getByText("Name unavailable / AMS-R2", { exact: true })).toBeVisible();
   // Absent reference keeps the genuine empty states.
@@ -171,15 +171,18 @@ test("keeps hidden, absent and readable cabling references apart on desktop", as
 
   await captureLayoutThemes(page, process.env.PIP368_PROOF_DIR, "cabling-hidden-labels-desktop");
 
-  // At 1440 the inspector sits below the finder/trace row in the shell's own
-  // scroll area, so capture it in place after scrolling it into view.
-  await inspector.scrollIntoViewIfNeeded();
-  await captureLayoutThemes(page, process.env.PIP368_PROOF_DIR, "cabling-hidden-labels-desktop-inspector");
+  const rowInspector = absentRow.getByRole("button", { name: "Inspect pdu-c · outlet 04" });
+  await rowInspector.press("Enter");
+  const sheet = page.getByRole("dialog", { name: "Inspector" });
+  await expect(inspectorValue(sheet, "Trace state")).toHaveText("Unsupported");
+  await page.keyboard.press("Escape");
+  await expect(rowInspector).toBeFocused();
+  await expect(hiddenRow.getByRole("button", { pressed: true })).toBeVisible();
   expect(getRuntimeErrors().filter((line) => line.startsWith("pageerror: "))).toEqual([]);
 
   // The related action keeps its structural target and a non-empty accessible
   // name, and stays keyboard operable.
-  const hiddenRelated = inspector.getByRole("button", { name: "Name unavailable", exact: true });
+  const hiddenRelated = inspector.getByRole("link", { name: "Name unavailable", exact: true });
   await expect(hiddenRelated).toHaveCount(1);
   await hiddenRelated.focus();
   await expect(hiddenRelated).toBeFocused();
@@ -192,16 +195,17 @@ test("keeps the narrow inspector usable for a hidden cable reference", async ({ 
   const getRuntimeErrors = collectConsoleErrors(page);
   await stubCablingResponses(page);
   await page.goto(RAIL_URL);
-  await page.getByPlaceholder(SEARCH_PLACEHOLDER).fill("pdu");
+  await page.getByRole("textbox", { name: SEARCH_PLACEHOLDER }).fill("pdu");
 
-  const rows = page.getByRole("listbox", { name: "Endpoint Finder" }).getByRole("option");
+  const rows = page.getByRole("list", { name: "Endpoint Finder" }).getByRole("listitem");
   await expect(rows).toHaveCount(3);
   const hiddenRow = rows.filter({ hasText: "pdu-b · outlet 03" });
   await expect(hiddenRow.getByText("Name unavailable", { exact: true })).toBeVisible();
   await expect(hiddenRow.getByText("Name unavailable / AMS-R2", { exact: true })).toBeVisible();
   await captureLayoutThemes(page, process.env.PIP368_PROOF_DIR, "cabling-hidden-labels-phone-finder");
 
-  await hiddenRow.getByText("pdu-b · outlet 03", { exact: true }).click();
+  await hiddenRow.getByRole("button", { pressed: true }).press("Space");
+  await expect(page.getByRole("tab", { name: "Trace" })).toBeFocused();
   const inspectorCard = page
     .locator('[data-slot="form-section"]')
     .filter({ has: page.locator('[data-slot="surface-card-title"]', { hasText: "Inspector" }) });
@@ -219,7 +223,7 @@ test("keeps the narrow inspector usable for a hidden cable reference", async ({ 
   await expect(inspectorValue(sheet, "Parent")).toHaveText("Name unavailable");
   await expect(inspectorValue(sheet, "Cable")).toHaveText("Name unavailable");
   await expect(inspectorValue(sheet, "Location")).toHaveText("Name unavailable / AMS-R2");
-  await expect(sheet.getByRole("button", { name: "Name unavailable", exact: true })).toHaveCount(1);
+  await expect(sheet.getByRole("link", { name: "Name unavailable", exact: true })).toHaveCount(1);
   await captureLayoutThemes(page, process.env.PIP368_PROOF_DIR, "cabling-hidden-labels-phone-inspector");
 
   await page.keyboard.press("Escape");

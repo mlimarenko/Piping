@@ -10,9 +10,6 @@
  * operator back on the list they launched it from.
  */
 
-import type { LucideIcon } from "lucide-react";
-import { Activity, Crosshair, Radar, Radio, Server, Settings } from "lucide-react";
-
 import { surfaceAccess } from "@/app/access";
 import type { PermissionsValue } from "@/shared/auth/permissionsContext";
 
@@ -137,7 +134,6 @@ export interface ObservabilityTabDefinition {
   id: ObservabilityTabId;
   href: string;
   labelKey: string;
-  icon: LucideIcon;
 }
 
 /** Tab href; `assignments` is the page default and keeps the bare route. */
@@ -151,14 +147,14 @@ export function observabilityTabHref(tab: ObservabilityTabId): string {
  * have one owner.
  */
 export const OBSERVABILITY_TABS: readonly ObservabilityTabDefinition[] = [
-  { id: "assignments", href: OBSERVABILITY_ROUTE, labelKey: "observability.workflow.collection", icon: Radio },
-  { id: "profiles", href: observabilityTabHref("profiles"), labelKey: "observability.profiles.title", icon: Radio },
-  { id: "rules", href: targetRulesHref(), labelKey: "observability.targetRules.title", icon: Crosshair },
-  { id: "coverage", href: coverageExplanationsHref(), labelKey: "observability.workflow.coverage", icon: Radar },
-  { id: "collector", href: observabilityTabHref("collector"), labelKey: "observability.workflow.collector", icon: Radio },
-  { id: "discovery-settings", href: observabilityTabHref("discovery-settings"), labelKey: "observability.workflow.settings", icon: Settings },
-  { id: "inspector-metrics", href: observabilityTabHref("inspector-metrics"), labelKey: "observability.workflow.inspector", icon: Activity },
-  { id: "provisioning", href: observabilityTabHref("provisioning"), labelKey: "observability.provisioning.title", icon: Server },
+  { id: "assignments", href: OBSERVABILITY_ROUTE, labelKey: "observability.workflow.collection" },
+  { id: "profiles", href: observabilityTabHref("profiles"), labelKey: "observability.profiles.title" },
+  { id: "rules", href: targetRulesHref(), labelKey: "observability.targetRules.title" },
+  { id: "coverage", href: coverageExplanationsHref(), labelKey: "observability.workflow.coverage" },
+  { id: "collector", href: observabilityTabHref("collector"), labelKey: "observability.workflow.collector" },
+  { id: "discovery-settings", href: observabilityTabHref("discovery-settings"), labelKey: "observability.workflow.settings" },
+  { id: "inspector-metrics", href: observabilityTabHref("inspector-metrics"), labelKey: "observability.workflow.inspector" },
+  { id: "provisioning", href: observabilityTabHref("provisioning"), labelKey: "observability.provisioning.title" },
 ];
 
 /** Resolves `?tab=`; an unknown value falls back to the page default. */

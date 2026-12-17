@@ -160,6 +160,28 @@ impl<R: SecretRepository> SecretFieldIntentService<R> {
             .await
     }
 
+    /// Nonwaiting form of [`Self::lock_field_owners_in_transaction`].
+    ///
+    /// The same canonical keys and order; a busy catalog or owner is the exact
+    /// Conflict, so a caller that cannot spare a waiting connection refuses
+    /// instead of occupying it.
+    pub async fn try_lock_field_owners_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        owner_scopes: &[(&str, Uuid)],
+    ) -> Result<(), AppError> {
+        let normalized: Vec<(&str, Uuid)> = owner_scopes
+            .iter()
+            .map(|(scope_type, scope_id)| {
+                let _ = normalize_required(scope_type, "owner_scope_type")?;
+                Ok((scope_type.trim(), *scope_id))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
+        self.repository
+            .try_lock_field_owners_in_transaction(transaction, &normalized)
+            .await
+    }
+
     /// Takes the identity row a user's field secrets belong to, under lock.
     ///
     /// A native consumer writer that locks its own row before applying an intent

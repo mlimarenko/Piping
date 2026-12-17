@@ -361,6 +361,7 @@ pub trait RoleAssignmentRepository: Send + Sync {
     async fn create_assignment(
         &self,
         assignment: RoleAssignment,
+        recovery: Option<crate::access_control::domain::role_assignment::RecoveryRoleUse>,
     ) -> Result<RoleAssignment, AppError>;
     async fn delete_assignment(&self, assignment_id: Uuid) -> Result<bool, AppError>;
 }

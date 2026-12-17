@@ -1,30 +1,34 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes, useParams } from "react-router";
+import { MemoryRouter, Route, Routes, useLocation, useParams } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import ProjectEditorPage from "./ProjectEditorPage";
+import { projectEditorNewForSourceHref } from "./playbookEditorRoutes";
 
 const api = vi.hoisted(() => ({ createProject: vi.fn(), listExecutionEnvironments: vi.fn() }));
-const authApi = vi.hoisted(() => ({ secrets: vi.fn(), records: vi.fn() }));
+const authApi = vi.hoisted(() => ({ records: vi.fn() }));
 const notify = vi.hoisted(() => vi.fn());
 vi.mock("./api", () => api);
 vi.mock("@/shared/lib/notifications", () => ({ notify }));
-vi.mock("@/features/automation-secrets/api", () => ({ AUTOMATION_SECRETS_QUERY_KEY: ["automation-secrets"], listAutomationSecrets: authApi.secrets }));
 vi.mock("@/features/connections/connection-config/api", () => ({ listRecords: authApi.records }));
 
-function Destination() { const { projectId } = useParams(); return <p>Created project {projectId}</p>; }
-function renderPage(allow = true) {
+function Destination() {
+  const { projectId } = useParams();
+  const location = useLocation();
+  return <><p>Created project {projectId}</p><output data-testid="project-destination">{location.pathname + location.search}</output></>;
+}
+function renderPage(allow = true, path = "/playbooks/projects/new") {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  const content = <MemoryRouter initialEntries={["/playbooks/projects/new"]}><Routes><Route path="/playbooks/projects/new" element={<ProjectEditorPage />} /><Route path="/playbooks/projects/:projectId/files" element={<Destination />} /></Routes></MemoryRouter>;
+  const content = <MemoryRouter initialEntries={[path]}><Routes><Route path="/playbooks/projects/new" element={<ProjectEditorPage />} /><Route path="/playbooks/projects/:projectId/:section" element={<Destination />} /></Routes></MemoryRouter>;
   render(<QueryClientProvider client={client}>{allow ? <AllPermissions>{content}</AllPermissions> : <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test-fixture", isAdmin: false, can: (action, resource) => !(action === "CREATE" && resource === "PLAYBOOK_PROJECT"), canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>}</QueryClientProvider>);
 }
 
 describe("create project", () => {
-  beforeEach(() => { vi.resetAllMocks(); api.listExecutionEnvironments.mockResolvedValue({ items: [] }); authApi.secrets.mockResolvedValue([]); authApi.records.mockResolvedValue([]); });
+  beforeEach(() => { vi.resetAllMocks(); api.listExecutionEnvironments.mockResolvedValue({ items: [] }); authApi.records.mockResolvedValue([]); });
   it("uses the returned project identity after creation", async () => {
     api.createProject.mockResolvedValue({ id: "created", name: "Ops", source: { kind: "editable" } });
     renderPage();
@@ -50,35 +54,59 @@ describe("create project", () => {
     expect(api.createProject).not.toHaveBeenCalled();
   });
 
-  it("selects a Git secret by name and saves its UUID", async () => {
-    const secretId = "22222222-2222-4222-8222-222222222222";
-    authApi.secrets.mockResolvedValue([{ id: secretId, key: "deploy-token", description: "Git deploy", has_value: true }]);
+  it("creates a Git project with an inline write-only token", async () => {
+    // The create path submits the token directly and keeps the source anonymous.
     api.createProject.mockResolvedValue({ id: "created", name: "Ops", source: { kind: "git" } });
-    renderPage();
+    const returnTo = "/playbooks/catalog?source=own";
+    renderPage(true, projectEditorNewForSourceHref("git", returnTo));
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Ops" } });
-    fireEvent.click(screen.getByRole("combobox", { name: "SCM type" }));
-    fireEvent.click(await screen.findByRole("option", { name: "Git" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "SCM URL" }), { target: { value: "https://git.example/ops.git" } });
+    expect(screen.queryByRole("combobox", { name: "Project source" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository URL" }), { target: { value: "https://git.example/ops.git" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Branch or commit" }), { target: { value: "ops-checks" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
-    fireEvent.click(await screen.findByRole("option", { name: "HTTPS bearer" }));
-    fireEvent.click(screen.getByRole("combobox", { name: "Secret" }));
-    fireEvent.click(await screen.findByRole("option", { name: /deploy-token/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(api.createProject).toHaveBeenCalledWith(expect.objectContaining({
+    expect(await screen.findByRole("option", { name: "No credentials" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: "Token" }));
+    expect(screen.queryByRole("combobox", { name: "Secret" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Advanced: raw ID")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Username")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Access token"), { target: { value: "ghp_read_only" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledWith({
       name: "Ops",
-      source: expect.objectContaining({ kind: "git", auth: { kind: "https_bearer", secret_id: secretId } }),
-    })));
+      description: null,
+      source: { kind: "git", url: "https://git.example/ops.git", reference: "ops-checks", auth: { kind: "anonymous" } },
+      new_credential: { value: "ghp_read_only" },
+    }));
+    expect(await screen.findByTestId("project-destination")).toHaveTextContent(`/playbooks/projects/created/source?returnTo=${encodeURIComponent(returnTo)}`);
   });
 
-  it("shows a load failure instead of an empty secret list", async () => {
-    authApi.secrets.mockRejectedValue({ message: "offline" });
-    renderPage();
+  it("shows the username only for HTTPS basic and never a secret picker", async () => {
+    renderPage(true, projectEditorNewForSourceHref("git", "/playbooks/catalog?source=own"));
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Ops" } });
-    fireEvent.click(screen.getByRole("combobox", { name: "SCM type" }));
-    fireEvent.click(await screen.findByRole("option", { name: "Git" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository URL" }), { target: { value: "https://git.example/ops.git" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Branch or commit" }), { target: { value: "main" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
-    fireEvent.click(await screen.findByRole("option", { name: "HTTPS bearer" }));
-    expect(await screen.findByText("Secrets could not be loaded; enter the secret ID in advanced options.")).toBeInTheDocument();
-    expect(screen.queryByText("No secrets available")).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("option", { name: "Username and token" }));
+    expect(screen.getByLabelText("Username")).toBeInTheDocument();
+    expect(screen.getByLabelText("Access token")).toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: "Secret" })).not.toBeInTheDocument();
   });
+
+  it("clears the write-only token after a failed create", async () => {
+    api.createProject.mockRejectedValue({ message: "offline" });
+    renderPage(true, projectEditorNewForSourceHref("git", "/playbooks/catalog?source=own"));
+    const name = screen.getByRole("textbox", { name: "Name" });
+    fireEvent.change(name, { target: { value: "Ops" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Repository URL" }), { target: { value: "https://git.example/ops.git" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Branch or commit" }), { target: { value: "main" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Authentication" }));
+    fireEvent.click(await screen.findByRole("option", { name: "Token" }));
+    const token = screen.getByLabelText("Access token");
+    fireEvent.change(token, { target: { value: "ghp_should_clear" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save and continue" }));
+    await waitFor(() => expect(notify).toHaveBeenCalledWith("error", "Could not create the project. Your changes are preserved."));
+    expect(token).toHaveValue("");
+    expect(name).toHaveValue("Ops");
+  });
+
 });

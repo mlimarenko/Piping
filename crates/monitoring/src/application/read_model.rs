@@ -219,18 +219,28 @@ fn exporter_derived_metrics(
 
 /// Apply the host's explicit metric sets, or the default-list fallback.
 ///
-/// These are alternatives, not layers: an explicit set is an operator decision
-/// and replaces the inspector list outright, while the fallback only adds to
-/// what the exporters already produced.
+/// A list-only availability assignment does not replace inspector metrics.
 fn apply_metric_sets_or_exporter_defaults(
     host: &DiscoveryHost,
     inputs: &HostEnrichmentInputs<'_>,
     query_sources: &[MonitoringQuerySourceConfig],
     all_metrics: &mut IdentifiedMetrics,
     inspector_metrics: &mut IdentifiedMetrics,
-) {
+) -> Option<Uuid> {
     let matching = effective_metric_set_assignments(host, &inputs.metric_set_assignments);
-    if matching.is_empty() {
+    let status_only = matching.iter().all(|assignment| {
+        inputs
+            .metric_set_items
+            .get(&assignment.metric_set_id)
+            .is_some_and(|items| {
+                !items.is_empty()
+                    && items.iter().all(|item| {
+                        !item.show_in_inspector
+                            && item.descriptor.semantic.as_deref() == Some("availability")
+                    })
+            })
+    });
+    if status_only {
         // Additive fallback to every `default_show_in_list = true` query. Dedup
         // by id so an exporter-derived descriptor does not shadow a
         // default-list item with the same query text but a different identity.
@@ -245,14 +255,23 @@ fn apply_metric_sets_or_exporter_defaults(
                 all_metrics.push((Some(item.metric_query_id), item.descriptor.clone()));
             }
         }
-        return;
+    } else {
+        inspector_metrics.clear();
     }
 
-    inspector_metrics.clear();
+    let mut availability = None;
     for assignment in matching {
         let Some(items) = inputs.metric_set_items.get(&assignment.metric_set_id) else {
             continue;
         };
+        // Assignments are ordered from broad to specific, then by weight and id.
+        // Inside one set the first visible availability metric wins.
+        if let Some(item) = items.iter().find(|item| {
+            item.descriptor.show_in_list
+                && item.descriptor.semantic.as_deref() == Some("availability")
+        }) {
+            availability = Some(item.metric_query_id);
+        }
         for item in items {
             if item.show_in_inspector {
                 inspector_metrics.push((Some(item.metric_query_id), item.descriptor.clone()));
@@ -263,6 +282,7 @@ fn apply_metric_sets_or_exporter_defaults(
             upsert_metric_descriptor(all_metrics, item.metric_query_id, item.descriptor.clone());
         }
     }
+    availability
 }
 
 /// Attach every persisted managed binding for the batch in one query. Retired
@@ -323,7 +343,7 @@ fn enrich_one_host(mut host: DiscoveryHost, inputs: &HostEnrichmentInputs<'_>) -
         .unwrap_or_default();
 
     let (mut all_metrics, mut inspector_metrics) = exporter_derived_metrics(host.host_id, inputs);
-    apply_metric_sets_or_exporter_defaults(
+    let availability = apply_metric_sets_or_exporter_defaults(
         &host,
         inputs,
         &query_sources,
@@ -350,9 +370,27 @@ fn enrich_one_host(mut host: DiscoveryHost, inputs: &HostEnrichmentInputs<'_>) -
     deduplicate_metrics(&mut inspector_metrics);
     let applied_exporters = applied_exporter_ids(host.host_id, inputs);
     let query_exporter = query_exporter_index(inputs);
-    normalize_canonical_availability(&mut all_metrics, &query_exporter, &applied_exporters);
-    normalize_canonical_availability(&mut inspector_metrics, &query_exporter, &applied_exporters);
-    let list_ping = native_ping_list_descriptor(&query_sources, inputs.list_ping_max_age_seconds);
+    normalize_canonical_availability(
+        &mut all_metrics,
+        &query_exporter,
+        &applied_exporters,
+        availability,
+    );
+    normalize_canonical_availability(
+        &mut inspector_metrics,
+        &query_exporter,
+        &applied_exporters,
+        None,
+    );
+    let list_ping = if availability.is_some()
+        || all_metrics
+            .iter()
+            .any(|metric| metric.show_in_list && metric.semantic.as_deref() == Some("availability"))
+    {
+        None
+    } else {
+        native_ping_list_descriptor(&query_sources, inputs.list_ping_max_age_seconds)
+    };
 
     let managed_bindings = std::mem::take(&mut host.monitoring.managed_bindings);
     host.monitoring = HostMonitoringConfig {
@@ -455,6 +493,7 @@ fn normalize_canonical_availability(
     metrics: &mut Vec<MonitoringMetricDescriptor>,
     query_exporter: &HashMap<Uuid, Uuid>,
     applied_exporters: &HashSet<Uuid>,
+    selected: Option<Uuid>,
 ) {
     // Availability is a property of a scraped exporter, not of the metric
     // catalog: every preset query is seeded globally, so without this filter a
@@ -474,7 +513,8 @@ fn normalize_canonical_availability(
     let selected_identity = metrics
         .iter()
         .filter(|metric| metric.semantic.as_deref() == Some("availability") && is_applied(metric))
-        .min_by_key(|metric| availability_metric_priority(metric))
+        .filter(|metric| selected.is_none() || metric.metric_query_id == selected)
+        .min_by_key(|metric| !metric.show_in_list)
         .map(metric_identity);
 
     metrics.retain(|metric| {
@@ -513,12 +553,8 @@ fn native_ping_query_source(
 /// Build the internal native list-ping descriptor from the freshly resolved
 /// source slice.
 ///
-/// The ordinary canonical availability descriptor stays in `metrics`, so its
-/// list polling and scalar projection keep working unchanged. The returned
-/// descriptor is stored separately in `HostMonitoringConfig::list_ping`, never
-/// in `metrics` or `inspector_metrics`. With no eligible source it is still
-/// emitted, without a source key, so the browser renders gray instead of
-/// falling back to scrape `up`.
+/// Only used for a deployment's default when the host has no configured
+/// availability metric. This synthetic query never enters the inspector.
 fn native_ping_list_descriptor(
     query_sources: &[MonitoringQuerySourceConfig],
     max_age_seconds: Option<u64>,
@@ -572,21 +608,6 @@ fn applied_exporter_ids(host_id: Uuid, inputs: &HostEnrichmentInputs<'_>) -> Has
 
 fn metric_identity(metric: &MonitoringMetricDescriptor) -> (Option<Uuid>, String) {
     (metric.metric_query_id, metric.query.clone())
-}
-
-fn availability_metric_priority(metric: &MonitoringMetricDescriptor) -> u8 {
-    let query = metric.query.to_ascii_lowercase();
-    if query.contains("probe_success") || query.contains("ping_loss_ratio") {
-        return 0;
-    }
-    if query == "up"
-        || query.starts_with("up{")
-        || query.contains("job=\"node\"")
-        || query.contains("job='node'")
-    {
-        return 20;
-    }
-    10
 }
 
 fn effective_profiles_by_host(
@@ -1022,7 +1043,63 @@ mod tests {
     }
 
     #[test]
-    fn normalize_canonical_availability_prefers_the_probe_descriptor_over_node_up() {
+    fn availability_inherits_the_most_specific_list_selection_without_replacing_details() {
+        let host_id = Uuid::from_u128(10);
+        let role = Uuid::from_u128(11);
+        let site = Uuid::from_u128(12);
+        let mut host = bare_host(host_id);
+        host.role_id = Some(role);
+        host.site_id = Some(site);
+        let overrides = HashMap::new();
+        let mut inputs = inputs_with_queries(
+            host_id,
+            Uuid::from_u128(20),
+            vec![MetricQueryRecord {
+                metric_query_id: Uuid::from_u128(21),
+                descriptor: descriptor_with("Load", "%", Value::Null),
+                show_in_inspector: true,
+            }],
+            &overrides,
+        );
+        inputs.list_ping_max_age_seconds = Some(120);
+        let item = |id, query| MetricSetItem {
+            metric_query_id: id,
+            descriptor: availability_descriptor(id, query),
+            exporter_id: None,
+            show_in_inspector: false,
+        };
+        for (scope, scope_id, query) in [
+            ("global", None, "fleet_state"),
+            ("site", Some(site), "site_state"),
+            ("role", Some(role), "role_state"),
+            ("connection_target", Some(host_id), "custom_state"),
+        ] {
+            let id = Uuid::new_v4();
+            inputs.metric_set_assignments.insert(
+                0,
+                MetricSetAssignment {
+                    id,
+                    metric_set_id: id,
+                    scope_type: scope.to_string(),
+                    scope_id,
+                    weight: 100,
+                },
+            );
+            inputs.metric_set_items.insert(
+                id,
+                vec![item(id, query), item(Uuid::new_v4(), "probe_success")],
+            );
+            let enriched = enrich_one_host(host.clone(), &inputs);
+            let config = &enriched.monitoring;
+            assert!(config.list_ping.is_none());
+            assert_eq!(config.list_metrics().count(), 1);
+            assert_eq!(config.list_metrics().next().unwrap().query, query);
+            assert_eq!(config.inspector_metrics[0].label.as_deref(), Some("Load"));
+        }
+    }
+
+    #[test]
+    fn availability_follows_the_selected_identity_not_query_text() {
         let node_exporter = Uuid::from_u128(101);
         let probe_exporter = Uuid::from_u128(102);
         let node_id = Uuid::from_u128(1);
@@ -1051,14 +1128,14 @@ mod tests {
         let query_exporter = HashMap::from([(node_id, node_exporter), (probe_id, probe_exporter)]);
         let applied = HashSet::from([node_exporter, probe_exporter]);
 
-        normalize_canonical_availability(&mut metrics, &query_exporter, &applied);
+        normalize_canonical_availability(&mut metrics, &query_exporter, &applied, Some(node_id));
 
         let availability = metrics
             .iter()
             .filter(|metric| metric.semantic.as_deref() == Some("availability"))
             .collect::<Vec<_>>();
         assert_eq!(availability.len(), 1);
-        assert_eq!(availability[0].query, "probe_success{job=\"probe\"}");
+        assert_eq!(availability[0].query, "up{job=\"node\"}");
         assert!(metrics.iter().any(|metric| metric.query == "node_load1"));
     }
 
@@ -1078,7 +1155,7 @@ mod tests {
         let query_exporter = HashMap::from([(node_id, node_exporter), (probe_id, probe_exporter)]);
         let applied = HashSet::from([node_exporter]);
 
-        normalize_canonical_availability(&mut metrics, &query_exporter, &applied);
+        normalize_canonical_availability(&mut metrics, &query_exporter, &applied, None);
 
         let availability = metrics
             .iter()
@@ -1104,7 +1181,7 @@ mod tests {
         ];
         let query_exporter = HashMap::from([(node_id, node_exporter)]);
 
-        normalize_canonical_availability(&mut metrics, &query_exporter, &HashSet::new());
+        normalize_canonical_availability(&mut metrics, &query_exporter, &HashSet::new(), None);
 
         assert!(
             !metrics

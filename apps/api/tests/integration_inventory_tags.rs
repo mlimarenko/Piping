@@ -521,11 +521,36 @@ async fn tag_object_grants_and_membership_references_respect_token_ceiling() -> 
     let suffix = common::unique_suffix();
     let tag = api(&app,"POST","/api/v1/inventory/tags",Some(json!({"name":format!("Scoped-{suffix}"),"slug":format!("scoped-{suffix}"),"color":"123abc"})),&cookie,StatusCode::CREATED).await?;
     let id = tag["id"].as_str().ok_or("tag id")?;
+    let other_tag = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/tags",
+        Some(json!({"name": format!("Other-{suffix}"), "slug": format!("other-{suffix}"), "color": "abcdef"})),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let other_id = other_tag["id"].as_str().ok_or("other tag id")?;
     let group = api(&app,"POST","/api/v1/inventory/wireless_lan_groups",Some(json!({"name":format!("Scoped-group-{suffix}"),"slug":format!("scoped-group-{suffix}"),"tags":[id]})),&cookie,StatusCode::CREATED).await?;
     let group_id = group["id"].as_str().ok_or("group id")?;
     // Synthetic credential stays in memory; neither response nor value is logged.
     let credential = api(&app,"POST","/api/v1/user/settings/api-tokens",Some(json!({"name":format!("tag-ceiling-{suffix}"),"scopes":[{"action":"read","resource_type":"inventory","resource_pattern":format!("inventory:{id}")},{"action":"update","resource_type":"inventory","resource_pattern":format!("inventory:{group_id}")}]})),&cookie,StatusCode::CREATED).await?;
     let bearer = credential["token_value"].as_str().ok_or("token missing")?;
+    let (status, bytes) = common::request_with_auth(
+        &app,
+        "GET",
+        "/api/v1/inventory/tags",
+        None,
+        None,
+        Some(bearer),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let page: Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(page["total"], 1);
+    let items = page["items"].as_array().ok_or("tag list has no items")?;
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], id);
     for (method, path, payload, expected) in [
         (
             "GET",
@@ -535,15 +560,15 @@ async fn tag_object_grants_and_membership_references_respect_token_ceiling() -> 
         ),
         (
             "GET",
-            "/api/v1/inventory/tags".into(),
+            format!("/api/v1/inventory/tags/{other_id}"),
             None,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
         ),
         (
             "GET",
             format!("/api/v1/inventory/tags/{}", Uuid::now_v7()),
             None,
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
         ),
         (
             "PUT",
@@ -575,6 +600,117 @@ async fn tag_object_grants_and_membership_references_respect_token_ceiling() -> 
             common::request_with_auth(&app, method, &path, body.as_deref(), None, Some(bearer))
                 .await?;
         assert_eq!(status, expected, "{method} {path}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn host_membership_update_requires_host_update_and_tag_read() -> TestResult {
+    use serde_json::json;
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("login failed")?;
+    let suffix = common::unique_suffix();
+    let tag = api(&app,"POST","/api/v1/inventory/tags",Some(json!({"name":format!("Gated-{suffix}"),"slug":format!("gated-{suffix}"),"color":"123abc"})),&cookie,StatusCode::CREATED).await?;
+    let id = tag["id"].as_str().ok_or("tag id")?.to_owned();
+    let vm_name = format!("Gated-vm-{suffix}");
+    let vm = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(json!({"name":vm_name})),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let vm_id = vm["id"].as_str().ok_or("vm id")?.to_owned();
+    let (seed_device, _) = common::seed_device(&pool, "pip820-tag-gate").await?;
+    let (site_id, role_id, device_type_id): (Uuid, Uuid, Uuid) =
+        sqlx::query_as("SELECT site_id, role_id, device_type_id FROM dcim_device WHERE id=$1")
+            .bind(seed_device)
+            .fetch_one(&pool)
+            .await?;
+    let device_name = format!("Gated-device-{suffix}");
+    let device_payload = |tags: Option<Value>| {
+        let mut payload = json!({
+            "name": device_name,
+            "site_id": site_id,
+            "role_id": role_id,
+            "device_type_id": device_type_id,
+        });
+        if let Some(tags) = tags {
+            payload["tags"] = tags;
+        }
+        payload
+    };
+    let credential = api(&app,"POST","/api/v1/user/settings/api-tokens",Some(json!({"name":format!("tag-gate-{suffix}"),"scopes":[{"action":"read","resource_type":"inventory","resource_pattern":format!("inventory:{id}")},{"action":"update","resource_type":"inventory","resource_pattern":format!("inventory:{vm_id}")},{"action":"update","resource_type":"inventory","resource_pattern":format!("inventory:{seed_device}")}]})),&cookie,StatusCode::CREATED).await?;
+    let bearer = credential["token_value"].as_str().ok_or("token missing")?;
+    let read_only = api(&app,"POST","/api/v1/user/settings/api-tokens",Some(json!({"name":format!("tag-gate-read-{suffix}"),"scopes":[{"action":"read","resource_type":"inventory","resource_pattern":format!("inventory:{id}")}]})),&cookie,StatusCode::CREATED).await?;
+    let read_only_bearer = read_only["token_value"].as_str().ok_or("token missing")?;
+
+    for (bearer, path, payload, expected) in [
+        (
+            bearer,
+            format!("/api/v1/inventory/virtual_machines/{vm_id}"),
+            json!({"name":vm_name,"tags":[id]}),
+            StatusCode::OK,
+        ),
+        (
+            bearer,
+            format!("/api/v1/inventory/virtual_machines/{vm_id}"),
+            json!({"name":vm_name}),
+            StatusCode::OK,
+        ),
+        (
+            bearer,
+            format!("/api/v1/inventory/virtual_machines/{vm_id}"),
+            json!({"name":vm_name,"tags":[Uuid::now_v7()]}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            bearer,
+            format!("/api/v1/inventory/devices/{seed_device}"),
+            device_payload(Some(json!([id]))),
+            StatusCode::OK,
+        ),
+        (
+            bearer,
+            format!("/api/v1/inventory/devices/{seed_device}"),
+            device_payload(None),
+            StatusCode::OK,
+        ),
+        (
+            bearer,
+            format!("/api/v1/inventory/devices/{seed_device}"),
+            device_payload(Some(json!([Uuid::now_v7()]))),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            read_only_bearer,
+            format!("/api/v1/inventory/virtual_machines/{vm_id}"),
+            json!({"name":vm_name,"tags":[id]}),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            read_only_bearer,
+            format!("/api/v1/inventory/devices/{seed_device}"),
+            device_payload(Some(json!([id]))),
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let body = payload.to_string();
+        let (status, _) =
+            common::request_with_auth(&app, "PUT", &path, Some(body.as_str()), None, Some(bearer))
+                .await?;
+        assert_eq!(status, expected, "PUT {path}");
     }
     Ok(())
 }
@@ -841,5 +977,479 @@ async fn declared_native_membership_sets_match_create_update_and_bulk_acceptance
         .await?;
         assert_eq!(cleared["tags"], json!([]), "[] remains the clear operation");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn device_and_virtual_machine_memberships_keep_the_canonical_tag_contract() -> TestResult {
+    use serde_json::json;
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("login failed")?;
+    let suffix = common::unique_suffix();
+    let tag = api(&app,"POST","/api/v1/inventory/tags",Some(json!({"name":format!("Host-{suffix}"),"slug":format!("host-{suffix}"),"color":"123abc"})),&cookie,StatusCode::CREATED).await?;
+    let tag_id = tag["id"].as_str().ok_or("tag id")?.to_owned();
+
+    // A VM accepts real memberships, preserves them when the field is omitted,
+    // and treats an explicit [] as the only clear operation.
+    let vm_name = format!("Host-vm-{suffix}");
+    let vm = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(json!({"name":vm_name,"tags":[tag_id]})),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let vm_id = vm["id"].as_str().ok_or("vm id")?.to_owned();
+    let vm_path = format!("/api/v1/inventory/virtual_machines/{vm_id}");
+    assert_eq!(vm["tags"], json!([tag_id]));
+    let omitted = api(
+        &app,
+        "PUT",
+        &vm_path,
+        Some(json!({"name":vm_name})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        omitted["tags"],
+        json!([tag_id]),
+        "omitted VM memberships preserve the stored set"
+    );
+    for rejected in [
+        Value::Null,
+        json!(["slug"]),
+        json!([tag_id, tag_id]),
+        json!([null]),
+        json!([tag_id.replace('-', "")]),
+        json!([Uuid::now_v7().to_string()]),
+    ] {
+        api(
+            &app,
+            "PUT",
+            &vm_path,
+            Some(json!({"name":vm_name,"tags":rejected})),
+            &cookie,
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        let unchanged = api(&app, "GET", &vm_path, None, &cookie, StatusCode::OK).await?;
+        assert_eq!(
+            unchanged["tags"],
+            json!([tag_id]),
+            "a rejected VM replacement is atomic"
+        );
+    }
+    let cleared = api(
+        &app,
+        "PUT",
+        &vm_path,
+        Some(json!({"name":vm_name,"tags":[]})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(cleared["tags"], json!([]));
+
+    // A device needs its FK chain; the shared seeder builds a real one.
+    let (seed_device, _) = common::seed_device(&pool, "pip820-tag-host").await?;
+    let (site_id, role_id, device_type_id): (Uuid, Uuid, Uuid) =
+        sqlx::query_as("SELECT site_id, role_id, device_type_id FROM dcim_device WHERE id=$1")
+            .bind(seed_device)
+            .fetch_one(&pool)
+            .await?;
+    let device_name = format!("Host-device-{suffix}");
+    let device_payload = |name: &str, tags: Option<Value>| {
+        let mut payload = json!({
+            "name": name,
+            "site_id": site_id,
+            "role_id": role_id,
+            "device_type_id": device_type_id,
+        });
+        if let Some(tags) = tags {
+            payload["tags"] = tags;
+        }
+        payload
+    };
+    let device = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/devices",
+        Some(device_payload(&device_name, Some(json!([tag_id])))),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let device_id = device["id"].as_str().ok_or("device id")?.to_owned();
+    let device_path = format!("/api/v1/inventory/devices/{device_id}");
+    assert_eq!(device["tags"], json!([tag_id]));
+    let omitted = api(
+        &app,
+        "PUT",
+        &device_path,
+        Some(device_payload(&device_name, None)),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        omitted["tags"],
+        json!([tag_id]),
+        "omitted Device memberships preserve the stored set"
+    );
+    for rejected in [
+        Value::Null,
+        json!(["slug"]),
+        json!([tag_id, tag_id]),
+        json!([null]),
+        json!([Uuid::now_v7().to_string()]),
+    ] {
+        api(
+            &app,
+            "PUT",
+            &device_path,
+            Some(device_payload(&device_name, Some(rejected))),
+            &cookie,
+            StatusCode::BAD_REQUEST,
+        )
+        .await?;
+        let unchanged = api(&app, "GET", &device_path, None, &cookie, StatusCode::OK).await?;
+        assert_eq!(
+            unchanged["tags"],
+            json!([tag_id]),
+            "a rejected Device replacement is atomic"
+        );
+    }
+    let cleared = api(
+        &app,
+        "PUT",
+        &device_path,
+        Some(device_payload(&device_name, Some(json!([])))),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(cleared["tags"], json!([]));
+
+    // Both bulk create paths carry the supplied memberships through each item.
+    let bulk_vm = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines/bulk",
+        Some(json!({"items":[{"name":format!("Host-bulk-vm-{suffix}"),"tags":[tag_id]}]})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        bulk_vm["created"][0]["tags"],
+        json!([tag_id]),
+        "bulk VM create keeps supplied memberships"
+    );
+    let bulk_device = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/devices/bulk",
+        Some(json!({"items":[device_payload(
+            &format!("Host-bulk-device-{suffix}"),
+            Some(json!([tag_id])),
+        )]})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        bulk_device["created"][0]["tags"],
+        json!([tag_id]),
+        "bulk Device create keeps supplied memberships"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn hidden_tag_membership_survives_an_explicit_replacement() -> TestResult {
+    use serde_json::json;
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("login failed")?;
+    let suffix = common::unique_suffix();
+    let hidden = api(&app,"POST","/api/v1/inventory/tags",Some(json!({"name":format!("Hidden-{suffix}"),"slug":format!("hidden-{suffix}"),"color":"123abc"})),&cookie,StatusCode::CREATED).await?;
+    let hidden_id = hidden["id"].as_str().ok_or("hidden tag id")?.to_owned();
+    let visible = api(&app,"POST","/api/v1/inventory/tags",Some(json!({"name":format!("Visible-{suffix}"),"slug":format!("visible-{suffix}"),"color":"abcdef"})),&cookie,StatusCode::CREATED).await?;
+    let visible_id = visible["id"].as_str().ok_or("visible tag id")?.to_owned();
+
+    let vm_name = format!("Hidden-vm-{suffix}");
+    let vm = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(json!({"name":vm_name,"tags":[hidden_id]})),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let vm_id = vm["id"].as_str().ok_or("vm id")?.to_owned();
+    let vm_path = format!("/api/v1/inventory/virtual_machines/{vm_id}");
+
+    let (seed_device, _) = common::seed_device(&pool, "pip820-hidden-tag").await?;
+    let (site_id, role_id, device_type_id): (Uuid, Uuid, Uuid) =
+        sqlx::query_as("SELECT site_id, role_id, device_type_id FROM dcim_device WHERE id=$1")
+            .bind(seed_device)
+            .fetch_one(&pool)
+            .await?;
+    let device_name = format!("Hidden-device-{suffix}");
+    let device_payload = |tags: Value| {
+        json!({
+            "name": device_name,
+            "site_id": site_id,
+            "role_id": role_id,
+            "device_type_id": device_type_id,
+            "tags": tags,
+        })
+    };
+    api(
+        &app,
+        "PUT",
+        &format!("/api/v1/inventory/devices/{seed_device}"),
+        Some(device_payload(json!([hidden_id]))),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+
+    // The token can update both hosts and read only the visible Tag.
+    let credential = api(&app,"POST","/api/v1/user/settings/api-tokens",Some(json!({"name":format!("hidden-tag-{suffix}"),"scopes":[{"action":"update","resource_type":"inventory","resource_pattern":format!("inventory:{vm_id}")},{"action":"update","resource_type":"inventory","resource_pattern":format!("inventory:{seed_device}")},{"action":"read","resource_type":"inventory","resource_pattern":format!("inventory:{visible_id}")}]})),&cookie,StatusCode::CREATED).await?;
+    let bearer = credential["token_value"].as_str().ok_or("token missing")?;
+    let put = |path: String, payload: Value| {
+        let body = payload.to_string();
+        let app = app.clone();
+        let bearer = bearer.to_owned();
+        async move {
+            let (status, bytes) = common::request_with_auth(
+                &app,
+                "PUT",
+                &path,
+                Some(body.as_str()),
+                None,
+                Some(&bearer),
+            )
+            .await?;
+            let value = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            };
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((status, value))
+        }
+    };
+
+    // An explicit replacement removes the readable membership but not the
+    // hidden stored one; the owner echo still carries both structural ids.
+    let (status, replaced) =
+        put(vm_path.clone(), json!({"name":vm_name,"tags":[visible_id]})).await?;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["tags"], json!([hidden_id, visible_id]));
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT tags FROM virtualization_virtualmachine WHERE id=$1")
+            .bind(Uuid::parse_str(&vm_id)?)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, vec![hidden_id.clone(), visible_id.clone()]);
+
+    let (status, cleared) = put(vm_path.clone(), json!({"name":vm_name,"tags":[]})).await?;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["tags"], json!([hidden_id]));
+    let stored: Vec<String> =
+        sqlx::query_scalar("SELECT tags FROM virtualization_virtualmachine WHERE id=$1")
+            .bind(Uuid::parse_str(&vm_id)?)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(stored, vec![hidden_id.clone()]);
+
+    let device_path = format!("/api/v1/inventory/devices/{seed_device}");
+    let (status, replaced) = put(device_path.clone(), device_payload(json!([visible_id]))).await?;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["tags"], json!([hidden_id, visible_id]));
+    let stored: Vec<String> = sqlx::query_scalar("SELECT tags FROM dcim_device WHERE id=$1")
+        .bind(seed_device)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(stored, vec![hidden_id.clone(), visible_id.clone()]);
+
+    let (status, cleared) = put(device_path, device_payload(json!([]))).await?;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["tags"], json!([hidden_id]));
+    let stored: Vec<String> = sqlx::query_scalar("SELECT tags FROM dcim_device WHERE id=$1")
+        .bind(seed_device)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(stored, vec![hidden_id.clone()]);
+
+    // The unreadable id is still not attachable: the canonical supplied-membership
+    // authority refuses it before the hidden-retention merge.
+    let (status, _) = put(
+        format!("/api/v1/inventory/virtual_machines/{vm_id}"),
+        json!({"name":vm_name,"tags":[hidden_id]}),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires exclusively owned PostgreSQL and Redis"]
+async fn host_local_context_data_distinguishes_omission_from_explicit_null() -> TestResult {
+    use serde_json::json;
+    let state = common::build_test_app_state().await?;
+    let pool = state.db_pool.clone();
+    let app = piping_backend::app::build_router(state);
+    let cookie = common::login_and_get_cookie(
+        &app,
+        common::TEST_ADMIN_USERNAME,
+        common::TEST_ADMIN_PASSWORD,
+    )
+    .await
+    .ok_or("login failed")?;
+    let suffix = common::unique_suffix();
+
+    let vm_name = format!("Context-vm-{suffix}");
+    let vm = api(
+        &app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(json!({"name":vm_name})),
+        &cookie,
+        StatusCode::CREATED,
+    )
+    .await?;
+    let vm_id = vm["id"].as_str().ok_or("vm id")?.to_owned();
+    let vm_path = format!("/api/v1/inventory/virtual_machines/{vm_id}");
+    let assigned = api(
+        &app,
+        "PUT",
+        &vm_path,
+        Some(json!({"name":vm_name,"local_context_data":{"stack":"old"}})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(assigned["local_context_data"], json!({"stack":"old"}));
+    let omitted = api(
+        &app,
+        "PUT",
+        &vm_path,
+        Some(json!({"name":vm_name})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        omitted["local_context_data"],
+        json!({"stack":"old"}),
+        "omitted VM local context preserves the stored value"
+    );
+    let cleared = api(
+        &app,
+        "PUT",
+        &vm_path,
+        Some(json!({"name":vm_name,"local_context_data":null})),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(
+        cleared["local_context_data"].is_null(),
+        "explicit null clears VM local context"
+    );
+    let stored: Option<Value> = sqlx::query_scalar(
+        "SELECT local_context_data FROM virtualization_virtualmachine WHERE id=$1",
+    )
+    .bind(Uuid::parse_str(&vm_id)?)
+    .fetch_one(&pool)
+    .await?;
+    assert!(stored.is_none());
+
+    let (seed_device, _) = common::seed_device(&pool, "pip820-local-context").await?;
+    let (site_id, role_id, device_type_id): (Uuid, Uuid, Uuid) =
+        sqlx::query_as("SELECT site_id, role_id, device_type_id FROM dcim_device WHERE id=$1")
+            .bind(seed_device)
+            .fetch_one(&pool)
+            .await?;
+    let device_name = format!("Context-device-{suffix}");
+    let device_path = format!("/api/v1/inventory/devices/{seed_device}");
+    let device_payload = |local_context_data: Option<Value>| {
+        let mut payload = json!({
+            "name": device_name,
+            "site_id": site_id,
+            "role_id": role_id,
+            "device_type_id": device_type_id,
+        });
+        if let Some(value) = local_context_data {
+            payload["local_context_data"] = value;
+        }
+        payload
+    };
+    let assigned = api(
+        &app,
+        "PUT",
+        &device_path,
+        Some(device_payload(Some(json!({"stack":"old"})))),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(assigned["local_context_data"], json!({"stack":"old"}));
+    let omitted = api(
+        &app,
+        "PUT",
+        &device_path,
+        Some(device_payload(None)),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(
+        omitted["local_context_data"],
+        json!({"stack":"old"}),
+        "omitted Device local context preserves the stored value"
+    );
+    let cleared = api(
+        &app,
+        "PUT",
+        &device_path,
+        Some(device_payload(Some(Value::Null))),
+        &cookie,
+        StatusCode::OK,
+    )
+    .await?;
+    assert!(
+        cleared["local_context_data"].is_null(),
+        "explicit null clears Device local context"
+    );
+    let stored: Option<Value> =
+        sqlx::query_scalar("SELECT local_context_data FROM dcim_device WHERE id=$1")
+            .bind(seed_device)
+            .fetch_one(&pool)
+            .await?;
+    assert!(stored.is_none());
     Ok(())
 }

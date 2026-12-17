@@ -4,12 +4,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router";
 import type { ReactElement } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import "@/shared/i18n";
+import i18n from "@/shared/i18n";
 
 import AccessPolicies from "./AccessPolicies";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permissionsContext";
 import type { Policy } from "@/shared/api/types";
+import { ApiError } from "@/shared/api/client";
 import type * as AccessDataModule from "./AccessDataContext";
 import type * as AccessControlApi from "@/features/access-control/api";
 import type * as InventoryApi from "@/features/inventory/api";
@@ -348,24 +349,33 @@ describe("AccessPolicies list", () => {
     expect(screen.getByText("Global")).toBeInTheDocument();
   });
 
-  it("shows the empty state with a create action when there are no policies", async () => {
+  it("shows the empty state with a single header create action when there are no policies", async () => {
     listPoliciesMock.mockResolvedValue(page([]));
     renderWith(<AccessPolicies />);
 
     expect(await screen.findByText("No policies")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /create policy/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: /new rule/i })).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /create policy/i })).not.toBeInTheDocument();
   });
 
-  it("surfaces a load error and retries on demand", async () => {
+  it("shows a safe load error and retries on demand", async () => {
     listPoliciesMock.mockRejectedValueOnce(new Error("backend exploded"));
     renderWith(<AccessPolicies />);
 
     const alert = await screen.findByRole("alert");
-    expect(within(alert).getByText("backend exploded")).toBeInTheDocument();
-
-    // The retry control re-invokes the query (which now succeeds).
-    fireEvent.click(within(alert).getByRole("button", { name: /retry/i }));
+    expect(alert).toHaveTextContent("Something went wrong while loading this list.");
+    expect(screen.queryByText("backend exploded")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
     expect(await screen.findByText("Full access rule")).toBeInTheDocument();
+  });
+
+  it("distinguishes a forbidden policy list without exposing the response", async () => {
+    listPoliciesMock.mockRejectedValue(new ApiError({ status: 403, message: "Private policy details" }));
+    renderWith(<AccessPolicies />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(i18n.t("accessDenied.body"));
+    expect(alert).not.toHaveTextContent(i18n.t("dataTable.errorTitle"));
+    expect(screen.queryByText("Private policy details")).not.toBeInTheDocument();
   });
 });
 
@@ -447,8 +457,14 @@ describe("AccessPolicies create flow", () => {
     fireEvent.change(within(dialog).getByPlaceholderText("Read-only Access"), {
       target: { value: "My new rule" },
     });
-    // The toolbar "Select all" is a plain button (unlike the Radix checkboxes).
-    fireEvent.click(within(dialog).getByRole("button", { name: /^select all$/i }));
+    const selectAll = within(dialog).getByRole("button", { name: /^select all$/i });
+    selectAll.focus();
+    fireEvent.click(selectAll);
+    const clearAll = within(dialog).getByRole("button", { name: /^clear all$/i });
+    expect(clearAll).toHaveFocus();
+    fireEvent.click(clearAll);
+    expect(selectAll).toHaveFocus();
+    fireEvent.click(selectAll);
     fireEvent.click(within(dialog).getByRole("button", { name: /create policy/i }));
 
     await waitFor(() => expect(accessDataMock.createPolicy).toHaveBeenCalledTimes(1));

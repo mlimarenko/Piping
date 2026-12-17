@@ -12,18 +12,19 @@ import PageChrome from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { useServerTable } from "@/shared/ui-shared/useServerTable";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import StatusChip from "@/shared/ui-shared/StatusChip";
-import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
-import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel,
-  AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
+  AlertDialogContent, AlertDialogDescription,
   AlertDialogHeader, AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
 import {
@@ -98,6 +99,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
     sortKeys: CUSTOM_FIELD_CHOICE_SETS_TABLE_CONFIG.sortKeys,
   });
   const defsQuery = defTable.query;
+  const definitionsFiltered = Boolean(defTable.search.trim() || Object.keys(defTable.columnFilters).length);
   const choiceSetsQuery = choiceSetsTable.query;
 
   const choiceSetOptionsQuery = useQuery({
@@ -415,7 +417,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
       render: (d) => canUpdate || canDelete ? (
         <RowActions label={`${t("actions")}: ${d.label || d.name}`} {...triggerProps(d.id)}>
           {canUpdate && <DropdownMenuItem onSelect={() => { restoreFocus(); openEditDef(d); }}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
-          {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteDef(d)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+          {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteDef(d)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
         </RowActions>
       ) : null,
     },
@@ -457,7 +459,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
       render: (c) => canUpdate || canDelete ? (
         <RowActions label={`${t("actions")}: ${c.name}`} {...triggerProps(c.id)}>
           {canUpdate && <DropdownMenuItem onSelect={() => { restoreFocus(); openEditCs(c); }}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>}
-          {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => setDeleteCs(c)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
+          {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => setDeleteCs(c)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>}
         </RowActions>
       ) : null,
     },
@@ -474,15 +476,15 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
         title={t("customFields.title")}
         description={t("customFields.description")}
         icon={Tags}
-        badge={defsQuery.isSuccess ? String(totalDefinitions) : undefined}
+        badge={defsQuery.isSuccess ? totalDefinitions : null}
         actions={
           !canCreate ? undefined : tab === CUSTOM_FIELDS_TAB_DEFINITIONS ? (
-            <Button size="sm" className="h-9 text-sm gap-1.5" onClick={openCreateDef}>
-              <Plus className="h-3 w-3" /> {t("customFields.def.create")}
+            <Button onClick={openCreateDef}>
+              <Plus /> {t("customFields.def.create")}
             </Button>
           ) : (
-            <Button size="sm" className="h-9 text-sm gap-1.5" onClick={openCreateCs}>
-              <Plus className="h-3 w-3" /> {t("customFields.choiceSet.create")}
+            <Button onClick={openCreateCs}>
+              <Plus /> {t("customFields.choiceSet.create")}
             </Button>
           )
         }
@@ -498,7 +500,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
           }))}
         />
 
-        <TabsContent value={CUSTOM_FIELDS_TAB_DEFINITIONS} className="mt-4">
+        <TabsContent value={CUSTOM_FIELDS_TAB_DEFINITIONS}>
           <DataTable
             tableId="inventory.customFields.definitions"
             columns={defColumns}
@@ -522,10 +524,8 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
             emptyState={
               <EmptyState
                 icon={Tags}
-                title={defTable.search ? t("customFields.noResults") : t("customFields.def.empty")}
-                description={defTable.search ? undefined : t("customFields.def.emptyHint")}
-                actionLabel={defTable.search || !canCreate ? undefined : t("customFields.def.create")}
-                onAction={defTable.search || !canCreate ? undefined : openCreateDef}
+                title={t(definitionsFiltered ? "customFields.noResults" : "customFields.def.empty")}
+                description={definitionsFiltered ? undefined : t("customFields.def.emptyHint")}
               />
             }
             toolbar={
@@ -538,7 +538,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
           />
         </TabsContent>
 
-        <TabsContent value={CUSTOM_FIELDS_TAB_CHOICE_SETS} className="mt-4">
+        <TabsContent value={CUSTOM_FIELDS_TAB_CHOICE_SETS}>
           <DataTable
             tableId="inventory.customFields.choiceSets"
             columns={csColumns}
@@ -562,8 +562,6 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
                 icon={ListChecks}
                 title={choiceSetsTable.search ? t("customFields.noResults") : t("customFields.choiceSet.empty")}
                 description={choiceSetsTable.search ? undefined : t("customFields.choiceSet.emptyHint")}
-                actionLabel={choiceSetsTable.search || !canCreate ? undefined : t("customFields.choiceSet.create")}
-                onAction={choiceSetsTable.search || !canCreate ? undefined : openCreateCs}
               />
             }
             toolbar={
@@ -612,7 +610,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
                 {t("customFields.def.deleteConfirm", { name: deleteDef.label })}
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter>
+            <DialogFooter>
               <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -620,7 +618,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
               >
                 {t("delete")}
               </AlertDialogAction>
-            </AlertDialogFooter>
+            </DialogFooter>
           </AlertDialogContent>
         </AlertDialog>
       )}
@@ -639,7 +637,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
                 )}
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter>
+            <DialogFooter>
               <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
@@ -647,7 +645,7 @@ const CustomFieldsBody = ({ tab, onTabChange }: { tab: CustomFieldsTab; onTabCha
               >
                 {t("delete")}
               </AlertDialogAction>
-            </AlertDialogFooter>
+            </DialogFooter>
           </AlertDialogContent>
         </AlertDialog>
       )}

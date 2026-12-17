@@ -5,8 +5,7 @@ import FormSection from "@/shared/ui-shared/FormSection";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Label } from "@/shared/ui-primitives/label";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
@@ -435,7 +434,6 @@ const CustomFieldDefinitionEditor = ({
               value={draft.relatedObjectTypeId}
               onValueChange={(id) => set("relatedObjectTypeId", id)}
               placeholder={contentTypesLoading ? t("customFields.def.contentTypesLoading") : t("customFields.def.relatedObjectTypePlaceholder")}
-              triggerClassName="h-9 text-sm"
               disabled={contentTypesLoading || contentTypesError}
               aria-label={t("customFields.def.relatedObjectType")}
             />
@@ -505,7 +503,21 @@ const CustomFieldDefinitionEditor = ({
         )}
 
         {/* Typed default value */}
-        <FormField
+        {draft.fieldType === "boolean" ? (
+          <FormSelect
+            label={t("customFields.def.defaultValue")}
+            help={draft.isSecret ? t("customFields.def.defaultValueSecretDisabled") : t("customFields.def.defaultValueHint")}
+            error={errors.defaultValue}
+            value={draft.isSecret ? "" : draft.defaultValue}
+            onValueChange={(value) => set("defaultValue", value)}
+            disabled={draft.isSecret}
+            options={[
+              { value: "", label: t("inventory.resources.form.noneOption") },
+              { value: "true", label: "true" },
+              { value: "false", label: "false" },
+            ]}
+          />
+        ) : <FormField
           label={t("customFields.def.defaultValue")}
           help={
             draft.isSecret
@@ -514,19 +526,7 @@ const CustomFieldDefinitionEditor = ({
           }
           error={errors.defaultValue}
         >
-          {draft.fieldType === "boolean" ? (
-            <select
-              aria-label={t("customFields.def.defaultValue")}
-              value={draft.isSecret ? "" : draft.defaultValue}
-              onChange={(e) => set("defaultValue", e.target.value)}
-              disabled={draft.isSecret}
-              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground disabled:opacity-50"
-            >
-              <option value="">{t("inventory.resources.form.noneOption")}</option>
-              <option value="true">true</option>
-              <option value="false">false</option>
-            </select>
-          ) : isJson || draft.fieldType === "longtext" ? (
+          {isJson || draft.fieldType === "longtext" ? (
             <Textarea
               className="text-sm font-mono min-h-[72px] resize-y"
               value={draft.isSecret ? "" : draft.defaultValue}
@@ -544,7 +544,7 @@ const CustomFieldDefinitionEditor = ({
               aria-label={t("customFields.def.defaultValue")}
             />
           )}
-        </FormField>
+        </FormField>}
 
         </FormSection>
         <FormSection title={t("customFields.def.sections.behavior")} contentClassName="flex flex-col gap-4">
@@ -582,24 +582,16 @@ const CustomFieldDefinitionEditor = ({
 
         {/* Filter logic + search weight */}
         <FormGrid className="grid-cols-1 gap-4 sm:grid-cols-2">
-          <FormField
+          <FormSelect
             label={t("customFields.def.filterLogic")}
             help={draft.isSecret ? t("customFields.def.filterLogicSecretDisabled") : undefined}
-          >
-            <select
-              aria-label={t("customFields.def.filterLogic")}
-              value={draft.isSecret ? "disabled" : draft.filterLogic}
-              onChange={(e) => set("filterLogic", e.target.value)}
-              disabled={draft.isSecret}
-              className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm text-foreground disabled:opacity-50"
-            >
-              {FILTER_LOGIC_OPTIONS.map((opt) => (
-                <option key={opt} value={opt}>
-                  {t(`customFields.def.filterLogicOptions.${opt}`)}
-                </option>
-              ))}
-            </select>
-          </FormField>
+            value={draft.isSecret ? "disabled" : draft.filterLogic}
+            onValueChange={(value) => set("filterLogic", value)}
+            disabled={draft.isSecret}
+            options={FILTER_LOGIC_OPTIONS.map((value) => ({
+              value, label: t(`customFields.def.filterLogicOptions.${value}`),
+            }))}
+          />
           <FormField
             label={t("customFields.def.searchWeight")}
             help={t("customFields.def.searchWeightHint")}
@@ -618,43 +610,13 @@ const CustomFieldDefinitionEditor = ({
           </FormField>
         </FormGrid>
 
-        {/* Flags */}
-        <div className="flex flex-col gap-4">
-          <div className="flex items-center justify-between">
-            <Label htmlFor="cf-required" className="text-sm cursor-pointer">
-              {t("customFields.def.required")}
-            </Label>
-            <Switch id="cf-required" checked={draft.required} onCheckedChange={(v) => set("required", v)} />
-          </div>
-          <div className="flex items-center justify-between">
-            <Label htmlFor="cf-cloneable" className="text-sm cursor-pointer">
-              {t("customFields.def.isCloneable")}
-            </Label>
-            <Switch id="cf-cloneable" checked={draft.isCloneable} onCheckedChange={(v) => set("isCloneable", v)} />
-          </div>
-          <div className="flex items-center justify-between">
-            <Label htmlFor="cf-secret" className="text-sm cursor-pointer">
-              {t("customFields.def.isSecret")}
-            </Label>
-            <Switch id="cf-secret" checked={draft.isSecret} onCheckedChange={(v) => set("isSecret", v)} />
-          </div>
-          <div className="flex items-center justify-between">
-            <Label
-              htmlFor="cf-unique"
-              className={`text-sm cursor-pointer ${!enforceUniqueAllowed ? "opacity-50" : ""}`}
-            >
-              {t("customFields.def.enforceUnique")}
-            </Label>
-            <Switch
-              id="cf-unique"
-              checked={enforceUniqueAllowed && draft.enforceUnique}
-              onCheckedChange={(v) => set("enforceUnique", v)}
-              disabled={!enforceUniqueAllowed}
-            />
-          </div>
+        <div className="grid min-w-0 gap-x-4 sm:grid-cols-2">
+          <SwitchRow label={t("customFields.def.required")} checked={draft.required} onCheckedChange={v => set("required", v)} />
+          <SwitchRow label={t("customFields.def.isCloneable")} checked={draft.isCloneable} onCheckedChange={v => set("isCloneable", v)} />
+          <SwitchRow label={t("customFields.def.isSecret")} checked={draft.isSecret} onCheckedChange={v => set("isSecret", v)} />
+          <SwitchRow label={t("customFields.def.enforceUnique")} checked={enforceUniqueAllowed && draft.enforceUnique}
+            onCheckedChange={v => set("enforceUnique", v)} disabled={!enforceUniqueAllowed} />
         </div>
-
-        {/* Scope: content types */}
         </FormSection>
         <FormSection title={t("customFields.def.scope")} description={t("customFields.def.scopeHint")} contentClassName="flex flex-col gap-2">
           <ContentTypeScopeField

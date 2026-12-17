@@ -2,27 +2,6 @@ import type { Page } from "@playwright/test";
 
 import { expect, test, expectRoutedPage, waitForConnectionsPageReady } from "./fixtures";
 
-/**
- * Navigation labels must be fully readable (PWA-65).
- *
- * Before this fix every navigation label carried `truncate`: inside the 208px
- * rail the Russian "Конфигурации подключений" clipped to "Конфигурации
- * подклю…" with no way to read the rest. The canonical rule — one shared
- * source of truth in `src/shared/ui-shared/navLabel.ts` — is that a navigation
- * label wraps to a second line (`break-words`, capped by `line-clamp-2`), the
- * full text stays on `title` and in the accessible name, and the leading icon
- * stays on the first line. The same rule covers the sidebar sections, the
- * collapsed-rail dropdown, the mobile drawer (which reuses AppSidebar) and the
- * top-bar page title.
- *
- * These tests read the real rendered DOM. The "fits" cases measure the shipped
- * label at 1440×900 (the fixed rail) and 390×844 (the mobile drawer); the
- * "stress" cases overwrite the label with a longer phrase, because at drawer
- * width the shipped label happens to fit on one line. Each stress case applies
- * the pre-fix `truncate` class to the live DOM — never to the shared source —
- * and asserts the predicate goes false, which proves the wrap is load-bearing
- * rather than incidentally present.
- */
 test.use({ locale: "ru-RU" });
 
 const SHIPPED_LABEL = "Конфигурации подключений";
@@ -83,12 +62,6 @@ async function openNav(page: Page, viewport: Viewport): Promise<void> {
   await expect(page.locator('nav a[href="/connections/config"]')).toBeVisible();
 }
 
-/**
- * Measure the connection-config label and its leading icon. `clientHeight /
- * lineHeight` is the line count: a `line-clamp-2` label is a `-webkit-box`, and
- * a Range over its contents is not guaranteed to yield one rect per line in
- * every engine, while the box height is exact.
- */
 function readSidebarLabel(page: Page): Promise<LabelGeometry> {
   return page.evaluate((): LabelGeometry => {
     const link = document.querySelector('nav a[href="/connections/config"]');
@@ -186,11 +159,9 @@ for (const viewport of VIEWPORTS) {
     expect(geometry.text).toBe(SHIPPED_LABEL);
     expect(geometry.className, "nav labels must use the shared wrap rule").not.toContain("truncate");
     expect(geometry.className).toContain("break-words");
-    expect(geometry.title, "the full label must stay reachable via title").toBe(SHIPPED_LABEL);
+    await expect(page.locator('nav a[href="/connections/config"]')).toHaveAccessibleName(SHIPPED_LABEL);
     expect(notClipped(geometry), `shipped label must not clip — ${summary(geometry)}`).toBe(true);
     if (viewport.label === "desktop") {
-      // The rail is fixed at w-52 (208px); this shipped label demonstrably needs
-      // a second line there, which is the reported defect.
       expect(wraps(geometry), `shipped label must wrap in the rail — ${summary(geometry)}`).toBe(true);
     }
   });
@@ -212,6 +183,16 @@ for (const viewport of VIEWPORTS) {
     expect(notClipped(legacy), `pre-fix truncate must fail the fit predicate — ${summary(legacy)}`).toBe(false);
   });
 }
+
+test("enlarged navigation leaves room for the workspace and displays every line", async ({ appPage: page }) => {
+  await openNav(page, VIEWPORTS[0]);
+  await page.setViewportSize({ width: 768, height: 900 });
+  await page.addStyleTag({ content: "html {font-size: 200% !important}" });
+  await expect.poll(() => page.locator("main").evaluate(el => el.clientWidth)).toBeGreaterThan(384);
+  const labels = page.locator('aside nav :is(a,button) > span');
+  await expect(labels.first()).toBeVisible();
+  expect(await labels.evaluateAll(nodes => nodes.filter(el => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map(el => el.textContent))).toEqual([]);
+});
 
 test("top-bar page title wraps instead of clipping", async ({ appPage: page }) => {
   await page.setViewportSize({ width: 390, height: 844 });

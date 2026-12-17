@@ -1,4 +1,5 @@
 import { PLAYBOOK_TAB_ROUTES } from "@/features/playbooks/playbookNavigation";
+import { withPlaybookReturn } from "./playbookDetailRoutes";
 
 /**
  * Canonical automation editor routes (S3-e).
@@ -23,9 +24,10 @@ export function targetSetEditorEditHref(id: string): string {
 
 export const SCHEDULE_EDITOR_NEW_PATH = `${PLAYBOOK_TAB_ROUTES.schedules}/new`;
 export const SCHEDULE_EDITOR_EDIT_PATH = `${PLAYBOOK_TAB_ROUTES.schedules}/:id/edit`;
+export const SCHEDULE_TEMPLATE_PARAM = "job_template_id";
 
-export function scheduleEditorNewHref(): string {
-  return SCHEDULE_EDITOR_NEW_PATH;
+export function scheduleEditorNewHref(templateId?: string): string {
+  return templateId ? `${SCHEDULE_EDITOR_NEW_PATH}?${new URLSearchParams({ [SCHEDULE_TEMPLATE_PARAM]: templateId })}` : SCHEDULE_EDITOR_NEW_PATH;
 }
 
 export function scheduleEditorEditHref(id: string): string {
@@ -39,9 +41,15 @@ export function executionEnvironmentEditorNewHref(): string {
 }
 
 export const PROJECT_EDITOR_NEW_PATH = `${PLAYBOOK_TAB_ROUTES.projects}/new`;
+export const PROJECT_NEW_SOURCE_PARAM = "source";
 
 export function projectEditorNewHref(): string {
   return PROJECT_EDITOR_NEW_PATH;
+}
+
+export function projectEditorNewForSourceHref(source: "git" | "editable", returnHref: string): string {
+  const params = new URLSearchParams({ [PROJECT_NEW_SOURCE_PARAM]: source });
+  return withPlaybookReturn(`${PROJECT_EDITOR_NEW_PATH}?${params}`, returnHref);
 }
 
 export const JOB_TEMPLATE_EDITOR_NEW_PATH = `${PLAYBOOK_TAB_ROUTES["job-templates"]}/new`;
@@ -61,7 +69,9 @@ export const TARGET_SET_DUPLICATE_PARAM = "duplicate";
 export const TARGET_SET_TEMPLATE_PARAM = "template";
 /** Seed query params on the job-template create route. */
 export const JOB_TEMPLATE_EXECUTION_ENVIRONMENT_PARAM = "executionEnvironment";
-export const JOB_TEMPLATE_PROJECT_PARAM = "project";
+export const JOB_TEMPLATE_PROJECT_PARAM = "project_id";
+export const JOB_TEMPLATE_REVISION_PARAM = "revision_id";
+export const JOB_TEMPLATE_ENTRYPOINT_PARAM = "entrypoint";
 
 /** Target-set create opened as a copy of an existing set: the editor pre-fills. */
 export function targetSetEditorNewForDuplicateHref(id: string): string {
@@ -95,7 +105,16 @@ export function jobTemplateEditorNewForExecutionEnvironmentHref(environmentId: s
 }
 
 /** Job-template create seeded with a project source. */
-export function jobTemplateEditorNewForProjectHref(projectId: string): string {
+export function jobTemplateEditorNewForProjectHref(projectId: string, selected?: {
+  revisionId: string;
+  environmentId?: string;
+  entrypoint?: string;
+  returnHref: string;
+}): string {
   const params = new URLSearchParams({ [JOB_TEMPLATE_PROJECT_PARAM]: projectId });
-  return `${JOB_TEMPLATE_EDITOR_NEW_PATH}?${params.toString()}`;
+  if (!selected) return `${JOB_TEMPLATE_EDITOR_NEW_PATH}?${params}`;
+  params.set(JOB_TEMPLATE_REVISION_PARAM, selected.revisionId);
+  if (selected.environmentId) params.set(JOB_TEMPLATE_EXECUTION_ENVIRONMENT_PARAM, selected.environmentId);
+  if (selected.entrypoint) params.set(JOB_TEMPLATE_ENTRYPOINT_PARAM, selected.entrypoint);
+  return withPlaybookReturn(`${JOB_TEMPLATE_EDITOR_NEW_PATH}?${params}`, selected.returnHref);
 }

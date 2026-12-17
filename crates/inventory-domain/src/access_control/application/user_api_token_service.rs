@@ -8,6 +8,10 @@ use uuid::Uuid;
 
 use std::sync::LazyLock;
 
+use crate::access_control::application::recovery_approval::VerifiedRecoveryApproval;
+use crate::access_control::domain::user_api_token::{
+    is_recovery_token_pattern, recovery_role_assignment_pattern,
+};
 use crate::access_control::domain::vocabulary::pat_grantable_pairs;
 use crate::access_control::domain::{
     Action, ResourceType, UserApiToken, UserApiTokenScope, UserApiTokenStatus,
@@ -17,11 +21,20 @@ use crate::access_control::infrastructure::persistence::{
     UserRepository,
 };
 use crate::audit::application::AuditPostCommit;
-use crate::audit::domain::AuditEvent;
+use crate::audit::domain::{
+    AuditContext, AuditEmitter, AuditEmitterKind, AuditEvent, AuditOutcome,
+};
 use crate::config::ApiTokenConfig;
 use crate::errors::AppError;
 
 const USER_API_TOKEN_PREFIX: &str = "pat";
+
+#[derive(Clone, Copy)]
+enum BearerUse {
+    Standard,
+    ReadOnly,
+    RoleAssignment,
+}
 
 #[derive(Debug, Clone)]
 pub struct CreateUserApiTokenInput {
@@ -121,7 +134,53 @@ impl UserApiTokenService {
             ));
         }
         validate_user_api_token_scope_catalog(input.scopes.as_slice())?;
+        self.require_token_capacity(user_id, now).await?;
+        let expires_at = self.resolve_expires_at(input.expires_in_seconds, now)?;
+        self.issue(user_id, name, input.scopes, expires_at, now, None)
+            .await
+    }
 
+    pub async fn create_for_recovery(
+        &self,
+        approval: &VerifiedRecoveryApproval,
+    ) -> Result<CreatedUserApiToken, AppError> {
+        let now = Utc::now();
+        approval.check_current(now)?;
+        let remaining = (approval.not_after - now).num_seconds();
+        let remaining = u64::try_from(remaining)
+            .map_err(|_| AppError::Forbidden("RECOVERY_APPROVAL_REFUSED".into()))?;
+        if remaining == 0
+            || remaining < self.config.min_ttl_seconds
+            || remaining > self.config.max_ttl_seconds
+        {
+            return Err(AppError::Forbidden("RECOVERY_APPROVAL_REFUSED".into()));
+        }
+        self.require_token_capacity(approval.owner_user_id, now)
+            .await?;
+        let scopes = vec![UserApiTokenScope {
+            action: Action::ManageRoles,
+            resource_type: ResourceType::Role,
+            resource_pattern: recovery_role_assignment_pattern(
+                approval.role_id,
+                approval.recipient_user_id,
+            ),
+        }];
+        self.issue(
+            approval.owner_user_id,
+            "role assignment recovery".into(),
+            scopes,
+            Some(approval.not_after),
+            now,
+            Some(approval),
+        )
+        .await
+    }
+
+    async fn require_token_capacity(
+        &self,
+        user_id: Uuid,
+        now: DateTime<Utc>,
+    ) -> Result<(), AppError> {
         let active_count = self
             .token_repository
             .count_active_tokens_for_user(user_id, now)
@@ -129,9 +188,18 @@ impl UserApiTokenService {
         if active_count >= self.config.max_active_per_user {
             return Err(AppError::Validation("TOKEN_LIMIT_EXCEEDED".to_string()));
         }
+        Ok(())
+    }
 
-        let expires_at = self.resolve_expires_at(input.expires_in_seconds, now)?;
-
+    async fn issue(
+        &self,
+        user_id: Uuid,
+        name: String,
+        scopes: Vec<UserApiTokenScope>,
+        expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        recovery: Option<&VerifiedRecoveryApproval>,
+    ) -> Result<CreatedUserApiToken, AppError> {
         let token_id = Uuid::now_v7();
         let secret = generate_token_secret(self.config.secret_bytes as usize)?;
         let raw_token = format!("{USER_API_TOKEN_PREFIX}_{token_id}_{secret}");
@@ -141,8 +209,7 @@ impl UserApiTokenService {
             secret.chars().take(8).collect::<String>()
         );
 
-        let scopes = input
-            .scopes
+        let scopes = scopes
             .into_iter()
             .map(|scope| UserApiTokenScope {
                 action: scope.action,
@@ -167,18 +234,45 @@ impl UserApiTokenService {
             scopes,
         };
 
-        let audit_event = self.audit_event(
-            "access_control.user_api_token.created",
-            Some(user_id),
-            Some(token.id),
-            json!({
-                "token_name": token.name.clone(),
-                "token_prefix": token.token_prefix.clone(),
-                "scope_count": token.scopes.len(),
-                "expires_at": token.expires_at.map(|value| value.to_rfc3339()),
-            }),
-            now,
-        )?;
+        let audit_event = if let Some(approval) = recovery {
+            AuditEvent {
+                id: approval.id,
+                event_type: "access_control.user_api_token.recovery_issued".into(),
+                actor_id: None,
+                actor_kind: "system".into(),
+                target_type: Some("user_api_token".into()),
+                target_id: Some(token.id),
+                metadata: json!({
+                    "audience": approval.audience,
+                    "owner_user_id": user_id,
+                    "recipient_user_id": approval.recipient_user_id,
+                    "role_id": approval.role_id,
+                    "expires_at": approval.not_after,
+                }),
+                created_at: now,
+            }
+            .with_context(AuditContext {
+                outcome: AuditOutcome::Succeeded,
+                emitter: Some(AuditEmitter {
+                    kind: AuditEmitterKind::System,
+                    id: None,
+                }),
+                ..AuditContext::default()
+            })?
+        } else {
+            self.audit_event(
+                "access_control.user_api_token.created",
+                Some(user_id),
+                Some(token.id),
+                json!({
+                    "token_name": token.name,
+                    "token_prefix": token.token_prefix,
+                    "scope_count": token.scopes.len(),
+                    "expires_at": token.expires_at.map(|value| value.to_rfc3339()),
+                }),
+                now,
+            )?
+        };
         let token = self
             .token_repository
             .create_token(token, audit_event.clone())
@@ -232,6 +326,41 @@ impl UserApiTokenService {
         raw_token: &str,
         now: DateTime<Utc>,
     ) -> Result<ValidatedUserApiToken, AppError> {
+        self.validate_bearer_token_inner(raw_token, now, BearerUse::Standard)
+            .await
+    }
+
+    /// Validate the same personal token for an operation that must not write
+    /// local bookkeeping.
+    ///
+    /// The read-only prospective preview proves possession and current status
+    /// but deliberately leaves `last_used_at`/`updated_at` untouched, including
+    /// on refusal. Every other bearer path keeps using
+    /// [`Self::validate_bearer_token`], so application auditing is unchanged.
+    pub async fn validate_bearer_token_read_only(
+        &self,
+        raw_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ValidatedUserApiToken, AppError> {
+        self.validate_bearer_token_inner(raw_token, now, BearerUse::ReadOnly)
+            .await
+    }
+
+    pub async fn validate_role_assignment_bearer(
+        &self,
+        raw_token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ValidatedUserApiToken, AppError> {
+        self.validate_bearer_token_inner(raw_token, now, BearerUse::RoleAssignment)
+            .await
+    }
+
+    async fn validate_bearer_token_inner(
+        &self,
+        raw_token: &str,
+        now: DateTime<Utc>,
+        usage: BearerUse,
+    ) -> Result<ValidatedUserApiToken, AppError> {
         let (token_id, _) = parse_raw_token(raw_token)
             .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
 
@@ -241,7 +370,13 @@ impl UserApiTokenService {
             return Err(AppError::Auth("TOKEN_INVALID".to_string()));
         }
 
-        self.token_repository.touch_last_used(token.id, now).await?;
+        if token.is_recovery() && !matches!(usage, BearerUse::RoleAssignment) {
+            return Err(AppError::Forbidden("TOKEN_SCOPE_DENIED".into()));
+        }
+
+        if !matches!(usage, BearerUse::ReadOnly) {
+            self.token_repository.touch_last_used(token.id, now).await?;
+        }
 
         Ok(ValidatedUserApiToken {
             token_id: token.id,
@@ -296,6 +431,9 @@ impl UserApiTokenService {
         if token.is_expired(now) {
             return Err(AppError::Auth("TOKEN_EXPIRED".to_string()));
         }
+        if token.is_recovery() && token.expires_at.is_none() {
+            return Err(AppError::Auth("TOKEN_INVALID".into()));
+        }
 
         Ok(())
     }
@@ -321,6 +459,9 @@ impl UserApiTokenService {
         .await?
         .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
         Self::validate_token_status(&token, Some(user_id), now)?;
+        if token.is_recovery() {
+            return Err(AppError::Forbidden("TOKEN_SCOPE_DENIED".into()));
+        }
         let user = SqlxUserRepository::get_by_id_on_executor(&mut *connection, token.user_id)
             .await?
             .ok_or_else(|| AppError::Auth("TOKEN_INVALID".to_string()))?;
@@ -355,6 +496,9 @@ impl UserApiTokenService {
         let token = self
             .load_current_token(token_id, Some(user_id), now)
             .await?;
+        if token.is_recovery() {
+            return Err(AppError::Forbidden("TOKEN_SCOPE_DENIED".into()));
+        }
 
         Ok(ValidatedUserApiToken {
             token_id: token.id,
@@ -446,6 +590,9 @@ fn parse_raw_token(value: &str) -> Option<(Uuid, &str)> {
 
 fn validate_user_api_token_scope_catalog(scopes: &[UserApiTokenScope]) -> Result<(), AppError> {
     for scope in scopes {
+        if is_recovery_token_pattern(&scope.resource_pattern) {
+            return Err(AppError::Validation("Recovery scope is reserved".into()));
+        }
         if !is_user_api_token_scope_catalog_pair(&scope.action, &scope.resource_type) {
             return Err(AppError::Validation(format!(
                 "Unsupported token scope: {}",

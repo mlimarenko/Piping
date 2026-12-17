@@ -74,6 +74,18 @@ pub fn project_metadata(event_type: &str, metadata: &Value) -> Value {
                         omitted = true;
                     }
                 }
+                ("acquisition_id" | "revision_id" | "site_runner_id", _)
+                    if event_type == "playbook.project.synced" =>
+                {
+                    if value
+                        .as_str()
+                        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+                    {
+                        projected.insert(key.clone(), value.clone());
+                    } else {
+                        omitted = true;
+                    }
+                }
                 (key, _) if event_type.starts_with("playbook.target_set.") => {
                     match target_set_field(key, value) {
                         Some(value) => {

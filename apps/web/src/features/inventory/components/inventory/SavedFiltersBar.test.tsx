@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
@@ -62,7 +62,7 @@ function mountBar(options?: {
       <AllPermissions>{content}</AllPermissions>
     ),
   );
-  return { onApplyUrlState };
+  return { client, onApplyUrlState };
 }
 
 describe("SavedFiltersBar", () => {
@@ -121,11 +121,12 @@ describe("SavedFiltersBar", () => {
     const onApplyUrlState = vi.fn();
     mountBar({ onApplyUrlState, allowedFilterFields: new Set(["status"]) });
 
-    const select = await screen.findByLabelText(en.inventory.savedFilters.selectLabel);
-    await screen.findByRole("option", { name: /Active Edge/ });
+    const select = screen.getByRole("combobox", { name: en.inventory.savedFilters.selectLabel });
+    await waitFor(() => expect(select).toBeEnabled());
 
     // Select valid filter with one deleted field -> applies valid clauses and warns on missing field
-    fireEvent.change(select, { target: { value: "sf-1" } });
+    fireEvent.keyDown(select, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /Active Edge/ }));
     expect(onApplyUrlState).toHaveBeenCalledWith({
       search: "edge",
       page: 0,
@@ -136,9 +137,38 @@ describe("SavedFiltersBar", () => {
 
     // Select invalid AST filter -> blocks execution and shows validation warning
     onApplyUrlState.mockClear();
-    fireEvent.change(select, { target: { value: "sf-invalid" } });
+    fireEvent.keyDown(select, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /Broken Filter/ }));
     expect(onApplyUrlState).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert")).toHaveTextContent("invalid_sort_order".replace(/_/g, " ") ? "order" : "order");
+    expect(screen.getByRole("alert")).toHaveTextContent("order");
+  });
+
+  it("withdraws failed filter reads without losing a draft or sharing the next filter", async () => {
+    const { client } = mountBar();
+    const labels = en.inventory.savedFilters;
+    const list = screen.getByRole("combobox", { name: labels.selectLabel });
+    await waitFor(() => expect(list).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: labels.saveCurrent }));
+    const name = screen.getByLabelText(labels.nameLabel);
+    expect(name).toHaveFocus();
+    fireEvent.change(name, { target: { value: "Local filter" } });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: labels.visibilityLabel }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: labels.visibilityShared }));
+    mocks.listSavedFilters.mockRejectedValueOnce(new Error("not readable"));
+    await client.refetchQueries({ queryKey: ["inventory", "saved-filters"] });
+    expect(await screen.findByRole("alert")).toHaveTextContent(labels.loadError);
+    expect(list).not.toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: `${en.retry}: ${labels.selectLabel}` });
+    retry.focus();
+    fireEvent.click(retry);
+    await waitFor(() => expect(name).toHaveFocus());
+    expect(name).toHaveValue("Local filter");
+    fireEvent.keyDown(name, { key: "Escape" });
+    const opener = screen.getByRole("button", { name: labels.saveCurrent });
+    await waitFor(() => expect(opener).toHaveFocus());
+    fireEvent.click(opener);
+    expect(screen.getByRole("combobox", { name: labels.visibilityLabel })).toHaveTextContent(labels.visibilityPrivate);
+    expect(mocks.createSavedFilter).not.toHaveBeenCalled();
   });
 
   it("hides delete for foreign shared filters when caller lacks UPDATE:INVENTORY and saves typed AST", async () => {
@@ -158,10 +188,10 @@ describe("SavedFiltersBar", () => {
     });
 
     mountBar({ readOnly: true });
-    const select = await screen.findByLabelText(en.inventory.savedFilters.selectLabel);
-    await screen.findByRole("option", { name: /Active Edge/ });
-
-    fireEvent.change(select, { target: { value: "sf-1" } });
+    const select = screen.getByRole("combobox", { name: en.inventory.savedFilters.selectLabel });
+    await waitFor(() => expect(select).toBeEnabled());
+    fireEvent.keyDown(select, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /Active Edge/ }));
     expect(screen.queryByRole("button", { name: /Delete saved filter/ })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: en.inventory.savedFilters.saveCurrent }));

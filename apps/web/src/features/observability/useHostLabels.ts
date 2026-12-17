@@ -1,4 +1,4 @@
-import { useContext, useMemo } from "react";
+import { useCallback, useContext, useMemo } from "react";
 import { useQueries, type UseQueryResult } from "@tanstack/react-query";
 
 import {
@@ -37,16 +37,26 @@ function retainedKey(scopeKey: string, hostId: string): string {
 function createHostLabelCombiner(
   scopeKey: string,
   retainPrevious: boolean,
-): (results: UseQueryResult<HostLabelsResponse>[]) => UseHostLabelsResult {
+) {
   const retained = new Map<string, HostLabelEntry>();
   let snapshot = new Map<string, HostLabelEntry>();
   let snapshotDirty = false;
-  return (results) => {
-    // A status-only view must not keep asserting reachability when its read fails.
+  return (results: UseQueryResult<HostLabelsResponse>[], batches: string[][]): UseHostLabelsResult => {
     const entries = retainPrevious ? retained : new Map<string, HostLabelEntry>();
     let stale = false;
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       if (!retainPrevious && result.isError) continue;
+      // Opening the inspector or scrolling changes batch keys. Carry only
+      // overlapping rows until their own batch settles, never across failures.
+      if (!retainPrevious && result.isLoading) {
+        for (const id of batches[index] ?? []) {
+          const previous = snapshot.get(id);
+          if (!previous) continue;
+          entries.set(retainedKey(scopeKey, id), previous);
+          if (previous.stale) stale = true;
+        }
+        continue;
+      }
       for (const entry of result.data?.hosts ?? []) {
         const key = retainedKey(scopeKey, entry.host_id);
         if (entries.get(key) !== entry) {
@@ -80,7 +90,11 @@ export function useHostLabels(
   const scopeKey = useContext(PermissionsContext)?.scopeKey ?? null;
   const batches = useMemo(() => chunkHostIds(hostIds, inspectedHostId), [hostIds, inspectedHostId]);
   const request = useMemo(() => createHostBatchQueue(getHostLabels), []);
-  const combine = useMemo(() => createHostLabelCombiner(scopeKey ?? "", retainPrevious), [retainPrevious, scopeKey]);
+  const merge = useMemo(() => createHostLabelCombiner(scopeKey ?? "", retainPrevious), [retainPrevious, scopeKey]);
+  const combine = useCallback(
+    (results: UseQueryResult<HostLabelsResponse>[]) => merge(results, batches),
+    [merge, batches],
+  );
   const result = useQueries({
     queries: batches.map((batch) => ({
       queryKey: ["monitoring", "host-labels", scopeKey ?? "", batch] as const,

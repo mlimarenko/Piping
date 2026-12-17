@@ -36,11 +36,12 @@ function mount(path = "/inventory/dataflows/applications", readOnly = false) {
   const content = <MemoryRouter initialEntries={[path]}><Routes>
     <Route path="/inventory/dataflows/applications" element={<ApplicationsPage />} />
   </Routes><Probe /></MemoryRouter>;
-  return render(<QueryClientProvider client={client}>
+  const view = render(<QueryClientProvider client={client}>
     {readOnly
       ? <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: "test:read", isAdmin: false, can: action => action === "READ", canAny: () => false, hasRole: () => false }}>{content}</PermissionsContext.Provider>
       : <AllPermissions>{content}</AllPermissions>}
   </QueryClientProvider>);
+  return { ...view, client };
 }
 
 async function openDetail(name: string) {
@@ -190,24 +191,64 @@ describe("applications catalog", () => {
   it("updates a role with only the canonical role fields", async () => {
     mount();
     await screen.findByRole("button", { name: "Inspect Payments" });
-    fireEvent.click(screen.getByRole("button", { name: "Edit: Core" }));
-    const dialog = await screen.findByRole("dialog", { name: "Role — Core" });
+    const actions = screen.getByRole("button", { name: "Actions: Core" });
+    fireEvent.keyDown(actions, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    const dialog = await screen.findByRole("dialog", { name: "Role: Core" });
     fireEvent.change(within(dialog).getByRole("textbox", { name: /^Role description/ }), { target: { value: "Updated role" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(catalog.updateApplicationRole).toHaveBeenCalledWith(
       "role-1", { name: "Core", description: "Updated role", comments: "", owner_id: "owner-1" },
     ));
+    await waitFor(() => expect(actions).toHaveFocus());
+  });
+
+  it("retains a role draft but refuses submission until the same role is confirmed again", async () => {
+    const { client } = mount();
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Actions: Core" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Role: Core" }));
+    const description = dialog.getByRole("textbox", { name: /^Role description/ });
+    const save = dialog.getByRole("button", { name: "Save Changes" });
+    fireEvent.change(description, { target: { value: "Local edit" } });
+    catalog.listApplicationRoles.mockRejectedValueOnce(new ApiError({ status: 403, message: "denied" }));
+    await client.refetchQueries({ queryKey: ["inventory", "catalog", "application-roles"] });
+    await waitFor(() => expect(save).toBeDisabled());
+    fireEvent.submit(save.closest("form")!);
+    expect(catalog.updateApplicationRole).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(description).toHaveValue("Local edit");
   });
 
   it("reports a role that is still used instead of the backend message", async () => {
     catalog.deleteApplicationRole.mockRejectedValue(new ApiError({ status: 409, message: "SQL detail", reasonCode: "DELETE_BLOCKED" }));
     mount();
     await screen.findByRole("button", { name: "Inspect Payments" });
-    fireEvent.click(screen.getByRole("button", { name: "Delete: Core" }));
+    const actions = screen.getByRole("button", { name: "Actions: Core" });
+    fireEvent.keyDown(actions, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
     const dialog = await screen.findByRole("alertdialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
     expect(await within(dialog).findByRole("alert")).toHaveTextContent("The role is used by applications.");
     expect(catalog.deleteApplicationRole).toHaveBeenCalledWith("role-1", expect.anything());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(actions).toHaveFocus());
+  });
+
+  it("cancels a pending delete when a fresh list read is denied and does not reopen it on retry", async () => {
+    const { client } = mount();
+    fireEvent.keyDown(await screen.findByRole("button", { name: "Actions: Payments" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    await screen.findByRole("alertdialog");
+    catalog.listApplications.mockRejectedValueOnce(new ApiError({ status: 403, message: "denied" }));
+    await client.refetchQueries({ queryKey: ["inventory", "catalog", "applications"] });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.queryByText("Payments")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByRole("button", { name: "Actions: Payments" });
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(catalog.deleteApplication).not.toHaveBeenCalled();
   });
 
   it("reports a referenced application delete as blocked from the row actions", async () => {
@@ -227,6 +268,32 @@ describe("applications catalog", () => {
     await screen.findByRole("button", { name: "Inspect Payments" });
     expect(screen.queryByRole("link", { name: "New application" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Actions: Payments" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Delete: Core" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Actions: Core" })).not.toBeInTheDocument();
+  });
+});
+
+describe("application catalog empty states", () => {
+  it("distinguishes an empty catalog from a search with no matches and restores focus", async () => {
+    catalog.listApplications.mockResolvedValueOnce([]);
+    const first = mount();
+    expect(await screen.findByText("No applications yet")).toBeInTheDocument();
+    expect(screen.getByText("0 items")).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: "New application" })).toHaveLength(1);
+    first.unmount();
+    mount("/inventory/dataflows/applications?q=missing");
+    expect(await screen.findByText("No results found")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(await screen.findByRole("button", { name: "Inspect Payments" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveFocus();
+    expect(screen.getByText("1 item")).toBeInTheDocument();
+    expect(document.querySelector('[data-slot="page-chrome-badge"]')).toBeNull();
+  });
+
+  it("retries a failed catalog read without losing the search", async () => {
+    catalog.listApplications.mockRejectedValueOnce(new Error("unavailable"));
+    mount("/inventory/dataflows/applications?q=Payments");
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Inspect Payments" })).toBeVisible();
+    expect(screen.getByPlaceholderText("Search")).toHaveValue("Payments");
   });
 });

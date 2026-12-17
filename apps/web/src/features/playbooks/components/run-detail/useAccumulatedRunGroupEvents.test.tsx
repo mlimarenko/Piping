@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
 import "@/shared/i18n";
+import { AllPermissions } from "@/test/permissions";
 import { RunOutcomeSummary } from "./RunOutcomeSummary";
 import { useAccumulatedRunEvents, useAccumulatedRunGroupEvents } from "./useAccumulatedRunGroupEvents";
 
@@ -14,7 +15,7 @@ describe("persisted run event replay", () => {
     const event = { id: "receipt", run_id: "run", run_group_id: "group", event_sequence: 1, event_kind: "result", event_type: "collected_facts_ingest_verified", server_verified_ingest: true, payload: {}, created_at: "2026-07-08T00:00:00Z" };
     api.list.mockReset().mockResolvedValueOnce({ items: [] }).mockResolvedValue({ items: [event] });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    const wrapper = ({ children }: { children: ReactNode }) => <AllPermissions><QueryClientProvider client={client}>{children}</QueryClientProvider></AllPermissions>;
     const { result, rerender, unmount } = renderHook(({ terminal }) => useAccumulatedRunGroupEvents("group", true, terminal), { wrapper, initialProps: { terminal: false } });
     await waitFor(() => expect(result.current.isPending).toBe(false));
     expect(result.current.events).toEqual([]);
@@ -54,10 +55,10 @@ describe("persisted run event replay", () => {
       const query = useAccumulatedRunEvents("run", true, terminal);
       return <><span data-testid="count">{query.events.length}</span><RunOutcomeSummary events={query.events} loading={query.isPending} failed={query.isError} /></>;
     }
-    const view = render(<QueryClientProvider client={client}><View terminal={false} /></QueryClientProvider>);
-    expect(await screen.findByText(/No server-recorded inventory write/)).toBeInTheDocument();
+    const view = render(<AllPermissions><QueryClientProvider client={client}><View terminal={false} /></QueryClientProvider></AllPermissions>);
+    expect(screen.queryByRole("region")).not.toBeInTheDocument();
     completed = true;
-    view.rerender(<QueryClientProvider client={client}><View terminal /></QueryClientProvider>);
+    view.rerender(<AllPermissions><QueryClientProvider client={client}><View terminal /></QueryClientProvider></AllPermissions>);
     expect(await screen.findByText("Write · server-recorded")).toBeInTheDocument();
     expect(screen.getByText("Succeeded")).toBeInTheDocument();
     expect(screen.getByTestId("count")).toHaveTextContent("500");
@@ -74,7 +75,7 @@ describe("persisted run event replay", () => {
       return new Promise(() => {});
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+    const wrapper = ({ children }: { children: ReactNode }) => <AllPermissions><QueryClientProvider client={client}>{children}</QueryClientProvider></AllPermissions>;
     const hook = renderHook(() => useAccumulatedRunEvents("run", true, false), { wrapper });
     await waitFor(() => expect(api.listRun).toHaveBeenCalledOnce());
     expect(signal?.aborted).toBe(false);

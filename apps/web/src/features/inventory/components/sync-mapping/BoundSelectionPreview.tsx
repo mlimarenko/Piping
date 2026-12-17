@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
-import { ApiError } from "@/shared/api/client";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
@@ -8,6 +7,7 @@ import {
   previewBoundSelection,
   type BoundSelectionPage,
 } from "@/features/inventory/sync-mapping-api";
+import { useSavedMappingPreview } from "./useSavedMappingPreview";
 
 /**
  * Pilot preview of the visible bound virtual machines a saved mapping version
@@ -28,12 +28,6 @@ interface BoundSelectionPreviewProps {
 /** The page the user asked for. The server echoes both numbers in its answer. */
 type PreviewRequest = { limit: number; offset: number };
 type BoundPreviewRow = BoundSelectionPage["items"][number];
-type PreviewFailure = "session" | "denied" | "unsupported" | "stale" | "failed";
-type PreviewState =
-  | { kind: "idle" }
-  | { kind: "loading"; request: PreviewRequest }
-  | { kind: "ready"; request: PreviewRequest; page: BoundSelectionPage }
-  | { kind: "failure"; request: PreviewRequest; reason: PreviewFailure };
 
 const FIRST_PAGE_SIZE = 25;
 const PAGE_SIZE_OPTIONS = [25, 50, 100] as const;
@@ -53,58 +47,9 @@ function BoundSelectionPreviewBody({
 }: Readonly<BoundSelectionPreviewProps>) {
   const { t } = useTranslation();
   const headingId = useId();
-  const [state, setState] = useState<PreviewState>({ kind: "idle" });
-  const requestSeq = useRef(0);
-  const inFlight = useRef<AbortController | null>(null);
-
-  const load = useCallback(
-    (request: PreviewRequest) => {
-      requestSeq.current += 1;
-      const seq = requestSeq.current;
-      inFlight.current?.abort();
-      const controller = new AbortController();
-      inFlight.current = controller;
-      setState({ kind: "loading", request });
-      void (async () => {
-        try {
-          const page = await previewBoundSelection(
-            mappingId,
-            request,
-            controller.signal,
-          );
-          // A late answer from an earlier or aborted request never lands.
-          if (seq !== requestSeq.current || controller.signal.aborted) return;
-          // The wire is untrusted at this boundary: a page of another scope or
-          // another saved version is stale, never this surface's list.
-          if (
-            page.scope !== EXPECTED_SCOPE ||
-            page.mapping_version !== mappingId
-          ) {
-            setState({ kind: "failure", request, reason: "stale" });
-            return;
-          }
-          setState({ kind: "ready", request, page });
-        } catch (error) {
-          if (seq !== requestSeq.current || controller.signal.aborted) return;
-          setState({
-            kind: "failure",
-            request,
-            reason: previewFailure(error),
-          });
-        }
-      })();
-    },
-    [mappingId],
-  );
-
-  // The parent may unmount before the read settles; cancel it so no response is
-  // applied after the surface is gone.
-  useEffect(
-    () => () => {
-      requestSeq.current += 1;
-      inFlight.current?.abort();
-    },
-    [],
+  const { state, load } = useSavedMappingPreview(
+    (request: PreviewRequest, signal) => previewBoundSelection(mappingId, request, signal),
+    (page) => page.scope === EXPECTED_SCOPE && page.mapping_version === mappingId,
   );
 
   return (
@@ -152,7 +97,7 @@ function BoundSelectionPreviewBody({
       ) : null}
 
       {state.kind === "ready" ? (
-        <PreviewPage page={state.page} onRequest={load} />
+        <PreviewPage page={state.value} onRequest={load} />
       ) : null}
     </section>
   );
@@ -258,13 +203,4 @@ function OutcomeBadge({
   const variant = outcome === "included" ? "status-active"
     : outcome === "excluded" ? "status-neutral" : "status-staging";
   return <Badge variant={variant}>{t(`sync.mapping.boundPreview.outcome.${outcome}`)}</Badge>;
-}
-
-function previewFailure(error: unknown): PreviewFailure {
-  if (!(error instanceof ApiError)) return "failed";
-  if (error.status === 401) return "session";
-  if (error.status === 403) return "denied";
-  if (error.status === 404 || error.status === 409) return "stale";
-  if (error.status === 400) return "unsupported";
-  return "failed";
 }

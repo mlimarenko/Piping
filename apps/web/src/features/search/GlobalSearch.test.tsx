@@ -126,6 +126,11 @@ function expandFilters() {
   fireEvent.click(screen.getByRole("button", { name: i18n.t("globalSearch.filters") }));
 }
 
+async function selectDevices() {
+  fireEvent.click(screen.getByRole("combobox", { name: "Object type" }));
+  fireEvent.click(await screen.findByRole("option", { name: "Devices" }));
+}
+
 function inventoryHit(name: string, id: string, target: string | null = null, objectType = "dcim.device"): SearchResult {
   return {
     category: "inventory",
@@ -310,8 +315,6 @@ describe("GlobalSearch", () => {
     fireEvent.change(openSearch(), { target: { value: "warp" } });
 
     expect(await screen.findByText("This destination is unavailable.")).toBeInTheDocument();
-    // The unmatched parts of a highlighted title are separate text nodes, so the
-    // full value lives in the row's shared hint rather than a native title.
     const unavailableRow = screen.getByText("This destination is unavailable.").closest("div.flex.w-full");
     expect(unavailableRow).not.toBeNull();
     expect(unavailableRow).not.toHaveAttribute("title");
@@ -430,10 +433,11 @@ describe("GlobalSearch", () => {
     mount();
     openSearch();
     expandFilters();
-    fireEvent.change(screen.getByRole("combobox", { name: "Object type" }), { target: { value: "dcim.device" } });
-    await screen.findByRole("option", { name: "CPU" });
+    await selectDevices();
+    fireEvent.click(await screen.findByRole("combobox", { name: "Filter field" }));
+    const cpu = await screen.findByRole("option", { name: "CPU" });
     expect(screen.queryByRole("option", { name: "Unavailable" })).toBeNull();
-    fireEvent.change(screen.getByRole("combobox", { name: "Filter field" }), { target: { value: "metric_123" } });
+    fireEvent.click(cpu);
     fireEvent.change(screen.getByRole("spinbutton", { name: "Value" }), { target: { value: "12.5" } });
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
     const url = requestUrl(0);
@@ -456,7 +460,7 @@ describe("GlobalSearch", () => {
     expect(requestUrl(0).searchParams.has("types")).toBe(false);
     expect(requestUrl(0).searchParams.get("categories")?.split(",")).toEqual(["inventory", "access", "integrations", "automation", "monitoring"]);
     expandFilters();
-    fireEvent.change(screen.getByRole("combobox", { name: "Object type" }), { target: { value: "dcim.device" } });
+    await selectDevices();
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
     expect(requestUrl(1).searchParams.get("types")).toBe("dcim.device");
   });
@@ -467,7 +471,7 @@ describe("GlobalSearch", () => {
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
     expect(requestUrl(0).searchParams.has("types")).toBe(false);
     expect(requestUrl(0).searchParams.getAll("types")).toEqual([]);
-    expect(screen.getByRole("combobox", { name: "Object type" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Object type" })).toHaveTextContent("All types");
     expect(screen.getByTestId("url")).not.toHaveTextContent("globalSearchType");
   });
 
@@ -483,6 +487,23 @@ describe("GlobalSearch", () => {
     fireEvent.change(input, { target: { value: "second" } });
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(3));
     expect(requestUrl(2).searchParams.get("offset")).toBe("0");
+  });
+
+  it("preserves a URL filter when field loading fails and retries without an unfiltered request", async () => {
+    mocks.fields.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValueOnce({
+      fields: [{ field: "name", label: "Name", value_type: "text", filter_operators: ["contains"] }],
+    });
+    mocks.fetch.mockResolvedValue(json(response([])));
+    mount(toDetail, `${SCOPE_PATH}&globalSearchType=dcim.device&globalSearchField=name&globalSearchOperator=contains&globalSearchValue=edge`);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Could not load filter fields.");
+    expect(screen.getByTestId("url")).toHaveTextContent("globalSearchValue=edge");
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(requestUrl(0).searchParams.get("filters") ?? "null")).toEqual([{ field: "name", op: "contains", value: "edge" }]);
+    expect(screen.getByRole("textbox", { name: "Value" })).toHaveValue("edge");
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("drops an unauthorized URL filter instead of querying the server", async () => {
@@ -627,9 +648,9 @@ describe("GlobalSearch", () => {
     const mounted = mountWithScope(SCOPE_A, mountPath);
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(1));
     expect(JSON.parse(requestUrl(0).searchParams.get("filters") ?? "null")).toEqual([{ field: "metric_123", op: "gte", value: 12.5 }]);
-    expect(await screen.findByRole("option", { name: "CPU" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Filter field" })).toHaveTextContent("CPU");
     mounted.rerender(SCOPE_B);
-    expect(screen.queryByRole("option", { name: "CPU" })).toBeNull();
+    expect(screen.queryByText("CPU")).toBeNull();
     await waitFor(() => expect(mocks.fetch).toHaveBeenCalledTimes(2));
     expect(requestUrl(1).searchParams.has("filters")).toBe(false);
     expect(screen.getByTestId("url")).not.toHaveTextContent("globalSearchField");
@@ -658,7 +679,7 @@ describe("GlobalSearch", () => {
 
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
-    fireEvent.change(screen.getByRole("combobox", { name: "Object type" }), { target: { value: "dcim.device" } });
+    await selectDevices();
     // The chosen type is in the URL immediately; a filter alone is not a search.
     expect(screen.getByTestId("url")).toHaveTextContent("globalSearchType=dcim.device");
     expect(mocks.fetch).not.toHaveBeenCalled();
@@ -816,7 +837,7 @@ describe("GlobalSearch", () => {
     expect(screen.queryByText("No results.")).toBeNull();
   });
 
-  it("keeps the full title of a long record readable when the row truncates", async () => {
+  it("shows a long title inline and keeps the distinct match detail", async () => {
     const longName = "Router with a deliberately long hostname for the dense palette";
     mocks.fetch.mockResolvedValue(json(response([
       { category: "inventory", status: "ok", items: [inventoryHit(longName, "9")], total: 1 },
@@ -826,9 +847,9 @@ describe("GlobalSearch", () => {
     const link = await screen.findByRole("link", { name: longName });
     expect(link).not.toHaveAttribute("title");
     link.focus();
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(longName);
+    expect(link).toHaveTextContent(longName);
     const option = link.closest('[role="option"]');
     expect(option).not.toBeNull();
-    expect(option).toHaveTextContent("Name:");
+    expect(option).toHaveTextContent(`Name: <${longName}>`);
   });
 });

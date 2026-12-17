@@ -85,24 +85,18 @@ describe("resolveGlobalSearchDestination", () => {
       { kind: "section", section: "automation.run-groups", focus: "group-1" },
       record("automation.run_group", "group-1", "group-1"),
       "automation",
-    )).toBe("/playbooks/runs?group=group-1&name=group-1");
+    )).toBe("/playbooks/runs?group=group-1");
     expect(resolve(
       { kind: "section", section: "automation.runs", focus: "group-1" },
       record("automation.run", "run-1", "group-1"),
       "automation",
-    )).toBe("/playbooks/runs?group=group-1&name=group-1&run=run-1");
+    )).toBe("/playbooks/runs?group=group-1&run=run-1");
     // The backend guarantees a non-null group; a missing focus is malformed.
     expect(resolve(
       { kind: "section", section: "automation.runs", focus: null },
       record("automation.run", "run-1", "group-1"),
       "automation",
     )).toBeNull();
-    // Service principals open the read-only settings list seeded with the hit.
-    expect(resolve(
-      { kind: "section", section: "automation.service-principals", focus: "svc" },
-      record("automation.service_principal", "svc-1", "svc"),
-      "automation",
-    )).toBe("/playbooks/settings/service-principals?search=svc");
   });
 
   it("maps only the explicit grants key to the grants surface", () => {
@@ -365,6 +359,13 @@ describe("resolveGlobalSearchDestination", () => {
       { kind: "section", section: null, focus: "ops" },
       record("access.unknown", "id-1", "Ops"),
     )).toBeNull();
+    // The retired service-principal section has no owning surface any more, so a
+    // record hit that still names it renders unavailable instead of a route.
+    expect(resolve(
+      { kind: "section", section: "automation.service-principals", focus: "svc" },
+      record("automation.service_principal", "svc-1", "svc"),
+      "automation",
+    )).toBeNull();
   });
 
   it("publishes exactly the authoritative section keys", () => {
@@ -382,7 +383,6 @@ describe("resolveGlobalSearchDestination", () => {
       "automation.runs",
       "automation.schedules",
       "automation.secrets",
-      "automation.service-principals",
       "automation.targets",
       "integrations.connection-configs",
       "integrations.custom-field-choice-sets",

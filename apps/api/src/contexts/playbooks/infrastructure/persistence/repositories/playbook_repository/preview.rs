@@ -7,10 +7,103 @@ use crate::contexts::playbooks::domain::{
 };
 use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use uuid::Uuid;
 
 /// Upper bound for an ad-hoc dynamic selector resolution. Larger requests must
 /// narrow the selector instead of streaming an unbounded host list.
 pub(super) const TARGET_SELECTOR_RESOLVE_MAX_LIMIT: i64 = 50_000;
+
+pub(super) async fn resolve_targets_by_ids(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> Result<Vec<PlaybookTargetPreviewItem>, AppError> {
+    let sql = format!(
+        "{TARGET_PREVIEW_BASE_SQL} WHERE connection_targets.target_id = ANY($1)
+         ORDER BY connection_targets.name, connection_targets.target_id"
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    rows.iter().map(target_preview_item_from_row).collect()
+}
+
+/// Resolve only the addressed members of a saved target set.
+///
+/// A guarded launch knows its explicit selection up front, so the saved static
+/// membership or dynamic selector is intersected with that selection instead of
+/// resolving and capping the whole set first. Order and row projection stay the
+/// saved-set ones; unaddressed hosts never enter the result.
+pub(super) async fn resolve_target_set_selection(
+    pool: &PgPool,
+    target_set: PlaybookTargetSet,
+    target_ids: &[Uuid],
+) -> Result<Vec<PlaybookTargetPreviewItem>, AppError> {
+    if target_set.mode == PlaybookTargetSetMode::Static {
+        resolve_static_selection(pool, target_set.id, target_ids).await
+    } else {
+        resolve_dynamic_selection(pool, &target_set.selector, target_ids).await
+    }
+}
+
+async fn resolve_static_selection(
+    pool: &PgPool,
+    target_set_id: Uuid,
+    target_ids: &[Uuid],
+) -> Result<Vec<PlaybookTargetPreviewItem>, AppError> {
+    let sql = concat!(
+        r#"
+        WITH selected_members AS (
+            SELECT target_kind, target_id, source_kind, source_id, sort_order
+            FROM playbook_target_set_member
+            WHERE target_set_id = $1
+              AND target_id = ANY($2)
+            ORDER BY sort_order ASC, added_at ASC
+        ), targets AS (
+            "#,
+        super::sql_strings::target_preview_base_sql_sql!(),
+        r#"
+        )
+        SELECT targets.*
+        FROM selected_members
+        JOIN targets
+          ON targets.target_kind = selected_members.target_kind
+         AND targets.target_id = selected_members.target_id
+         AND targets.source_kind = selected_members.source_kind
+         AND targets.source_id = selected_members.source_id
+        ORDER BY selected_members.sort_order ASC, targets.name ASC, targets.target_id ASC
+        "#
+    );
+    let rows = sqlx::query(sql)
+        .bind(target_set_id)
+        .bind(target_ids)
+        .fetch_all(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    rows.iter().map(target_preview_item_from_row).collect()
+}
+
+/// The dynamic selector predicates are applied first, including their OR/facet
+/// pins and exclusions; the explicit selection then narrows that result with a
+/// plain `target_id = ANY(...)` conjunction, so pins never act as a filter.
+async fn resolve_dynamic_selection(
+    pool: &PgPool,
+    selector: &serde_json::Value,
+    target_ids: &[Uuid],
+) -> Result<Vec<PlaybookTargetPreviewItem>, AppError> {
+    let mut query = QueryBuilder::<Postgres>::new(TARGET_PREVIEW_BASE_SQL);
+    push_target_selector_predicates(&mut query, selector)?;
+    query.push(" AND connection_targets.target_id = ANY(");
+    query.push_bind(target_ids.to_vec()).push(")");
+    push_dynamic_target_order(&mut query, selector)?;
+    let rows = query
+        .build()
+        .fetch_all(pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+    rows.iter().map(target_preview_item_from_row).collect()
+}
 
 pub(super) async fn resolve_target_selector(
     pool: &PgPool,

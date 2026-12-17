@@ -48,7 +48,7 @@ const FieldPathAutocomplete = ({
     <Button
       type="button"
       id={id}
-      variant="field"
+      variant="outline"
       role="combobox"
       aria-expanded={open && !disabled}
       disabled={disabled}

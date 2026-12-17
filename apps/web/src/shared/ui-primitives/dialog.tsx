@@ -4,6 +4,7 @@ import { X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { cn } from "@/shared/lib/utils";
+import { ActionGroup } from "@/shared/ui-primitives/action-group";
 
 const Dialog = DialogPrimitive.Root;
 
@@ -13,20 +14,32 @@ const DialogPortal = DialogPrimitive.Portal;
 
 const DialogClose = DialogPrimitive.Close;
 
+export function DialogDismiss({ disabled }: { disabled?: boolean }) {
+  const { t } = useTranslation();
+  return <DialogClose disabled={disabled} className="absolute right-[8px] top-[8px] flex size-[clamp(32px,2rem,44px)] items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50 max-md:size-[44px] pointer-coarse:size-[44px]">
+    <X className="size-[min(1rem,24px)]" aria-hidden />
+    <span className="sr-only">{t("close")}</span>
+  </DialogClose>;
+}
+
+export const dialogOverlayClass =
+  "fixed inset-x-0 bottom-0 top-[var(--app-overlay-top)] z-50 bg-black/40 data-[state=open]:animate-in data-[state=open]:fade-in-0";
+
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
 >(({ className, ...props }, ref) => (
   <DialogPrimitive.Overlay
     ref={ref}
-    className={cn(
-      "fixed inset-x-0 bottom-0 top-[var(--app-overlay-top)] z-50 bg-black/40 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0",
-      className,
-    )}
+    className={cn(dialogOverlayClass, className)}
     {...props}
   />
 ));
 DialogOverlay.displayName = DialogPrimitive.Overlay.displayName;
+
+// Animate only entry: Radix keeps focused actions interactive until an exit animation ends.
+export const dialogFrameClass =
+  "surface-modal fixed left-1/2 top-[calc(var(--app-overlay-top)+var(--app-overlay-height)/2)] z-50 grid grid-cols-1 max-h-[calc(var(--app-overlay-height)-min(2rem,32px))] w-[calc(100%-min(2rem,32px))] max-w-lg -translate-x-1/2 -translate-y-1/2 transform-none gap-4 overflow-y-auto rounded-lg p-[min(1rem,16px)] hyphens-auto [overflow-wrap:anywhere] duration-150 data-[state=open]:animate-in data-[state=open]:fade-in-0 sm:p-6";
 
 type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
   /**
@@ -36,13 +49,13 @@ type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.
    * Radix does not warn about a missing `aria-describedby`.
    */
   description?: React.ReactNode;
+  closeDisabled?: boolean;
 };
 
 const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(({ className, children, description, "aria-describedby": ariaDescribedBy, ...props }, ref) => {
-  const { t } = useTranslation();
+>(({ className, children, description, closeDisabled, "aria-describedby": ariaDescribedBy, ...props }, ref) => {
   const describedByProps = description ? {} : { "aria-describedby": ariaDescribedBy };
   return (
     <DialogPortal>
@@ -51,17 +64,7 @@ const DialogContent = React.forwardRef<
         ref={ref}
         data-slot="dialog-content"
         {...describedByProps}
-        className={cn(
-          // `transform-none`: under Tailwind v4 + tailwindcss-animate (a TW3-era
-          // plugin) the `translate-*` utilities set the CSS `translate` property
-          // while the legacy plugin ALSO emits a `transform` translate — the two
-          // stack to -100%, anchoring the dialog's bottom at the viewport middle
-          // instead of centering it. Pinning `transform: none` leaves the native
-          // `translate` property as the sole centering offset (true center); the
-          // open/close keyframes still drive transform during the animation.
-          "surface-modal fixed left-[50%] top-[calc(var(--app-overlay-top)+var(--app-overlay-height)/2)] z-50 grid max-h-[calc(var(--app-overlay-height)-2rem)] w-[calc(100%-2rem)] max-w-lg translate-x-[-50%] translate-y-[-50%] transform-none gap-4 overflow-y-auto rounded-lg p-4 duration-150 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 sm:p-6",
-          className,
-        )}
+        className={cn(dialogFrameClass, className)}
         {...props}
       >
         {description ? (
@@ -70,23 +73,22 @@ const DialogContent = React.forwardRef<
           </DialogPrimitive.Description>
         ) : null}
         {children}
-        <DialogPrimitive.Close className="absolute right-2 top-2 flex size-8 items-center justify-center rounded-md text-muted-foreground ring-offset-background transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:pointer-events-none max-md:size-11 pointer-coarse:size-11">
-          <X className="h-4 w-4" />
-          <span className="sr-only">{t("close", { defaultValue: "Close" })}</span>
-        </DialogPrimitive.Close>
+        <DialogDismiss disabled={closeDisabled} />
       </DialogPrimitive.Content>
     </DialogPortal>
   );
 });
 DialogContent.displayName = DialogPrimitive.Content.displayName;
 
+export const dialogHeaderClass = "flex min-w-0 flex-col gap-2 text-left text-balance hyphens-manual [overflow-wrap:anywhere]";
+
 const DialogHeader = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div data-slot="dialog-header" className={cn("flex flex-col gap-2 pr-6 text-left max-md:pr-9 pointer-coarse:pr-9", className)} {...props} />
+  <div data-slot="dialog-header" className={cn(dialogHeaderClass, "pr-6 max-md:pr-[40px] pointer-coarse:pr-[40px]", className)} {...props} />
 );
 DialogHeader.displayName = "DialogHeader";
 
-const DialogFooter = ({ className, ...props }: React.HTMLAttributes<HTMLDivElement>) => (
-  <div data-slot="dialog-footer" className={cn("flex flex-col-reverse gap-2 sm:flex-row sm:flex-wrap sm:justify-end", className)} {...props} />
+const DialogFooter = ({ className, ...props }: React.ComponentPropsWithoutRef<"div">) => (
+  <ActionGroup {...props} data-slot="dialog-footer" align="end" className={className} />
 );
 DialogFooter.displayName = "DialogFooter";
 

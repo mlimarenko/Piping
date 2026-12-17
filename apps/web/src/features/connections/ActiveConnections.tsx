@@ -11,6 +11,7 @@ import { useServerTable, type ServerTableListParams } from "@/shared/ui-shared/u
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EmptyState from "@/shared/ui-shared/EmptyState";
 import { Button } from "@/shared/ui-primitives/button";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
 import { useSearchParams } from "react-router";
@@ -241,9 +242,13 @@ const ActiveConnections = () => {
       sortable: true,
       filterOptions: filterOptionsByKey.host,
       render: (r: ActiveSession) => (
-        <button type="button" className="font-medium text-foreground underline-offset-4 hover:underline focus-visible:outline focus-visible:outline-2" onClick={(event) => { event.stopPropagation(); detailsTrigger.current = event.currentTarget; setObserving(false); setSelectedId(r.id); }}>
+        <CatalogNameButton aria-expanded={r.id === selectedId} onClick={(event) => {
+          detailsTrigger.current = event.currentTarget;
+          setObserving(false);
+          setSelectedId(r.id === selectedId ? null : r.id);
+        }}>
           {r.hostName ?? r.hostId.slice(0, 8) + "…"}
-        </button>
+        </CatalogNameButton>
       ),
     },
     {
@@ -384,7 +389,6 @@ const ActiveConnections = () => {
           loading={sessionsQuery.isPending}
           error={sessionsQuery.error}
           onRetry={() => sessionsQuery.refetch()}
-          onRowClick={(row, element) => { detailsTrigger.current = element; setObserving(false); setSelectedId(row.id === selectedId ? null : row.id); }}
           selectedRow={selectedSession}
           sortState={sanitizedSortState}
           onSortChange={handleSortChange}

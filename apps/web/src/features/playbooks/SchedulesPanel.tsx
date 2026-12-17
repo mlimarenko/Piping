@@ -1,30 +1,28 @@
 import { useMemo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Pencil, Trash2 } from "lucide-react";
+import { Pencil, Power, Trash2 } from "lucide-react";
 
 import DataTable, { type Column, type DataTableSortState } from "@/shared/ui-shared/DataTable";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import type { TablePaginationProps } from "@/shared/ui-shared/Pagination";
-import { Badge } from "@/shared/ui-primitives/badge";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
-import { Switch } from "@/shared/ui-primitives/switch";
-import EntityRef from "@/shared/ui-shared/EntityRef";
-import { boolFilterOptions } from "@/shared/ui-shared/dataTableLocal";
+import { Badge } from "@/shared/ui-primitives/badge";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import {
   sanitizeDataTableColumnFilters,
   sanitizeDataTableSortState,
 } from "@/shared/ui-shared/tableState";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type {
+  JobTemplate,
   PlaybookSchedule,
-  PlaybookTargetSet,
 } from "@/features/playbooks/api";
 
-import { formatDateTime } from "./playbookPageFormat";
-import { concurrencyPolicies } from "./playbookFormModels";
+import { ScheduleExecutionSummary } from "./ScheduleExecutionSummary";
 import PageState from "@/shared/ui-shared/PageState";
 import { PLAYBOOK_SCHEDULES_TABLE_CONFIG } from "./tableConfig";
+import { describeScheduleCron } from "./playbookPageFormat";
 
 export function SchedulesPanel({
   schedules,
@@ -36,6 +34,8 @@ export function SchedulesPanel({
   columnFilters,
   onColumnFilterChange,
   pagination,
+  jobTemplateById,
+  jobTemplateState,
   onEdit,
   onToggle,
   onDelete,
@@ -53,7 +53,8 @@ export function SchedulesPanel({
   columnFilters: Record<string, string[]>;
   onColumnFilterChange: (key: string, values: string[]) => void;
   pagination?: TablePaginationProps;
-  targetSetById: Map<string, PlaybookTargetSet>;
+  jobTemplateById: Map<string, JobTemplate>;
+  jobTemplateState: "loading" | "ready" | "unavailable";
   onEdit: (schedule: PlaybookSchedule) => void;
   onToggle: (schedule: PlaybookSchedule, enabled: boolean) => void;
   onDelete: (schedule: PlaybookSchedule) => void;
@@ -62,7 +63,7 @@ export function SchedulesPanel({
   onSearchChange: (value: string) => void;
   emptyState?: ReactNode;
 }>) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   // Schedule mutations require their own permissions.
   const { can } = usePermissions();
   const canUpdate = can("UPDATE", "PLAYBOOK_SCHEDULE");
@@ -79,23 +80,34 @@ export function SchedulesPanel({
       ),
     [columnFilters],
   );
+  const enabledFilter = sanitizedColumnFilters.enabled;
+  const filterValue = enabledFilter?.length === 1 ? enabledFilter[0]! : "all";
+  const describeTime = (schedule: PlaybookSchedule) => {
+    return describeScheduleCron(t, schedule.cron_expression, i18n.language) ?? schedule.cron_expression;
+  };
+  const when = (schedule: PlaybookSchedule) => <span className="whitespace-normal [overflow-wrap:anywhere]">
+    {describeTime(schedule)} <span className="text-muted-foreground">({schedule.timezone})</span>
+  </span>;
+  const jobName = (schedule: PlaybookSchedule) => jobTemplateById.get(schedule.template_id)?.name;
   const columns: Column<PlaybookSchedule>[] = [
     {
       key: "name",
       label: t("playbooks.page.fields.servicePrincipalName"),
+      className: "whitespace-normal",
+      sortable: false,
       getSortValue: (schedule) => schedule.name,
       render: (schedule) => {
         return (
           <div className="min-w-0">
-            <span className="font-medium text-foreground">{schedule.name}</span>
-            <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
-              <span className="flex min-w-0 items-center gap-1">
-                {t("playbooks.scheduleDraft.owner", { defaultValue: "Owner" })}:{" "}
-                <EntityRef id={schedule.owner_user_id} />
-              </span>
-              <span>{t("playbooks.page.schedules.nextRun")}: {formatDateTime(schedule.next_run_at)}</span>
-              <span>{t("playbooks.page.schedules.lastRun")}: {formatDateTime(schedule.last_run_at)}</span>
+            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <span className="font-medium text-foreground [overflow-wrap:anywhere]">{schedule.name}</span>
+              <Badge variant={schedule.enabled ? "status-active" : "secondary"} className="rounded-md">{t(schedule.enabled ? "enabled" : "disabled")}</Badge>
             </div>
+            <div className="mt-1 space-y-0.5 text-xs text-muted-foreground [overflow-wrap:anywhere] @[36rem]:hidden">
+              {jobName(schedule) && <div>{jobName(schedule)}</div>}
+              <div>{when(schedule)}</div>
+            </div>
+            <div className="mt-0.5"><ScheduleExecutionSummary schedule={schedule} /></div>
           </div>
         );
       },
@@ -103,83 +115,27 @@ export function SchedulesPanel({
     {
       key: "job_template",
       label: t("playbooks.scheduleDraft.job", { defaultValue: "Job template" }),
-      render: (schedule) => <EntityRef id={schedule.template_id} />,
-    },
-    {
-      key: "target_set",
-      label: t("playbooks.scheduleDraft.targets", { defaultValue: "Target selection" }),
-      getSortValue: (schedule) => schedule.targets.kind,
-      render: (schedule) => (
-        <span className="text-xs text-muted-foreground">
-          {schedule.targets.kind === "fixed"
-            ? t("playbooks.scheduleDraft.snapshotCount", { count: schedule.targets.targets.length, defaultValue: "Hosts in snapshot: {{count}}" })
-            : t("playbooks.scheduleDraft.dynamicSelector", { defaultValue: "Dynamic selector" })}
-        </span>
-      ),
+      className: "hidden w-40 whitespace-normal @[36rem]:table-cell @[44rem]:w-48",
+      sortable: false,
+      render: (schedule) => {
+        const name = jobName(schedule);
+        return name
+          ? <span className="[overflow-wrap:anywhere]">{name}</span>
+          : <span className="text-xs text-muted-foreground">{t(jobTemplateState === "loading" ? "loading" : "playbooks.catalog.status.unavailable")}</span>;
+      },
     },
     {
       key: "cron",
-      label: t("playbooks.page.schedules.cron"),
-      getSortValue: (schedule) => schedule.cron_expression,
-      render: (schedule) => (
-        <Badge variant="secondary" className="rounded-md font-mono">
-          {schedule.cron_expression}
-        </Badge>
-      ),
-    },
-    {
-      key: "timezone",
-      label: t("playbooks.page.schedules.timezone"),
-      getSortValue: (schedule) => schedule.timezone,
-      render: (schedule) => (
-        <Badge variant="secondary" className="rounded-md">
-          {schedule.timezone}
-        </Badge>
-      ),
-    },
-    {
-      key: "concurrency",
-      label: t("playbooks.page.schedules.concurrency"),
-      filterOptions: concurrencyPolicies.map((policy) => ({
-        value: policy,
-        label: t(`playbooks.page.schedules.concurrencyPolicy.${policy}`),
-      })),
-      getSortValue: (schedule) => schedule.concurrency_policy,
-      render: (schedule) => (
-        <span className="text-xs text-muted-foreground">
-          {t(`playbooks.page.schedules.concurrencyPolicy.${schedule.concurrency_policy}`)}
-        </span>
-      ),
-    },
-    {
-      key: "enabled",
-      label: t("enabled"),
-      filterOptions: boolFilterOptions({
-        trueLabel: t("enabled"),
-        falseLabel: t("disabled"),
-      }),
-      getSortValue: (schedule) => schedule.enabled,
-      render: (schedule) => (
-        <div className="flex items-center gap-1.5">
-          {canUpdate && (
-            <Switch
-              checked={schedule.enabled}
-              disabled={togglingId === schedule.id}
-              onCheckedChange={(checked) => checked ? onEdit(schedule) : onToggle(schedule, false)}
-              aria-label={t("playbooks.page.schedules.toggle")}
-            />
-          )}
-          <span className="text-xs text-muted-foreground">
-            {schedule.enabled ? t("enabled") : t("disabled")}
-          </span>
-        </div>
-      ),
+      label: t("playbooks.page.schedules.when"),
+      className: "hidden w-44 whitespace-normal @[36rem]:table-cell @[44rem]:w-56",
+      sortable: false,
+      render: when,
     },
     {
       key: "actions",
       label: "",
       excludeFromSettings: true,
-      className: "text-right",
+      className: "w-10 pl-0 pr-2 text-right align-top",
       render: (schedule) => (
         <div className="flex items-center justify-end gap-2">
           {(canUpdate || canDelete) && (
@@ -190,9 +146,14 @@ export function SchedulesPanel({
                   {t("edit")}
                 </DropdownMenuItem>
               )}
+              {canUpdate && schedule.enabled && <DropdownMenuItem disabled={togglingId === schedule.id}
+                onSelect={() => onToggle(schedule, false)}>
+                <Power className="size-4" />
+                {t("playbooks.page.schedules.disable")}
+              </DropdownMenuItem>}
               {canUpdate && canDelete && <DropdownMenuSeparator />}
               {canDelete && (
-                <DropdownMenuItem variant="destructive" onSelect={() => window.setTimeout(() => onDelete(schedule), 180)}>
+                <DropdownMenuItem data-variant="destructive" onSelect={() => window.setTimeout(() => onDelete(schedule), 180)}>
                   <Trash2 className="size-4" />
                   {t("delete")}
                 </DropdownMenuItem>
@@ -206,7 +167,6 @@ export function SchedulesPanel({
 
   return (
     <DataTable
-      tableId="playbooks.schedules"
       className="min-h-0 flex-1"
       columns={columns}
       data={schedules}
@@ -216,16 +176,22 @@ export function SchedulesPanel({
       onRetry={onRetry}
       sortState={sanitizedSortState}
       onSortChange={onSortChange}
-      columnFilters={sanitizedColumnFilters}
-      onColumnFilterChange={onColumnFilterChange}
-      pagination={pagination}
-      toolbar={
+      pagination={pagination && { ...pagination, compact: true }}
+      toolbar={<div className="flex w-full min-w-0 flex-wrap gap-2">
         <SearchInput
           value={search}
           onValueChange={onSearchChange}
           placeholder={t("playbooks.page.schedules.searchPlaceholder")}
+          containerClassName="w-full sm:w-72"
         />
-      }
+        <FormSelect aria-label={t("status")} value={filterValue}
+          options={[
+            { value: "all", label: t("playbooks.page.schedules.allStatuses") },
+            { value: "true", label: t("enabled") },
+            { value: "false", label: t("disabled") },
+          ]}
+          onValueChange={value => onColumnFilterChange("enabled", value === "all" ? [] : [value])} />
+      </div>}
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.schedules")} />}
     />
   );

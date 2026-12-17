@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
+import i18n from "@/shared/i18n";
 
 import type { PlaybookTargetSet } from "@/features/playbooks/api";
 
-import { asJsonObject, jsonObjectSize, targetSetLabel } from "./playbookPageFormat";
+import { asJsonObject, describeScheduleCron, jsonObjectSize, targetSetLabel } from "./playbookPageFormat";
 
 function targetSet(partial: Partial<PlaybookTargetSet>): PlaybookTargetSet {
   return {
@@ -50,13 +51,26 @@ describe("jsonObjectSize", () => {
 
 describe("targetSetLabel", () => {
   it('returns "—" without a target set', () => {
-    expect(targetSetLabel()).toBe("—");
-    expect(targetSetLabel(undefined)).toBe("—");
+    expect(targetSetLabel(i18n.t)).toBe("—");
   });
 
   it("returns name and mode with a target set", () => {
-    expect(targetSetLabel(targetSet({ name: "Production", mode: "static" }))).toBe(
-      "Production · static",
-    );
+    const set = targetSet({ name: "Production", mode: "static" });
+    expect(targetSetLabel(i18n.getFixedT("ru"), set)).toBe("Production · Статический");
+    expect(targetSetLabel(i18n.getFixedT("en"), set)).toBe("Production · Static");
+  });
+});
+
+describe("describeScheduleCron", () => {
+  it("reads the daily and weekly forms the scheduler creates", () => {
+    expect(describeScheduleCron(i18n.getFixedT("en"), "0 3 * * *", "en")).toBe("Every day at 03:00");
+    // Saffron numbers Sunday as 1, so 2 is Monday.
+    expect(describeScheduleCron(i18n.getFixedT("en"), "30 9 * * 2", "en")).toBe("Every Monday at 09:30");
+  });
+
+  it("leaves forms it cannot read to the raw expression", () => {
+    expect(describeScheduleCron(i18n.getFixedT("en"), "*/15 * * * *", "en")).toBeNull();
+    expect(describeScheduleCron(i18n.getFixedT("en"), "0 24 * * *", "en")).toBeNull();
+    expect(describeScheduleCron(i18n.getFixedT("en"), "", "en")).toBeNull();
   });
 });

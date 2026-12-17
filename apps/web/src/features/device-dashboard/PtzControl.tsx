@@ -176,7 +176,7 @@ function PtzButton({
       type="button"
       aria-label={label}
       className={cn(
-        "flex h-8 w-8 items-center justify-center rounded-md border border-border bg-background text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+        "flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border border-border bg-background text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:min-h-[44px] pointer-coarse:min-w-[44px]",
         "hover:border-primary/50 hover:bg-accent active:bg-accent",
         className,
       )}

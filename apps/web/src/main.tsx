@@ -2,7 +2,10 @@ import { createRoot } from "react-dom/client";
 import App from "./app/App.tsx";
 import { initTelemetry } from "./shared/lib/telemetry";
 import { initI18n, preloadFallbackLanguage } from "./shared/i18n/index";
+import { applyCachedTheme } from "./shared/theme/preference";
 import "./index.css";
+
+applyCachedTheme();
 
 // The active translation dictionary is a lazy chunk. Mounting before it lands
 // would paint raw translation keys, so the first render waits for it — then the

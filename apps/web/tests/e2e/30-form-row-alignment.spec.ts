@@ -13,6 +13,24 @@ const editors = [
   ["sync-mapping", "/inventory/sync/mappings/new"],
 ] as const;
 
+test("the endpoint type list fits the viewport with enlarged text", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto("/inventory/dataflows/new?lang=ru");
+  const trigger = page.getByRole("combobox").first();
+  await expect(trigger).toBeVisible();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "200%"; });
+  await trigger.evaluate(el => el.scrollIntoView({ block: "center" }));
+  await trigger.press("Enter");
+  const list = page.getByRole("listbox");
+  await expect(list).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("End");
+  const last = list.getByRole("option").last();
+  await expect(last).toBeFocused();
+  await expect(last).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press("Escape");
+  await expect(trigger).toBeFocused();
+});
+
 for (const [name, route] of editors) {
   for (const width of [1280, 390]) {
     test(`${name} form shares row geometry at ${width}px`, async ({ appPage: page }) => {

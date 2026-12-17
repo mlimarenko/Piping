@@ -4,11 +4,11 @@ import { captureLayoutThemes, expect, test } from "./fixtures";
 const PROOF_DIR = process.env.PIP672_PROOF_DIR;
 
 function treeRow(page: Page, name: string) {
-  return page.getByText(name, { exact: true }).first().locator("xpath=ancestor::div[@role='button'][1]");
+  return page.locator(".connection-tree-row").filter({ has: page.getByRole("button", { name, exact: true }) });
 }
 
 function tableRow(page: Page, name: string) {
-  return page.locator('tr[role="button"]').filter({ hasText: name }).first();
+  return page.getByRole("row").filter({ has: page.getByRole("button", { name, exact: true }) }).first();
 }
 
 function card(page: Page, name: string) {
@@ -81,11 +81,11 @@ for (const viewport of [
       await expect(webRow).toBeVisible();
       await expect(page.getByRole("columnheader", { name: "Inventory status" })).toBeVisible();
       await expect(page.getByRole("columnheader", { name: "Monitoring" })).toBeVisible();
-      await expect(webRow.getByLabel(/CPU utilization/)).toBeVisible();
+      await expect(webRow.getByRole("group", { name: "Metrics" }).getByLabel(/CPU utilization/)).toBeVisible();
       await expect(webRow.getByText("Unknown", { exact: true })).toHaveCount(0);
 
       const dbRow = tableRow(page, "db-primary-01");
-      await expect(dbRow.getByLabel(/CPU utilization.*no data/i)).toBeVisible();
+      await expect(dbRow.getByRole("group", { name: "Metrics" }).getByLabel(/CPU utilization.*no data/i)).toBeVisible();
       await expectNoDocumentOverflow(page);
       await captureLayoutThemes(page, PROOF_DIR, `connections-table-monitoring-${viewport.name}`);
       if (viewport.name === "mobile") {
@@ -187,8 +187,8 @@ test("a selection change reaches the cached Connections page without reload", as
   const cpuItem = itemList.getByRole("listitem").filter({ hasText: "CPU utilization" });
   await cpuItem.getByRole("button", { name: /Move metric down/i }).click();
   const networkItem = itemList.getByRole("listitem").filter({ hasText: "Network receive" });
-  await networkItem.getByRole("switch", { name: "Show in list" }).click();
-  await expect(networkItem.getByRole("switch", { name: "Show in list" })).not.toBeChecked();
+  await networkItem.getByRole("switch", { name: "In list", exact: true }).click();
+  await expect(networkItem.getByRole("switch", { name: "In list", exact: true })).not.toBeChecked();
 
   await page.goBack();
   await page.goBack();
@@ -230,6 +230,6 @@ test("metric selection and order are reachable from Connections and persist thro
   // The refetch after the persisted row updates proves the order survived the
   // existing set owner; the exact write payload is pinned by the unit test.
   await expect(itemList.getByRole("listitem").first()).toContainText("Available memory");
-  await expect(itemList.getByRole("listitem").first().getByText("0")).toBeVisible();
+  await expect(itemList.getByRole("listitem").first().getByText("1", { exact: true })).toBeVisible();
   await captureLayoutThemes(page, PROOF_DIR, "metric-set-reorder");
 });

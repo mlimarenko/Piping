@@ -3,14 +3,7 @@ import { Hint } from "@/shared/ui-shared/Hint";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, KeyRound, Circle, Users } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuGroup,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { cn } from "@/shared/lib/utils";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { useConnectionLaunchOptions } from "@/features/connections/hooks";
@@ -66,7 +59,7 @@ const ConnectButtons = ({ host, onConnect, onOpenAdHoc }: ConnectButtonsProps) =
     return (
       <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
         <span>{t("connections.connectAs.loadError", "Unable to load connection options.")}</span>
-        <Button variant="outline" size="sm" onClick={() => void launchQuery.refetch()}>{t("retry", "Retry")}</Button>
+        <Button type="button" variant="outline" size="sm" onClick={() => void launchQuery.refetch()}>{t("connections.connectAs.reloadOptions")}</Button>
       </div>
     );
   }

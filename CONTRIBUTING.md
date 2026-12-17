@@ -94,6 +94,27 @@ or parallel paths. API changes must update the backend, OpenAPI contract,
 frontend clients, tests and documentation together. Generate the contract with
 `cargo run -p piping-backend --bin dump-openapi`.
 
+## Local recovery token
+
+`piping-backend access-control issue-recovery-token --approval-file PATH --output-file PATH`
+runs before server startup. It connects only to `PIPING_RECOVERY_DATABASE_URL`.
+The trusted launcher sets `PIPING_RECOVERY_AUTHORITY_JSON` with `audience`,
+`owner_user_id` and two `approver_public_keys` in unpadded base64url. The owner
+must be a dedicated active local account with a seat, no password and no
+external identity. The requester must not control the launcher or its database
+credential.
+
+The approval includes `id` (UUIDv7), `audience`, `owner_user_id`,
+`recipient_user_id`, `role_id`, `not_before`, `not_after` and two `signatures`
+in key order. Both sign the bytes `piping.access-control.issue-recovery-token.v1`
+and a NUL, the four UUIDs in that order, both signed 64-bit big-endian Unix
+timestamps (seconds), and the ASCII audience. The window is at most 15 minutes.
+The PAT expires at `not_after`, works only for creating the approved role
+assignment, and cannot bypass the owner's RBAC. The resulting role assignment
+does not expire with the PAT. Each issued approval is consumed by the audit row
+in the token transaction. The token is written to a new private file, never to
+stdout. The normal session-only PAT issuer cannot create this scope.
+
 ## Inventory transfer
 
 Build the CLI with

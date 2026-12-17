@@ -45,7 +45,7 @@ describe("DataflowMemberList range, prefix and address-group readers", () => {
     })} />);
     expect(screen.getByText("Prefix: Office")).toBeInTheDocument();
     expect(screen.getByText("192.0.2.0/24 · vrf-1")).toBeInTheDocument();
-    expect(screen.queryByText("0 member hosts")).not.toBeInTheDocument();
+    expect(screen.queryByText("Member hosts: 0")).not.toBeInTheDocument();
   });
 
   it("shows address-group CIDRs before existing member rows", () => {
@@ -64,7 +64,7 @@ describe("DataflowMemberList range, prefix and address-group readers", () => {
     render(<DataflowMemberList label="Source" data={resolution({
       endpoint: endpoint("dcim.device", "Web host"),
     })} />);
-    expect(screen.getByText("0 member hosts")).toBeInTheDocument();
+    expect(screen.getByText("Member hosts: 0")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "No known host members for this endpoint." })).toBeInTheDocument();
   });
 });

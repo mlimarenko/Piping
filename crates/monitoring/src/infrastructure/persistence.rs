@@ -138,6 +138,9 @@ pub struct QuerySourceAssignment {
 #[derive(Debug, Clone)]
 pub struct AlertSourceAssignment {
     pub id: Uuid,
+    /// Opaque `monitoring_alert_source.id`, the identity of the concrete alert
+    /// configuration this assignment points at.
+    pub alert_source_id: Uuid,
     pub source: MonitoringQuerySourceConfig,
     pub scope_type: String,
     pub scope_id: Option<Uuid>,
@@ -887,6 +890,7 @@ pub async fn fetch_alert_source_assignments_for_hosts(
             a.scope_type,
             a.scope_id,
             a.weight,
+            s.id AS alert_source_id,
             s.name,
             s.source_type,
             CASE WHEN s.source_type = 'zabbix' THEN mapping.query_url ELSE s.query_url END AS query_url,
@@ -930,6 +934,9 @@ pub async fn fetch_alert_source_assignments_for_hosts(
                 .map_err(AppError::DatabaseSource)?;
             Ok(AlertSourceAssignment {
                 id: row.try_get("id").map_err(AppError::DatabaseSource)?,
+                alert_source_id: row
+                    .try_get("alert_source_id")
+                    .map_err(AppError::DatabaseSource)?,
                 source: MonitoringQuerySourceConfig {
                     query_source_id: row
                         .try_get("query_source_id")
@@ -1021,7 +1028,7 @@ pub async fn fetch_metric_set_items<'e>(
             i.metric_query_id,
             i.show_in_inspector,
             i.show_in_list AS item_show_in_list,
-            q.default_show_in_list,
+            (q.default_show_in_list AND q.semantic IS DISTINCT FROM 'availability') AS default_show_in_list,
             i.list_render,
             i.sort_order,
             i.label_override,
@@ -1043,7 +1050,7 @@ pub async fn fetch_metric_set_items<'e>(
         JOIN monitoring_metric_query q ON q.id = i.metric_query_id
         WHERE q.enabled = true
           AND i.metric_set_id = ANY($1::uuid[])
-        ORDER BY i.metric_set_id, i.sort_order, q.name
+        ORDER BY i.metric_set_id, i.sort_order, q.name, i.id
         "#,
     )
     .bind(metric_set_ids)

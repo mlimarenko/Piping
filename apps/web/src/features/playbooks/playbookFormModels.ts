@@ -1,6 +1,7 @@
 import type {
   PlaybookScheduleConcurrencyPolicy,
   PlaybookScheduleMisfirePolicy,
+  ScheduleOutboundRunner,
 } from "@/features/playbooks/api";
 
 export type TargetSetMode = "dynamic" | "static";
@@ -11,6 +12,8 @@ export type ScheduleForm = {
   selectionMode: "static" | "dynamic";
   targetSetId: string;
   targetsJson: string;
+  /** `null` keeps the bundled runner. */
+  outboundRunner: ScheduleOutboundRunner | null;
   cronExpression: string;
   timezone: string;
   extraVars: string;
@@ -58,6 +61,7 @@ export const emptyScheduleForm = (): ScheduleForm => ({
   selectionMode: "static",
   targetSetId: "",
   targetsJson: "",
+  outboundRunner: null,
   cronExpression: "0 3 * * *",
   timezone: "UTC",
   extraVars: "{}",

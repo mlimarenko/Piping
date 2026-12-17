@@ -61,19 +61,12 @@ async function openWithBothAssets(page: Page): Promise<void> {
   await expect(page.getByRole("button", { name: CLEAR_LABEL })).toHaveCount(2);
 }
 
-/** The assets card: the only SurfaceCard holding the two file inputs. */
-function assetsCard(page: Page) {
-  return page
-    .locator('[data-slot="surface-card"]')
-    .filter({ has: page.locator('input[type="file"]') });
-}
-
 /** Measure every action button and its card from the rendered DOM. */
 function readGeometry(page: Page): Promise<AssetsGeometry> {
   return page.evaluate((): AssetsGeometry => {
     const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[type="file"]'));
     if (inputs.length === 0) throw new Error("no file inputs rendered");
-    const cardEl = inputs[0]!.closest('[data-slot="surface-card"]');
+    const cardEl = inputs[0]!.closest('[data-slot="form-section"]');
     if (!cardEl) throw new Error("assets card not found");
     // Horizontal edges do not move under vertical scrolling, which is all the
     // probe step below performs.
@@ -114,7 +107,7 @@ function readGeometry(page: Page): Promise<AssetsGeometry> {
         };
       });
       return {
-        label: fieldEl.querySelector("span")?.textContent ?? null,
+        label: fieldEl.querySelector("legend")?.textContent ?? null,
         left: fieldRect.left,
         right: fieldRect.right,
         width: fieldRect.width,
@@ -178,13 +171,15 @@ test("keeps both asset actions visible, hit-testable and keyboard-operable from 
 
   await page.setViewportSize({ width: 390, height: 844 });
   await openWithBothAssets(page);
-  const faviconClear = assetsCard(page).getByRole("button", { name: CLEAR_LABEL }).nth(1);
+  const favicon = page.getByRole("group", { name: "Фавикон" });
+  const faviconClear = favicon.getByRole("button", { name: CLEAR_LABEL });
   await expect(faviconClear).toBeInViewport();
   await faviconClear.focus();
   await expect(faviconClear).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(page.getByRole("button", { name: CLEAR_LABEL })).toHaveCount(1);
-  await expect(assetsCard(page).getByRole("img", { name: "Фавикон" })).toHaveCount(0);
+  await expect(favicon.getByRole("img", { name: "Фавикон" })).toHaveCount(0);
+  await expect(favicon.getByRole("button", { name: "Выбрать: Фавикон" })).toBeFocused();
 });
 
 test("preserves the upload and clear value contract through Save", async ({ page }) => {
@@ -202,7 +197,7 @@ test("preserves the upload and clear value contract through Save", async ({ page
 
   // Clearing the favicon with the keyboard is persisted as an explicit null,
   // and the logo value is left untouched.
-  const faviconClear = assetsCard(page).getByRole("button", { name: CLEAR_LABEL }).nth(1);
+  const faviconClear = page.getByRole("button", { name: "Очистить: Фавикон" });
   await faviconClear.focus();
   await page.keyboard.press("Enter");
   await page.getByRole("button", { name: SAVE_LABEL }).click();

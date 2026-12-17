@@ -117,29 +117,30 @@ pub(crate) async fn resolve_ui_capabilities(
     )
     .await?;
 
-    // The native inventory catalogue uses the bare Inventory read guard.
-    push_collection_entry(
-        &mut capabilities,
-        state,
-        request_context,
-        Action::Read,
-        ResourceType::Inventory,
-    )
-    .await?;
+    // The catalogue and object responsibility use bare inventory collection guards.
+    for action in [Action::Read, Action::Update] {
+        push_collection_entry(
+            &mut capabilities,
+            state,
+            request_context,
+            action,
+            ResourceType::Inventory,
+        )
+        .await?;
+    }
 
-    // Saved selection preview (`/api/v1/sync/mapping-configurations/{id}/selection-preview`)
-    // and the live sample record (`/api/v1/providers/{id}/sample-record`) both ask
-    // for collection-wide inventory `Execute` before they observe a provider. The
-    // preview calls this exact collection guard, which requires a global grant; the
-    // live sample asks the same collection-only question through the bare type check
-    // and additionally needs collection `Read`, already an entry above. This stays an
-    // availability hint: both routes keep their own per-provider address check.
-    if available(ensure_inventory_collection_access(state, request_context, Action::Execute).await)?
-    {
-        capabilities.push(Capability {
-            action: Action::Execute,
-            resource_type: ResourceType::Inventory,
-        });
+    // Both saved previews require collection Execute. A prospective new VM
+    // also requires collection Create before provider I/O, not merely permission
+    // to create some object. The addressed source and postimage checks stay in the route.
+    for action in [Action::Execute, Action::Create] {
+        if available(
+            ensure_inventory_collection_access(state, request_context, action.clone()).await,
+        )? {
+            capabilities.push(Capability {
+                action,
+                resource_type: ResourceType::Inventory,
+            });
+        }
     }
 
     // Playbook setup workspaces: every list handler (`/api/v1/playbooks/...`)

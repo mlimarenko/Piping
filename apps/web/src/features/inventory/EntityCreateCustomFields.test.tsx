@@ -240,7 +240,7 @@ describe("custom fields through inventory create hosts", () => {
     renderCreate("page");
     await screen.findByRole("textbox", { name: "Approval reference" }); fillName(); submit();
     await waitFor(() => expect(mocks.notify).toHaveBeenCalled());
-    expect(mocks.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 100, subject: JSON.stringify({ content_type: "dcim.moduletypeprofile" }) });
+    expect(mocks.listCustomFields).toHaveBeenCalledWith({ limit: 100, offset: 100, subject: JSON.stringify({ content_type: "dcim.moduletypeprofile" }) }, expect.any(AbortSignal));
     expect(mocks.createResource).not.toHaveBeenCalled();
   });
 
@@ -274,7 +274,7 @@ describe("custom fields through inventory create hosts", () => {
     const back = screen.getAllByRole("button", { name: "Back" }).find(button => button.hasAttribute("data-editor-cancel"));
     expect(back).toBeDefined();
     fireEvent.click(back!);
-    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(await screen.findByRole("textbox", { name: "Approval reference" })).toHaveValue("Parent approval");
     submit();
     await waitFor(() => expect(mocks.createResource).toHaveBeenCalledWith("Module Type Profiles", expect.objectContaining({ customFields: { approval: "Parent approval" } })));

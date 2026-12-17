@@ -5,7 +5,7 @@
 //! An independent alert phase queries the effective alert sources and caches
 //! per-host active alerts the same way.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::Utc;
 use sqlx::PgPool;
@@ -15,7 +15,7 @@ use piping_inventory_domain::config::MonitoringConfig;
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::inventory::domain::DiscoveryHostFilters;
 use piping_inventory_domain::inventory::infrastructure::persistence::SqlxDiscoveryRepository;
-use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
+use piping_inventory_domain::observability::{EventFields, LogLevel, log_event};
 use piping_inventory_domain::secrets::application::SecretStore;
 
 use super::super::domain::alerts::{
@@ -147,11 +147,171 @@ struct ScopedListQuery {
     query: DistinctListQuery,
     source: Option<MonitoringQuerySourceConfig>,
     source_identity: String,
+    identity: SourceIdentity,
     host_ids: Vec<Uuid>,
 }
 
 type CachedMetricsByHost = HashMap<Uuid, BTreeMap<usize, CachedHostMetric>>;
 type ScalarProjection = HashMap<(Uuid, Uuid), (ScalarKey, Option<LatestScalar>)>;
+
+/// Report one recurring source failure again after this many consecutive
+/// failed ticks. The first failure of a streak always reports, so a source that
+/// goes down and stays down costs one line per ten ticks instead of one per
+/// tick, while a fresh outage is never hidden behind an old one.
+pub const SOURCE_FAILURE_REPEAT_EVERY: u64 = 10;
+
+/// Bounded infrastructure stages that are not an external source configuration.
+///
+/// Every variant is a fixed poller operation; none carries a URL, host or
+/// caller-supplied string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceStage {
+    AlertGeneration,
+    AlertAssignments,
+    ScalarWrite,
+    CacheSerialize,
+    CacheWrite,
+    AlertCacheSerialize,
+    AlertCacheWrite,
+    ZabbixUnconfigured,
+}
+
+impl SourceStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AlertGeneration => "alert_generation",
+            Self::AlertAssignments => "alert_assignments",
+            Self::ScalarWrite => "scalar_write",
+            Self::CacheSerialize => "cache_serialize",
+            Self::CacheWrite => "cache_write",
+            Self::AlertCacheSerialize => "alert_cache_serialize",
+            Self::AlertCacheWrite => "alert_cache_write",
+            Self::ZabbixUnconfigured => "zabbix_unconfigured",
+        }
+    }
+}
+
+/// Stable identity of one polled configuration or bounded stage.
+///
+/// Two sources of the same type are distinct subjects because the identity is
+/// the opaque persisted id, not the human source type. No URL, options,
+/// credential reference, host id or query text is part of the key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SourceIdentity {
+    /// `monitoring_query_source.id` of a metric source.
+    QuerySource(Uuid),
+    /// `monitoring_alert_source.id` of an alert source.
+    AlertSource(Uuid),
+    /// Settings/default metric source that has no persisted row. There is at
+    /// most one default per source type, so the type is a bounded fallback.
+    DefaultQuerySource(String),
+    /// Fixed infrastructure stage.
+    Stage(SourceStage),
+}
+
+impl SourceIdentity {
+    /// Stable, bounded key for the health registry, logs and noise budget.
+    /// Contains the opaque id, never a URL, options or credential reference.
+    pub fn source_key(&self) -> String {
+        match self {
+            Self::QuerySource(id) => format!("query_source:{id}"),
+            Self::AlertSource(id) => format!("alert_source:{id}"),
+            Self::DefaultQuerySource(source_type) => {
+                format!("default_query_source:{}", source_type.to_ascii_lowercase())
+            }
+            Self::Stage(stage) => format!("stage:{}", stage.as_str()),
+        }
+    }
+}
+
+/// Fixed failure code owned by the failing operation. No error text, exception,
+/// URL, response body or credential is carried into the log signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SourceFailureReason {
+    HttpClient,
+    HttpRequest,
+    SourceResolution,
+    SourceUnavailable,
+    ZabbixQuery,
+    ZabbixMapping,
+    CacheSerialize,
+    CacheWrite,
+    ScalarWrite,
+    AlertGeneration,
+    AlertAssignments,
+    AlertCacheSerialize,
+    AlertCacheWrite,
+}
+
+impl SourceFailureReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HttpClient => "http_client",
+            Self::HttpRequest => "http_request",
+            Self::SourceResolution => "source_resolution",
+            Self::SourceUnavailable => "source_unavailable",
+            Self::ZabbixQuery => "zabbix_query",
+            Self::ZabbixMapping => "zabbix_mapping",
+            Self::CacheSerialize => "cache_serialize",
+            Self::CacheWrite => "cache_write",
+            Self::ScalarWrite => "scalar_write",
+            Self::AlertGeneration => "alert_generation",
+            Self::AlertAssignments => "alert_assignments",
+            Self::AlertCacheSerialize => "alert_cache_serialize",
+            Self::AlertCacheWrite => "alert_cache_write",
+        }
+    }
+}
+
+/// Failures observed for one identity in a single tick.
+///
+/// `occurrences` counts failed fetches; `reason` is the first fixed code. No
+/// raw error text is stored, so no URL, secret or response body can reach the
+/// signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFailure {
+    pub source_type: String,
+    pub reason: SourceFailureReason,
+    pub occurrences: usize,
+}
+
+/// Accumulates per-source facts during one tick.
+///
+/// The poller only records completed fetches/writes and fixed failures; the
+/// worker loop owns cross-tick health and writes the failure/recovery events.
+/// That keeps one writer of the signal and lets the tick still report every
+/// other source it managed to poll.
+#[derive(Debug, Default)]
+struct SourceFailureRecorder {
+    completed: BTreeMap<SourceIdentity, String>,
+    failures: BTreeMap<SourceIdentity, SourceFailure>,
+}
+
+impl SourceFailureRecorder {
+    /// Record a completed fetch or write. Only this makes a source eligible for
+    /// recovery: a skipped, cached-miss or unresolved source completes nothing.
+    fn completed(&mut self, identity: SourceIdentity, source_type: &str) {
+        self.completed
+            .insert(identity, source_type.to_ascii_lowercase());
+    }
+
+    fn fail(&mut self, identity: SourceIdentity, source_type: &str, reason: SourceFailureReason) {
+        let failure = self
+            .failures
+            .entry(identity)
+            .or_insert_with(|| SourceFailure {
+                source_type: source_type.to_ascii_lowercase(),
+                reason,
+                occurrences: 0,
+            });
+        failure.occurrences += 1;
+    }
+
+    fn finish(self, summary: &mut ObservabilityPollSummary) {
+        summary.completed_sources = self.completed;
+        summary.source_failures = self.failures;
+    }
+}
 
 /// Summary of a single poller tick, returned to the worker loop for logging.
 #[derive(Debug, Clone, Default)]
@@ -162,6 +322,264 @@ pub struct ObservabilityPollSummary {
     pub skipped_templated: usize,
     pub alert_sources_queried: usize,
     pub alert_cache_keys_written: usize,
+    /// Identities with at least one completed fetch/write this tick, keyed to
+    /// their bounded source type for the outcome metric.
+    pub completed_sources: BTreeMap<SourceIdentity, String>,
+    /// Per-identity failures collapsed for this tick.
+    pub source_failures: BTreeMap<SourceIdentity, SourceFailure>,
+    /// Effective query-source ids loaded for the complete (non-truncated) host
+    /// catalog. `None` means the catalog cannot prove absence, so the registry
+    /// must keep every identity.
+    pub known_query_source_ids: Option<BTreeSet<Uuid>>,
+    /// Effective alert-source ids from the same complete catalog. `None` means
+    /// the alert catalog was not loaded or cannot prove absence.
+    pub known_alert_source_ids: Option<BTreeSet<Uuid>>,
+}
+
+impl ObservabilityPollSummary {
+    /// Whether every source this tick touched answered successfully.
+    pub fn is_healthy(&self) -> bool {
+        self.source_failures.is_empty()
+    }
+
+    /// One bounded outcome per actually attempted identity; a failure in the
+    /// same tick wins over a success of the same identity.
+    ///
+    /// Infrastructure stages share the fixed `infrastructure` label: their
+    /// concrete name belongs to the transition log, not to the metric, so the
+    /// metric cannot grow a series from a stage or descriptor string.
+    pub fn source_outcomes(&self) -> Vec<(&str, &'static str)> {
+        let mut outcomes = BTreeMap::<&SourceIdentity, (&str, &'static str)>::new();
+        for (identity, source_type) in &self.completed_sources {
+            outcomes.insert(identity, (metric_source_type(identity, source_type), "ok"));
+        }
+        for (identity, failure) in &self.source_failures {
+            outcomes.insert(
+                identity,
+                (metric_source_type(identity, &failure.source_type), "failed"),
+            );
+        }
+        outcomes.into_values().collect()
+    }
+}
+
+fn metric_source_type<'a>(identity: &SourceIdentity, source_type: &'a str) -> &'a str {
+    if matches!(identity, SourceIdentity::Stage(_)) {
+        "infrastructure"
+    } else {
+        source_type
+    }
+}
+
+/// Cross-tick source health owned by the poller worker loop.
+///
+/// Bounded by the number of distinct configured sources and fixed stages; it
+/// stores no URLs, hosts or error text. A source stays degraded while it keeps
+/// failing even when other sources are healthy, and it is only declared
+/// recovered after a tick in which the same identity completed a fetch/write.
+#[derive(Debug, Default)]
+pub struct SourceHealthRegistry {
+    failing: BTreeMap<SourceIdentity, FailingSource>,
+}
+
+#[derive(Debug, Clone)]
+struct FailingSource {
+    source_type: String,
+    consecutive_failures: u64,
+}
+
+/// A health transition worth logging exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceHealthTransition {
+    /// First failure of a streak, or a bounded repeat report.
+    Failed {
+        identity: SourceIdentity,
+        source_type: String,
+        reason: SourceFailureReason,
+        consecutive_failures: u64,
+        occurrences: usize,
+    },
+    /// The same identity completed a fetch/write after a failure streak.
+    Recovered {
+        identity: SourceIdentity,
+        source_type: String,
+        consecutive_failures: u64,
+    },
+}
+
+impl SourceHealthTransition {
+    pub const fn event_name(&self) -> &'static str {
+        match self {
+            Self::Failed { .. } => "monitoring.observability.list_poll.source_failed",
+            Self::Recovered { .. } => "monitoring.observability.list_poll.source_recovered",
+        }
+    }
+
+    pub const fn status(&self) -> &'static str {
+        match self {
+            Self::Failed { .. } => "failed",
+            Self::Recovered { .. } => "recovered",
+        }
+    }
+
+    pub fn identity(&self) -> &SourceIdentity {
+        match self {
+            Self::Failed { identity, .. } | Self::Recovered { identity, .. } => identity,
+        }
+    }
+
+    pub fn source_type(&self) -> &str {
+        match self {
+            Self::Failed { source_type, .. } | Self::Recovered { source_type, .. } => source_type,
+        }
+    }
+
+    pub fn source_key(&self) -> String {
+        self.identity().source_key()
+    }
+
+    pub const fn consecutive_failures(&self) -> u64 {
+        match self {
+            Self::Failed {
+                consecutive_failures,
+                ..
+            }
+            | Self::Recovered {
+                consecutive_failures,
+                ..
+            } => *consecutive_failures,
+        }
+    }
+
+    pub fn reason(&self) -> Option<SourceFailureReason> {
+        match self {
+            Self::Failed { reason, .. } => Some(*reason),
+            Self::Recovered { .. } => None,
+        }
+    }
+
+    /// The bounded context carried by the log event.
+    ///
+    /// Only the identity key, bounded source type, fixed reason code and
+    /// counters: stable across sources and free of URLs, credentials, host ids
+    /// and freeform error text.
+    pub fn context(&self) -> BTreeMap<String, String> {
+        let mut context = BTreeMap::new();
+        context.insert("source_type".to_string(), self.source_type().to_string());
+        context.insert("source_key".to_string(), self.source_key());
+        context.insert(
+            "consecutive_failures".to_string(),
+            self.consecutive_failures().to_string(),
+        );
+        if let Self::Failed {
+            reason,
+            occurrences,
+            ..
+        } = self
+        {
+            context.insert("reason".to_string(), reason.as_str().to_string());
+            context.insert("failures_in_tick".to_string(), occurrences.to_string());
+        }
+        context
+    }
+}
+
+impl SourceHealthRegistry {
+    /// Fold one tick's facts into the registry and return the transitions that
+    /// deserve a log line.
+    ///
+    /// Failures report on the first failed tick and then once every
+    /// [`SOURCE_FAILURE_REPEAT_EVERY`] consecutive failed ticks. Recovery is
+    /// reported only when the same identity completed a fetch/write this tick
+    /// and has no failure; a source skipped by the host window, resolved from a
+    /// negative cache, or not written keeps its degraded state.
+    pub fn observe(&mut self, summary: &ObservabilityPollSummary) -> Vec<SourceHealthTransition> {
+        let mut transitions = Vec::new();
+        for (identity, failure) in &summary.source_failures {
+            let state = self
+                .failing
+                .entry(identity.clone())
+                .or_insert_with(|| FailingSource {
+                    source_type: failure.source_type.clone(),
+                    consecutive_failures: 0,
+                });
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            let consecutive = state.consecutive_failures;
+            if consecutive == 1 || consecutive.is_multiple_of(SOURCE_FAILURE_REPEAT_EVERY) {
+                transitions.push(SourceHealthTransition::Failed {
+                    identity: identity.clone(),
+                    source_type: state.source_type.clone(),
+                    reason: failure.reason,
+                    consecutive_failures: consecutive,
+                    occurrences: failure.occurrences,
+                });
+            }
+        }
+
+        for identity in summary.completed_sources.keys() {
+            if summary.source_failures.contains_key(identity) {
+                continue;
+            }
+            if let Some(state) = self.failing.remove(identity) {
+                transitions.push(SourceHealthTransition::Recovered {
+                    identity: identity.clone(),
+                    source_type: state.source_type,
+                    consecutive_failures: state.consecutive_failures,
+                });
+            }
+        }
+        transitions
+    }
+
+    /// State after folding a tick, for the tick-level log.
+    ///
+    /// `is_healthy` is false while any identity is still degraded, including
+    /// one the current host window did not attempt. That is what keeps a
+    /// skipped source from being displayed as `ok`.
+    pub fn snapshot(&self) -> SourceHealthSnapshot {
+        let source_types = self
+            .failing
+            .values()
+            .map(|state| state.source_type.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        SourceHealthSnapshot {
+            is_healthy: self.failing.is_empty(),
+            failing_sources: self.failing.len(),
+            source_types,
+        }
+    }
+
+    /// Drop identities that the complete effective catalog proved gone.
+    ///
+    /// Only persisted query/alert ids are eligible, and only when the tick
+    /// loaded a non-truncated catalog. A skipped window keeps its entry; this is
+    /// not a recovery and emits no transition. Stages and settings fallbacks are
+    /// never catalog-pruned.
+    pub fn retain_known_catalog(&mut self, summary: &ObservabilityPollSummary) {
+        if let Some(known) = &summary.known_query_source_ids {
+            self.failing.retain(|identity, _| match identity {
+                SourceIdentity::QuerySource(id) => known.contains(id),
+                _ => true,
+            });
+        }
+        if let Some(known) = &summary.known_alert_source_ids {
+            self.failing.retain(|identity, _| match identity {
+                SourceIdentity::AlertSource(id) => known.contains(id),
+                _ => true,
+            });
+        }
+    }
+}
+
+/// Bounded tick-level health facts, safe for log fields: no ids, URLs or error
+/// text. The per-identity ids stay in the transition events.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceHealthSnapshot {
+    pub is_healthy: bool,
+    pub failing_sources: usize,
+    pub source_types: Vec<String>,
 }
 
 /// Run one observability list-labels poller tick.
@@ -170,7 +588,7 @@ pub struct ObservabilityPollSummary {
 /// executes each distinct (source, query) once, demultiplexes the result by
 /// the source's correlation label, and writes per-host cached values to Redis
 /// with a TTL of `3 * interval_seconds`. Never lets one bad source abort the
-/// whole tick — per-source errors are logged and skipped.
+/// whole tick — per-source errors are recorded in the summary and skipped.
 pub async fn poll_observability_list_metrics(
     db_pool: &PgPool,
     redis: &redis::aio::ConnectionManager,
@@ -179,11 +597,20 @@ pub async fn poll_observability_list_metrics(
     monitoring_config: &MonitoringConfig,
 ) -> Result<ObservabilityPollSummary, AppError> {
     let mut summary = ObservabilityPollSummary::default();
+    let mut failures = SourceFailureRecorder::default();
     let tick_generation = latest_scalar::generation(db_pool).await?;
+    let alert_generation_stage = SourceIdentity::Stage(SourceStage::AlertGeneration);
     let alert_generation = match alert_cache_generation(db_pool).await {
-        Ok(value) => Some(value),
-        Err(error) => {
-            log_observability_poller_source_error("alert_generation", &error.to_string());
+        Ok(value) => {
+            failures.completed(alert_generation_stage.clone(), "alert_generation");
+            Some(value)
+        }
+        Err(_) => {
+            failures.fail(
+                alert_generation_stage,
+                "alert_generation",
+                SourceFailureReason::AlertGeneration,
+            );
             None
         }
     };
@@ -202,6 +629,18 @@ pub async fn poll_observability_list_metrics(
     let raw_hosts = fetch_discovery_hosts(discovery, &filters, None).await?;
     let hosts = enrich_hosts_with_monitoring(db_pool, monitoring_config, raw_hosts).await?;
     summary.hosts_scanned = hosts.len();
+    // The enriched hosts are the poller's authoritative effective catalog. A
+    // truncated fleet cannot prove that an absent source was removed, so only a
+    // complete read may prune stale health identities.
+    if hosts.len() < OBSERVABILITY_POLLER_HOST_FETCH_LIMIT as usize {
+        summary.known_query_source_ids = Some(
+            hosts
+                .iter()
+                .flat_map(|host| host.monitoring.query_sources.iter())
+                .filter_map(|source| source.query_source_id)
+                .collect(),
+        );
+    }
 
     let (scoped_queries, skipped) = collect_scoped_list_queries(&hosts, window);
     summary.skipped_templated += skipped.templated;
@@ -235,6 +674,7 @@ pub async fn poll_observability_list_metrics(
                 monitoring_config,
                 secret_store,
                 &mut resolved_sources,
+                &mut failures,
             )
             .await
             else {
@@ -242,13 +682,18 @@ pub async fn poll_observability_list_metrics(
             };
             match poll_zabbix_list_query(scoped_query, &source, &host_by_id, window).await {
                 Ok((metrics, projected)) => {
+                    failures.completed(scoped_query.identity.clone(), &source.source_type);
                     for (host_id, metrics) in metrics {
                         per_host.entry(host_id).or_default().extend(metrics);
                     }
                     scalars.extend(projected);
                 }
-                Err(error) => {
-                    log_observability_poller_source_error("zabbix", &error);
+                Err(_) => {
+                    failures.fail(
+                        scoped_query.identity.clone(),
+                        &source.source_type,
+                        SourceFailureReason::ZabbixQuery,
+                    );
                     failed_zabbix_sources.insert(scoped_query.source_identity.clone());
                 }
             }
@@ -259,6 +704,7 @@ pub async fn poll_observability_list_metrics(
             monitoring_config,
             secret_store,
             &mut resolved_sources,
+            &mut failures,
         )
         .await
         else {
@@ -311,7 +757,11 @@ pub async fn poll_observability_list_metrics(
 
     let (scalar_keys, scalar_values): (Vec<_>, Vec<_>) = scalars.into_values().unzip();
     let scalar_values = scalar_values.into_iter().flatten().collect::<Vec<_>>();
-    if let Err(error) = latest_scalar::write(
+    // Always run the write, even with no keys: it is what purges an expired or
+    // previous-generation scalar. A purge-only pass or a lost generation race
+    // is not a completed scalar write and must not clear a degraded stage.
+    let stage = SourceIdentity::Stage(SourceStage::ScalarWrite);
+    match latest_scalar::write(
         db_pool,
         tick_generation,
         tick_started_at,
@@ -320,7 +770,14 @@ pub async fn poll_observability_list_metrics(
     )
     .await
     {
-        log_observability_poller_source_error("scalar_write", &error.to_string());
+        Ok(committed) => {
+            if scalar_write_completed(committed, !scalar_keys.is_empty()) {
+                failures.completed(stage, "scalar_write");
+            }
+        }
+        Err(_) => {
+            failures.fail(stage, "scalar_write", SourceFailureReason::ScalarWrite);
+        }
     }
 
     let interval_secs = (monitoring_config.list_poll_interval_ms / 1000).max(1);
@@ -357,21 +814,32 @@ pub async fn poll_observability_list_metrics(
         };
         match serde_json::to_string(&payload) {
             Ok(serialized) => {
+                failures.completed(
+                    SourceIdentity::Stage(SourceStage::CacheSerialize),
+                    "cache_serialize",
+                );
                 cache_entries.push((host_labels_cache_key(host_id), serialized));
             }
-            Err(error) => {
-                log_observability_poller_source_error("cache_serialize", &error.to_string());
+            Err(_) => {
+                failures.fail(
+                    SourceIdentity::Stage(SourceStage::CacheSerialize),
+                    "cache_serialize",
+                    SourceFailureReason::CacheSerialize,
+                );
             }
         }
     }
     summary.cache_keys_written += report_cache_write_results(
+        SourceIdentity::Stage(SourceStage::CacheWrite),
         "cache_write",
+        SourceFailureReason::CacheWrite,
         piping_inventory_domain::cache::redis::cache::set_many(
             &mut redis,
             &cache_entries,
             ttl_secs,
         )
         .await,
+        &mut failures,
     );
 
     // Independent, resilient alert phase: a failure here never affects the
@@ -386,9 +854,11 @@ pub async fn poll_observability_list_metrics(
         ttl_secs,
         updated_at: &updated_at,
         summary: &mut summary,
+        failures: &mut failures,
     })
     .await;
 
+    failures.finish(&mut summary);
     Ok(summary)
 }
 
@@ -732,26 +1202,39 @@ async fn fetch_list_query_metric(
     monitoring_config: &MonitoringConfig,
     secret_store: &dyn SecretStore,
     resolved_sources: &mut HashMap<String, Option<ResolvedMetricQuerySource>>,
+    failures: &mut SourceFailureRecorder,
 ) -> Option<(ResolvedMetricQuerySource, serde_json::Value)> {
     let source = resolve_list_query_source(
         scoped_query,
         monitoring_config,
         secret_store,
         resolved_sources,
+        failures,
     )
     .await?;
 
     let client = match metric_query_http_client(source.pinned_resolution.as_ref()) {
         Ok(client) => client,
-        Err(error) => {
-            log_observability_poller_source_error(&scoped_query.query.source_type, &error);
+        Err(_) => {
+            failures.fail(
+                scoped_query.identity.clone(),
+                &source.source_type,
+                SourceFailureReason::HttpClient,
+            );
             return None;
         }
     };
     match fetch_latest_prometheus_metric(&client, &source, &scoped_query.query.query).await {
-        Ok(value) => Some((source, value)),
-        Err(error) => {
-            log_observability_poller_source_error(&scoped_query.query.source_type, &error);
+        Ok(value) => {
+            failures.completed(scoped_query.identity.clone(), &source.source_type);
+            Some((source, value))
+        }
+        Err(_) => {
+            failures.fail(
+                scoped_query.identity.clone(),
+                &source.source_type,
+                SourceFailureReason::HttpRequest,
+            );
             None
         }
     }
@@ -762,6 +1245,7 @@ async fn resolve_list_query_source(
     monitoring_config: &MonitoringConfig,
     secret_store: &dyn SecretStore,
     resolved_sources: &mut HashMap<String, Option<ResolvedMetricQuerySource>>,
+    failures: &mut SourceFailureRecorder,
 ) -> Option<ResolvedMetricQuerySource> {
     if let Some(source) = resolved_sources.get(&scoped_query.source_identity) {
         return source.clone();
@@ -778,10 +1262,16 @@ async fn resolve_list_query_source(
     .await
     {
         Ok(source) => source,
-        Err(error) => {
-            log_observability_poller_source_error(
-                &scoped_query.query.source_type,
-                &error.to_string(),
+        Err(_) => {
+            let source_type = scoped_query
+                .source
+                .as_ref()
+                .map(|source| source.source_type.as_str())
+                .unwrap_or(&scoped_query.query.source_type);
+            failures.fail(
+                scoped_query.identity.clone(),
+                source_type,
+                SourceFailureReason::SourceResolution,
             );
             None
         }
@@ -804,22 +1294,23 @@ fn cache_correlated_metrics(
     window: TickWindow,
     per_host: &mut CachedMetricsByHost,
 ) {
-    for (correlation_key, value) in demuxed {
-        let Some(host_id) = host_index.get(&correlation_key) else {
+    for (correlation_key, host_id) in host_index {
+        let Some(host) = host_by_id.get(host_id) else {
             continue;
         };
-        let Some((descriptor_order, descriptor)) = host_by_id.get(host_id).and_then(|host| {
-            window
-                .selected(host)
-                .find(|(_, descriptor)| matches_list_query(descriptor, query))
-        }) else {
-            continue;
-        };
-        let metric = cached_descriptor_value(descriptor, value);
-        per_host
-            .entry(*host_id)
-            .or_default()
-            .insert(descriptor_order, metric);
+        let value = demuxed.get(correlation_key);
+        for (order, descriptor) in window
+            .selected(host)
+            .filter(|(_, descriptor)| matches_list_query(descriptor, query))
+        {
+            // A successful query with no series must clear an old availability
+            // reading even if other metrics keep the host's cache entry alive.
+            if value.is_none() && descriptor.semantic.as_deref() != Some("availability") {
+                continue;
+            }
+            let metric = cached_descriptor_value(descriptor, value.cloned().unwrap_or_default());
+            per_host.entry(*host_id).or_default().insert(order, metric);
+        }
     }
 }
 
@@ -1074,10 +1565,11 @@ struct ObservabilityAlertPoll<'a> {
     ttl_secs: u64,
     updated_at: &'a str,
     summary: &'a mut ObservabilityPollSummary,
+    failures: &'a mut SourceFailureRecorder,
 }
 
 /// Resolve, query, parse, correlate, and cache active alerts for the in-scope
-/// hosts. Each alert source is queried once; per-source failures are logged and
+/// hosts. Each alert source is queried once; per-source failures are recorded and
 /// skipped so one unreachable source never aborts the tick.
 async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
     let ObservabilityAlertPoll {
@@ -1090,11 +1582,17 @@ async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
         ttl_secs,
         updated_at,
         summary,
+        failures,
     } = poll;
     let Some(generation) = generation else {
         return;
     };
     if hosts.is_empty() {
+        // A complete empty fleet has an empty effective alert catalog. A
+        // generation/read failure returned above and leaves the set `None`.
+        if summary.known_query_source_ids.is_some() {
+            summary.known_alert_source_ids = Some(BTreeSet::new());
+        }
         return;
     }
 
@@ -1105,19 +1603,43 @@ async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
         tenant_ids: &tenant_ids,
         role_ids: &role_ids,
     };
+    let alert_generation_stage = SourceIdentity::Stage(SourceStage::AlertGeneration);
     let assignments =
         match persistence::fetch_alert_source_assignments_for_hosts(db_pool, scopes).await {
-            Ok(assignments) => assignments,
-            Err(error) => {
-                log_observability_poller_source_error("alert_assignments", &error.to_string());
+            Ok(assignments) => {
+                failures.completed(
+                    SourceIdentity::Stage(SourceStage::AlertAssignments),
+                    "alert_assignments",
+                );
+                assignments
+            }
+            Err(_) => {
+                failures.fail(
+                    SourceIdentity::Stage(SourceStage::AlertAssignments),
+                    "alert_assignments",
+                    SourceFailureReason::AlertAssignments,
+                );
                 return;
             }
         };
-
     // Resolve the effective alert sources per host, mirroring
     // `effective_query_sources` scope resolution: each source is queried once but
     // its alerts are only attributed to the hosts the source is scoped to.
     let sources = effective_alert_sources(hosts, &assignments);
+    if summary.known_query_source_ids.is_some() {
+        // The prune set is the effective catalog over the whole fleet, not the
+        // enabled assignment list: a global source shadowed by a more specific
+        // one for every host is no longer effective and must be retired.
+        summary.known_alert_source_ids = Some(
+            sources
+                .iter()
+                .filter_map(|scoped| match &scoped.identity {
+                    SourceIdentity::AlertSource(id) => Some(*id),
+                    _ => None,
+                })
+                .collect(),
+        );
+    }
 
     let hosts_by_id = hosts
         .iter()
@@ -1131,10 +1653,11 @@ async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
 
     for scoped in &sources {
         let Some(fetched) =
-            fetch_source_alerts(monitoring_config, secret_store, scoped, hosts).await
+            fetch_source_alerts(monitoring_config, secret_store, scoped, hosts, failures).await
         else {
             continue;
         };
+        failures.completed(scoped.identity.clone(), &scoped.source.source_type);
         summary.alert_sources_queried += 1;
         record_completed_alert_source(scoped, &fetched, &mut completed_sources, &mut per_host);
         accumulate_scoped_alerts(scoped, &hosts_by_id, fetched, &mut per_host);
@@ -1145,10 +1668,18 @@ async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
     let complete_alerts =
         complete_alerts_by_host(hosts, &expected_sources, &completed_sources, &mut per_host);
     match alert_cache_generation(db_pool).await {
-        Ok(current) if current == generation => {}
-        Ok(_) => return,
-        Err(error) => {
-            log_observability_poller_source_error("alert_generation", &error.to_string());
+        Ok(current) => {
+            failures.completed(alert_generation_stage.clone(), "alert_generation");
+            if current != generation {
+                return;
+            }
+        }
+        Err(_) => {
+            failures.fail(
+                alert_generation_stage,
+                "alert_generation",
+                SourceFailureReason::AlertGeneration,
+            );
             return;
         }
     }
@@ -1160,17 +1691,28 @@ async fn poll_observability_alerts(poll: ObservabilityAlertPoll<'_>) {
         };
         match serde_json::to_string(&payload) {
             Ok(serialized) => {
+                failures.completed(
+                    SourceIdentity::Stage(SourceStage::AlertCacheSerialize),
+                    "alert_cache_serialize",
+                );
                 cache_entries.push((host_alerts_cache_key(host_id, generation), serialized));
             }
-            Err(error) => {
-                log_observability_poller_source_error("alert_cache_serialize", &error.to_string());
+            Err(_) => {
+                failures.fail(
+                    SourceIdentity::Stage(SourceStage::AlertCacheSerialize),
+                    "alert_cache_serialize",
+                    SourceFailureReason::AlertCacheSerialize,
+                );
             }
         }
     }
     summary.alert_cache_keys_written += report_cache_write_results(
+        SourceIdentity::Stage(SourceStage::AlertCacheWrite),
         "alert_cache_write",
+        SourceFailureReason::AlertCacheWrite,
         piping_inventory_domain::cache::redis::cache::set_many(redis, &cache_entries, ttl_secs)
             .await,
+        failures,
     );
 }
 
@@ -1200,6 +1742,7 @@ async fn fetch_source_alerts(
     secret_store: &dyn SecretStore,
     scoped: &ScopedAlertSource,
     hosts: &[DiscoveryHost],
+    failures: &mut SourceFailureRecorder,
 ) -> Option<FetchedSourceAlerts> {
     let source_config = &scoped.source;
     let provider = alert_provider_for_source_type(&source_config.source_type)?;
@@ -1213,44 +1756,67 @@ async fn fetch_source_alerts(
     {
         Ok(Some(resolved)) => resolved,
         Ok(None) => {
-            if provider == AlertProvider::Zabbix {
-                log_observability_poller_source_error(
-                    "zabbix",
-                    "linked Zabbix metric source is unavailable or disabled",
-                );
-            }
+            failures.fail(
+                scoped.identity.clone(),
+                &source_config.source_type,
+                SourceFailureReason::SourceUnavailable,
+            );
             return None;
         }
-        Err(error) => {
-            log_observability_poller_source_error(&source_config.source_type, &error.to_string());
+        Err(_) => {
+            failures.fail(
+                scoped.identity.clone(),
+                &source_config.source_type,
+                SourceFailureReason::SourceResolution,
+            );
             return None;
         }
     };
     let client = match metric_query_http_client(resolved.pinned_resolution.as_ref()) {
         Ok(client) => client,
-        Err(error) => {
-            log_observability_poller_source_error(&source_config.source_type, &error);
+        Err(_) => {
+            failures.fail(
+                scoped.identity.clone(),
+                &source_config.source_type,
+                SourceFailureReason::HttpClient,
+            );
             return None;
         }
     };
     let alerts_json = match fetch_active_alerts(&client, &resolved, provider).await {
         Ok(value) => value,
-        Err(error) => {
-            log_observability_poller_source_error(&source_config.source_type, &error);
+        Err(_) => {
+            failures.fail(
+                scoped.identity.clone(),
+                &source_config.source_type,
+                SourceFailureReason::HttpRequest,
+            );
             return None;
         }
     };
 
     if provider == AlertProvider::Zabbix {
-        return match correlate_zabbix_source(&client, &resolved, scoped, hosts, &alerts_json).await
+        return match correlate_zabbix_source(
+            &client,
+            &resolved,
+            scoped,
+            hosts,
+            &alerts_json,
+            failures,
+        )
+        .await
         {
             Ok((alerts_by_correlation, unconfigured_hosts)) => Some(FetchedSourceAlerts {
                 match_strategy: "host_id".to_string(),
                 alerts_by_correlation,
                 unconfigured_hosts,
             }),
-            Err(error) => {
-                log_observability_poller_source_error("zabbix", &error);
+            Err(_) => {
+                failures.fail(
+                    scoped.identity.clone(),
+                    &source_config.source_type,
+                    SourceFailureReason::ZabbixQuery,
+                );
                 None
             }
         };
@@ -1271,15 +1837,17 @@ async fn correlate_zabbix_source(
     scoped: &ScopedAlertSource,
     hosts: &[DiscoveryHost],
     problems: &serde_json::Value,
+    failures: &mut SourceFailureRecorder,
 ) -> Result<(HashMap<String, Vec<HostAlert>>, HashSet<Uuid>), String> {
     let (index, unconfigured_hosts) = stable_zabbix_owner_index(source, scoped, hosts)?;
-    if !unconfigured_hosts.is_empty() {
-        log_observability_poller_source_error(
+    let mapping_stage = SourceIdentity::Stage(SourceStage::ZabbixUnconfigured);
+    if unconfigured_hosts.is_empty() {
+        failures.completed(mapping_stage, "zabbix_unconfigured");
+    } else {
+        failures.fail(
+            mapping_stage,
             "zabbix_unconfigured",
-            &format!(
-                "Zabbix alert host mapping is missing, invalid, or ambiguous for {} scoped objects",
-                unconfigured_hosts.len()
-            ),
+            SourceFailureReason::ZabbixMapping,
         );
     }
     let rows = problems
@@ -1523,8 +2091,17 @@ fn complete_alerts_by_host(
 /// in that scope; connection_target/device/vm → that host).
 #[derive(Debug, Clone)]
 struct ScopedAlertSource {
+    /// Opaque `monitoring_alert_source.id` of the concrete configuration.
+    identity: SourceIdentity,
     source: MonitoringQuerySourceConfig,
     host_ids: Vec<Uuid>,
+}
+
+/// One effective alert source selected for a host.
+#[derive(Debug, Clone)]
+struct EffectiveAlertSource {
+    alert_source_id: Uuid,
+    source: MonitoringQuerySourceConfig,
 }
 
 /// Resolve the effective alert sources for a set of hosts and assignments,
@@ -1547,12 +2124,13 @@ fn effective_alert_sources(
     let mut order: Vec<String> = Vec::new();
 
     for host in hosts {
-        for source in host_effective_alert_sources(host, assignments) {
-            let identity = alert_source_identity(&source);
+        for resolved in host_effective_alert_sources(host, assignments) {
+            let identity = alert_source_identity(resolved.alert_source_id, &resolved.source);
             let entry = by_identity.entry(identity.clone()).or_insert_with(|| {
                 order.push(identity.clone());
                 ScopedAlertSource {
-                    source,
+                    identity: SourceIdentity::AlertSource(resolved.alert_source_id),
+                    source: resolved.source,
                     host_ids: Vec::new(),
                 }
             });
@@ -1573,7 +2151,7 @@ fn effective_alert_sources(
 fn host_effective_alert_sources(
     host: &DiscoveryHost,
     assignments: &[AlertSourceAssignment],
-) -> Vec<MonitoringQuerySourceConfig> {
+) -> Vec<EffectiveAlertSource> {
     let mut selected = assignments
         .iter()
         .filter(|assignment| {
@@ -1589,23 +2167,29 @@ fn host_effective_alert_sources(
         )
     });
 
-    let mut by_source_type = HashMap::<String, MonitoringQuerySourceConfig>::new();
+    let mut by_source_type = HashMap::<String, EffectiveAlertSource>::new();
     for assignment in selected {
         by_source_type.insert(
             assignment.source.source_type.to_ascii_lowercase(),
-            assignment.source,
+            EffectiveAlertSource {
+                alert_source_id: assignment.alert_source_id,
+                source: assignment.source,
+            },
         );
     }
     let mut sources = by_source_type.into_values().collect::<Vec<_>>();
-    sources.sort_by_key(|source| source.source_type.clone());
+    sources.sort_by_key(|resolved| resolved.source.source_type.clone());
     sources
 }
 
-/// Build a stable identity string for an alert source so two resolved sources
-/// that share connection parameters dedup into a single fleet query. Keyed by
-/// the source type plus the connection parameters that drive the HTTP request.
-fn alert_source_identity(source: &MonitoringQuerySourceConfig) -> String {
+/// Build a stable grouping identity for an alert source so assignments that
+/// resolve to the same concrete alert configuration share one fleet query.
+/// `alert_source_id` is part of it because two configuration rows with equal
+/// connection parameters are still distinct health subjects. The string is
+/// internal and never used as a log or noise key.
+fn alert_source_identity(alert_source_id: Uuid, source: &MonitoringQuerySourceConfig) -> String {
     serde_json::json!({
+        "alert_source_id": alert_source_id,
         "source_type": source.source_type.to_ascii_lowercase(),
         "query_source_id": source.query_source_id,
         "query_url": source.query_url,
@@ -1718,6 +2302,15 @@ fn collect_scoped_list_queries(
                 }
             }
             let source_identity = list_source_identity(&source_type, source.as_ref());
+            // Health identity is the opaque persisted id, not the type: two
+            // sources of the same type must remain separate subjects. A
+            // settings/default source has no row, so its bounded type is the
+            // fallback.
+            let identity = source
+                .as_ref()
+                .and_then(|source| source.query_source_id)
+                .map(SourceIdentity::QuerySource)
+                .unwrap_or_else(|| SourceIdentity::DefaultQuerySource(source_type.clone()));
             let group_identity = serde_json::json!({
                 "source": source_identity,
                 "query": descriptor.query,
@@ -1742,6 +2335,7 @@ fn collect_scoped_list_queries(
                     },
                     source,
                     source_identity,
+                    identity,
                     host_ids: vec![host.host_id],
                 },
             );
@@ -1790,29 +2384,28 @@ fn summarize_cache_write_results(results: Vec<Result<(), String>>) -> (usize, Ve
     (written, messages)
 }
 
-fn report_cache_write_results(source_type: &str, results: Vec<Result<(), String>>) -> usize {
+fn report_cache_write_results(
+    identity: SourceIdentity,
+    source_type: &str,
+    reason: SourceFailureReason,
+    results: Vec<Result<(), String>>,
+    failures: &mut SourceFailureRecorder,
+) -> usize {
     let (written, messages) = summarize_cache_write_results(results);
-    for message in messages {
-        log_observability_poller_source_error(source_type, &message);
+    if !messages.is_empty() {
+        failures.fail(identity, source_type, reason);
+    } else if written > 0 {
+        failures.completed(identity, source_type);
     }
     written
 }
 
-fn log_observability_poller_source_error(source_type: &str, error: &str) {
-    log_error_event(
-        "monitoring.observability.list_poll.source_failed",
-        "observability_list_poll_source_error",
-        error.to_string(),
-        EventFields::default()
-            .with_operation("observability_list_poll")
-            .with_status("failed")
-            // Each source gets its own repetition budget. Sharing one would let
-            // a source failing every tick exhaust the budget and bury the first
-            // failure of a source that is usually fine — which is the one worth
-            // reading.
-            .with_noise_key(source_type)
-            .with_context("source_type", source_type.to_string()),
-    );
+/// A scalar write completes the stage only when its transaction committed and
+/// it carried at least one key. `Ok(true)` with no keys is the purge-only pass
+/// (still required for expiry), and `Ok(false)` lost the generation race; both
+/// prove neither success nor failure for the stage.
+fn scalar_write_completed(committed: bool, has_keys: bool) -> bool {
+    committed && has_keys
 }
 
 #[cfg(test)]
@@ -1824,6 +2417,577 @@ mod tests {
         native_ping_availability_descriptor, sample_host,
     };
     use super::*;
+
+    fn source_identity(id: u128) -> SourceIdentity {
+        SourceIdentity::QuerySource(Uuid::from_u128(id))
+    }
+
+    fn source_tick(
+        completed: &[(SourceIdentity, &str)],
+        failed: &[(SourceIdentity, &str, SourceFailureReason, usize)],
+    ) -> ObservabilityPollSummary {
+        let mut summary = ObservabilityPollSummary::default();
+        for (identity, source_type) in completed {
+            summary
+                .completed_sources
+                .insert(identity.clone(), (*source_type).to_string());
+        }
+        for (identity, source_type, reason, occurrences) in failed {
+            summary.source_failures.insert(
+                identity.clone(),
+                SourceFailure {
+                    source_type: (*source_type).to_string(),
+                    reason: *reason,
+                    occurrences: *occurrences,
+                },
+            );
+        }
+        summary
+    }
+
+    #[test]
+    fn source_failure_recorder_collapses_one_tick_and_counts_only_completed_work() {
+        let mut recorder = SourceFailureRecorder::default();
+        let completed = source_identity(1);
+        let failed = source_identity(2);
+        recorder.completed(completed.clone(), "prometheus");
+        recorder.fail(failed.clone(), "vmalert", SourceFailureReason::HttpRequest);
+        recorder.fail(failed.clone(), "vmalert", SourceFailureReason::HttpRequest);
+
+        let mut summary = ObservabilityPollSummary::default();
+        recorder.finish(&mut summary);
+
+        assert_eq!(summary.completed_sources[&completed], "prometheus");
+        let failure = &summary.source_failures[&failed];
+        assert_eq!(failure.occurrences, 2);
+        assert_eq!(failure.reason, SourceFailureReason::HttpRequest);
+        assert_eq!(failure.source_type, "vmalert");
+        assert!(!summary.is_healthy());
+        assert_eq!(
+            summary.source_outcomes(),
+            vec![("prometheus", "ok"), ("vmalert", "failed")]
+        );
+    }
+
+    #[test]
+    fn scalar_write_completion_requires_commit_and_data() {
+        assert!(scalar_write_completed(true, true));
+        assert!(
+            !scalar_write_completed(false, true),
+            "a lost generation race is not a successful write"
+        );
+        assert!(
+            !scalar_write_completed(true, false),
+            "a purge-only pass is not a successful scalar write"
+        );
+    }
+
+    #[test]
+    fn source_failure_outcome_wins_over_success_for_the_same_identity() {
+        let identity = source_identity(7);
+        let mut recorder = SourceFailureRecorder::default();
+        recorder.completed(identity.clone(), "vmalert");
+        recorder.fail(identity, "vmalert", SourceFailureReason::HttpRequest);
+
+        let mut summary = ObservabilityPollSummary::default();
+        recorder.finish(&mut summary);
+        assert_eq!(summary.source_outcomes(), vec![("vmalert", "failed")]);
+    }
+
+    #[test]
+    fn source_health_reports_failure_bounded_repeat_and_recovery() {
+        let mut health = SourceHealthRegistry::default();
+        let vmalert = source_identity(2);
+        let prometheus = source_identity(1);
+
+        let first = health.observe(&source_tick(
+            &[(prometheus.clone(), "prometheus")],
+            &[(
+                vmalert.clone(),
+                "vmalert",
+                SourceFailureReason::HttpRequest,
+                3,
+            )],
+        ));
+        assert_eq!(
+            first,
+            vec![SourceHealthTransition::Failed {
+                identity: vmalert.clone(),
+                source_type: "vmalert".to_string(),
+                reason: SourceFailureReason::HttpRequest,
+                consecutive_failures: 1,
+                occurrences: 3,
+            }]
+        );
+
+        // A permanent outage must not become one line per tick.
+        for _ in 0..(SOURCE_FAILURE_REPEAT_EVERY - 2) {
+            assert!(
+                health
+                    .observe(&source_tick(
+                        &[(prometheus.clone(), "prometheus")],
+                        &[(
+                            vmalert.clone(),
+                            "vmalert",
+                            SourceFailureReason::HttpRequest,
+                            1,
+                        )],
+                    ))
+                    .is_empty()
+            );
+        }
+        let repeat = health.observe(&source_tick(
+            &[(prometheus.clone(), "prometheus")],
+            &[(
+                vmalert.clone(),
+                "vmalert",
+                SourceFailureReason::HttpRequest,
+                1,
+            )],
+        ));
+        assert_eq!(
+            repeat,
+            vec![SourceHealthTransition::Failed {
+                identity: vmalert.clone(),
+                source_type: "vmalert".to_string(),
+                reason: SourceFailureReason::HttpRequest,
+                consecutive_failures: SOURCE_FAILURE_REPEAT_EVERY,
+                occurrences: 1,
+            }]
+        );
+
+        // Only the same identity completing a fetch ends its degradation.
+        let recovered = health.observe(&source_tick(
+            &[
+                (prometheus.clone(), "prometheus"),
+                (vmalert.clone(), "vmalert"),
+            ],
+            &[],
+        ));
+        assert_eq!(
+            recovered,
+            vec![SourceHealthTransition::Recovered {
+                identity: vmalert.clone(),
+                source_type: "vmalert".to_string(),
+                consecutive_failures: SOURCE_FAILURE_REPEAT_EVERY,
+            }]
+        );
+        assert!(
+            health
+                .observe(&source_tick(
+                    &[(prometheus, "prometheus"), (vmalert, "vmalert")],
+                    &[],
+                ))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn source_health_keeps_same_type_sources_distinct() {
+        let mut health = SourceHealthRegistry::default();
+        let a = SourceIdentity::QuerySource(Uuid::from_u128(0xa));
+        let b = SourceIdentity::QuerySource(Uuid::from_u128(0xb));
+
+        // A fails; B of the same type completes. B's success must not recover A.
+        let first = health.observe(&source_tick(
+            &[(b.clone(), "vmalert")],
+            &[(a.clone(), "vmalert", SourceFailureReason::HttpRequest, 1)],
+        ));
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].identity(), &a);
+
+        let next = health.observe(&source_tick(&[(b.clone(), "vmalert")], &[]));
+        assert!(next.is_empty(), "B's health is not A's recovery");
+
+        // A completing its own fetch recovers A only.
+        let recovered = health.observe(&source_tick(&[(a.clone(), "vmalert")], &[]));
+        assert_eq!(
+            recovered,
+            vec![SourceHealthTransition::Recovered {
+                identity: a,
+                source_type: "vmalert".to_string(),
+                consecutive_failures: 1,
+            }]
+        );
+        assert!(
+            health
+                .observe(&source_tick(&[(b, "vmalert")], &[]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn recovery_requires_a_completed_fetch_not_an_attempt() {
+        let mut health = SourceHealthRegistry::default();
+        let a = source_identity(1);
+        health.observe(&source_tick(
+            &[],
+            &[(a.clone(), "prometheus", SourceFailureReason::HttpRequest, 1)],
+        ));
+
+        // A resolved-but-unavailable source (`Ok(None)`) and a host window
+        // that skipped it both produce no completed fetch and no failure.
+        // Neither is recovery.
+        assert!(health.observe(&source_tick(&[], &[])).is_empty());
+        assert!(health.observe(&source_tick(&[], &[])).is_empty());
+
+        let recovered = health.observe(&source_tick(&[(a, "prometheus")], &[]));
+        assert_eq!(
+            recovered,
+            vec![SourceHealthTransition::Recovered {
+                identity: source_identity(1),
+                source_type: "prometheus".to_string(),
+                consecutive_failures: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn source_health_keeps_degradation_across_unpolled_window() {
+        let mut health = SourceHealthRegistry::default();
+        let vmalert = source_identity(1);
+        let prometheus = source_identity(2);
+        health.observe(&source_tick(
+            &[(prometheus.clone(), "prometheus")],
+            &[(
+                vmalert.clone(),
+                "vmalert",
+                SourceFailureReason::HttpRequest,
+                1,
+            )],
+        ));
+
+        // The host window omitted vmalert this tick. Prometheus being healthy
+        // is not evidence that vmalert recovered.
+        let transitions = health.observe(&source_tick(&[(prometheus.clone(), "prometheus")], &[]));
+        assert!(transitions.is_empty());
+
+        // It is still degraded until it is attempted and completes.
+        let transitions = health.observe(&source_tick(
+            &[(prometheus, "prometheus"), (vmalert.clone(), "vmalert")],
+            &[],
+        ));
+        assert_eq!(
+            transitions,
+            vec![SourceHealthTransition::Recovered {
+                identity: vmalert,
+                source_type: "vmalert".to_string(),
+                consecutive_failures: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn source_health_reports_each_failing_source_without_losing_others() {
+        let mut health = SourceHealthRegistry::default();
+        let a = source_identity(1);
+        let b = source_identity(2);
+        let transitions = health.observe(&source_tick(
+            &[],
+            &[
+                (a.clone(), "prometheus", SourceFailureReason::HttpRequest, 1),
+                (b.clone(), "vmalert", SourceFailureReason::HttpRequest, 2),
+            ],
+        ));
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(transitions[0].identity(), &a);
+        assert_eq!(transitions[1].identity(), &b);
+        assert!(
+            transitions
+                .iter()
+                .all(|transition| matches!(transition, SourceHealthTransition::Failed { .. }))
+        );
+    }
+
+    #[test]
+    fn source_health_context_is_stable_across_failure_and_recovery() {
+        let mut health = SourceHealthRegistry::default();
+        let identity = SourceIdentity::AlertSource(Uuid::from_u128(42));
+        let failure = health
+            .observe(&source_tick(
+                &[],
+                &[(
+                    identity.clone(),
+                    "alertmanager",
+                    SourceFailureReason::HttpRequest,
+                    1,
+                )],
+            ))
+            .remove(0);
+        let recovered = health
+            .observe(&source_tick(&[(identity, "alertmanager")], &[]))
+            .remove(0);
+
+        assert_eq!(
+            failure.context().keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "consecutive_failures".to_string(),
+                "failures_in_tick".to_string(),
+                "reason".to_string(),
+                "source_key".to_string(),
+                "source_type".to_string(),
+            ]
+        );
+        assert_eq!(
+            recovered.context().keys().cloned().collect::<Vec<_>>(),
+            vec![
+                "consecutive_failures".to_string(),
+                "source_key".to_string(),
+                "source_type".to_string(),
+            ]
+        );
+        assert_eq!(
+            failure.context()["source_key"],
+            format!("alert_source:{}", Uuid::from_u128(42))
+        );
+        assert_eq!(failure.context()["reason"], "http_request");
+        assert_eq!(
+            failure.event_name(),
+            "monitoring.observability.list_poll.source_failed"
+        );
+        assert_eq!(
+            recovered.event_name(),
+            "monitoring.observability.list_poll.source_recovered"
+        );
+        assert_eq!(failure.status(), "failed");
+        assert_eq!(recovered.status(), "recovered");
+        assert_eq!(failure.reason(), Some(SourceFailureReason::HttpRequest));
+        assert_eq!(recovered.reason(), None);
+    }
+
+    #[test]
+    fn source_health_context_values_never_contain_url_or_secret() {
+        let mut health = SourceHealthRegistry::default();
+        let failure = health
+            .observe(&source_tick(
+                &[],
+                &[(
+                    SourceIdentity::QuerySource(Uuid::from_u128(42)),
+                    "vmalert",
+                    SourceFailureReason::HttpRequest,
+                    1,
+                )],
+            ))
+            .remove(0);
+        for value in failure.context().values() {
+            assert!(!value.contains("http://"));
+            assert!(!value.contains("://"));
+            assert!(!value.contains('@'));
+            assert!(!value.contains("secret"));
+            assert!(!value.contains("token"));
+        }
+    }
+
+    #[test]
+    fn source_health_snapshot_stays_degraded_when_window_skips_current_source() {
+        let mut health = SourceHealthRegistry::default();
+        let a = source_identity(1);
+        let b = source_identity(2);
+        health.observe(&source_tick(
+            &[],
+            &[(a.clone(), "vmalert", SourceFailureReason::HttpRequest, 1)],
+        ));
+
+        // The next window attempted only B and completed. A was not tested, so
+        // the tick must not display `ok` even though this window saw no failure.
+        let transitions = health.observe(&source_tick(&[(b, "vmalert")], &[]));
+        assert!(transitions.is_empty());
+        let snapshot = health.snapshot();
+        assert!(!snapshot.is_healthy);
+        assert_eq!(snapshot.failing_sources, 1);
+        assert_eq!(snapshot.source_types, vec!["vmalert".to_string()]);
+
+        // A completing its own fetch makes the tick healthy again.
+        health.observe(&source_tick(&[(a, "vmalert")], &[]));
+        let snapshot = health.snapshot();
+        assert!(snapshot.is_healthy);
+        assert_eq!(snapshot.failing_sources, 0);
+        assert!(snapshot.source_types.is_empty());
+    }
+
+    #[test]
+    fn source_health_prunes_only_confirmed_catalog_removals() {
+        let mut health = SourceHealthRegistry::default();
+        let a = SourceIdentity::QuerySource(Uuid::from_u128(1));
+        let b = SourceIdentity::QuerySource(Uuid::from_u128(2));
+        let alert = SourceIdentity::AlertSource(Uuid::from_u128(3));
+        health.observe(&source_tick(
+            &[],
+            &[
+                (a.clone(), "vmalert", SourceFailureReason::HttpRequest, 1),
+                (
+                    alert.clone(),
+                    "alertmanager",
+                    SourceFailureReason::HttpRequest,
+                    1,
+                ),
+            ],
+        ));
+
+        // A complete catalog still lists A and the alert; the window only
+        // polled B. Both degraded entries must survive the skip.
+        let mut skipped = source_tick(&[(b.clone(), "prometheus")], &[]);
+        skipped.known_query_source_ids =
+            Some(BTreeSet::from([Uuid::from_u128(1), Uuid::from_u128(2)]));
+        skipped.known_alert_source_ids = Some(BTreeSet::from([Uuid::from_u128(3)]));
+        assert!(health.observe(&skipped).is_empty());
+        health.retain_known_catalog(&skipped);
+        assert_eq!(health.snapshot().failing_sources, 2);
+
+        // A has disappeared from the complete catalog: drop it silently. The
+        // alert is still listed and must remain.
+        let mut disabled = source_tick(&[(b, "prometheus")], &[]);
+        disabled.known_query_source_ids = Some(BTreeSet::from([Uuid::from_u128(2)]));
+        disabled.known_alert_source_ids = Some(BTreeSet::from([Uuid::from_u128(3)]));
+        assert!(health.observe(&disabled).is_empty());
+        health.retain_known_catalog(&disabled);
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot.failing_sources, 1);
+        assert_eq!(snapshot.source_types, vec!["alertmanager".to_string()]);
+
+        // A truncated/unknown catalog proves nothing and keeps the entry.
+        let mut unproven = source_tick(&[], &[]);
+        unproven.known_query_source_ids = None;
+        unproven.known_alert_source_ids = None;
+        health.retain_known_catalog(&unproven);
+        assert_eq!(health.snapshot().failing_sources, 1);
+
+        // The alert disappears too: no recovery event, it is simply retired.
+        let mut alert_removed = source_tick(&[], &[]);
+        alert_removed.known_query_source_ids = Some(BTreeSet::new());
+        alert_removed.known_alert_source_ids = Some(BTreeSet::new());
+        assert!(health.observe(&alert_removed).is_empty());
+        health.retain_known_catalog(&alert_removed);
+        assert!(health.snapshot().is_healthy);
+    }
+
+    #[test]
+    fn shadowed_global_alert_source_is_pruned_from_the_effective_catalog() {
+        let site_id = Uuid::from_u128(0x5174);
+        let mut host = sample_host();
+        host.host_id = Uuid::from_u128(1);
+        host.site_id = Some(site_id);
+
+        let global_id = Uuid::from_u128(100);
+        let site_source_id = Uuid::from_u128(200);
+        let source = |name: &str, url: &str| MonitoringQuerySourceConfig {
+            query_source_id: None,
+            name: Some(name.to_string()),
+            source_type: "alertmanager".to_string(),
+            query_url: Some(url.to_string()),
+            credential_secret_id: None,
+            timeout_ms: Some(5000),
+            options: Value::Object(Default::default()),
+        };
+        let assignments = vec![
+            AlertSourceAssignment {
+                id: Uuid::from_u128(10),
+                alert_source_id: global_id,
+                source: source("global", "http://10.0.0.1:9093"),
+                scope_type: "global".to_string(),
+                scope_id: None,
+                weight: 0,
+            },
+            AlertSourceAssignment {
+                id: Uuid::from_u128(20),
+                alert_source_id: site_source_id,
+                source: source("site", "http://10.0.0.2:9093"),
+                scope_type: "site".to_string(),
+                scope_id: Some(site_id),
+                weight: 0,
+            },
+        ];
+
+        let sources = effective_alert_sources(std::slice::from_ref(&host), &assignments);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(
+            sources[0].identity,
+            SourceIdentity::AlertSource(site_source_id),
+            "the site source shadows the global one for every host"
+        );
+        let known: BTreeSet<Uuid> = sources
+            .iter()
+            .filter_map(|scoped| match &scoped.identity {
+                SourceIdentity::AlertSource(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(known, BTreeSet::from([site_source_id]));
+
+        let mut health = SourceHealthRegistry::default();
+        health.observe(&source_tick(
+            &[],
+            &[(
+                SourceIdentity::AlertSource(global_id),
+                "alertmanager",
+                SourceFailureReason::HttpRequest,
+                1,
+            )],
+        ));
+        assert_eq!(health.snapshot().failing_sources, 1);
+
+        let mut tick = source_tick(&[], &[]);
+        tick.known_query_source_ids = Some(BTreeSet::new());
+        tick.known_alert_source_ids = Some(known);
+        health.retain_known_catalog(&tick);
+        assert!(
+            health.snapshot().is_healthy,
+            "a shadowed global source is retired, not left degraded forever"
+        );
+    }
+
+    #[test]
+    fn source_outcomes_use_bounded_types_without_identity_ids() {
+        let mut recorder = SourceFailureRecorder::default();
+        recorder.completed(source_identity(1), "vmalert");
+        recorder.fail(
+            source_identity(2),
+            "vmalert",
+            SourceFailureReason::HttpRequest,
+        );
+        recorder.completed(
+            SourceIdentity::Stage(SourceStage::CacheWrite),
+            "cache_write",
+        );
+
+        let mut summary = ObservabilityPollSummary::default();
+        recorder.finish(&mut summary);
+        assert_eq!(
+            summary.source_outcomes(),
+            vec![
+                ("vmalert", "ok"),
+                ("vmalert", "failed"),
+                ("infrastructure", "ok")
+            ]
+        );
+        for (source_type, _) in summary.source_outcomes() {
+            assert!(!source_type.contains("query_source"));
+            assert!(!source_type.contains(':'));
+        }
+    }
+
+    #[test]
+    fn source_identity_keys_are_bounded_and_never_contain_urls() {
+        let source = SourceIdentity::DefaultQuerySource("vmalert".to_string());
+        assert_eq!(source.source_key(), "default_query_source:vmalert");
+        assert_eq!(
+            SourceIdentity::Stage(SourceStage::CacheWrite).source_key(),
+            "stage:cache_write"
+        );
+        assert_eq!(
+            SourceIdentity::QuerySource(Uuid::from_u128(5)).source_key(),
+            format!("query_source:{}", Uuid::from_u128(5))
+        );
+        for key in [
+            source.source_key(),
+            SourceIdentity::Stage(SourceStage::CacheWrite).source_key(),
+            SourceIdentity::QuerySource(Uuid::from_u128(5)).source_key(),
+        ] {
+            assert!(!key.contains("http"));
+            assert!(!key.contains("://"));
+            assert!(!key.contains('@'));
+        }
+    }
 
     #[test]
     fn zabbix_problem_identity_is_single_trigger_host_and_unambiguous_owner() {
@@ -1889,6 +3053,7 @@ mod tests {
         let mut host = zabbix_test_host();
         host.host_name = "42".into();
         let scoped = ScopedAlertSource {
+            identity: SourceIdentity::AlertSource(Uuid::from_u128(9)),
             source: host.monitoring.query_sources[0].clone(),
             host_ids: vec![host.host_id],
         };
@@ -1963,6 +3128,7 @@ mod tests {
             },
         );
         let scoped = ScopedAlertSource {
+            identity: SourceIdentity::AlertSource(Uuid::from_u128(9)),
             source: hosts[0].monitoring.query_sources[0].clone(),
             host_ids: hosts.iter().map(|host| host.host_id).collect(),
         };
@@ -1992,6 +3158,7 @@ mod tests {
         missing.host_id = Uuid::from_u128(2);
         let hosts = vec![configured.clone(), missing.clone()];
         let scoped = ScopedAlertSource {
+            identity: SourceIdentity::AlertSource(Uuid::from_u128(9)),
             source: configured.monitoring.query_sources[0].clone(),
             host_ids: vec![configured.host_id, missing.host_id],
         };
@@ -2426,6 +3593,7 @@ mod tests {
             },
             source: None,
             source_identity: "global-prometheus".to_string(),
+            identity: SourceIdentity::DefaultQuerySource("prometheus".to_string()),
             host_ids: vec![host_id],
         };
 
@@ -2488,7 +3656,34 @@ mod tests {
     }
 
     #[test]
-    fn correlated_metric_uses_the_first_matching_list_descriptor() {
+    fn empty_vector_clears_availability_but_not_unrelated_list_metrics() {
+        let mut status = list_descriptor("agent_ok", "prometheus", true);
+        status.semantic = Some("availability".into());
+        let host = host_with(vec![
+            status,
+            list_descriptor("agent_ok", "prometheus", true),
+        ]);
+        let mut per_host = HashMap::new();
+        cache_correlated_metrics(
+            &DistinctListQuery {
+                source_type: "prometheus".into(),
+                query_type: "promql".into(),
+                value_type: None,
+                query: "agent_ok".into(),
+                native_ping_max_age_seconds: None,
+            },
+            HashMap::new(),
+            &HashMap::from([("missing".into(), host.host_id)]),
+            &HashMap::from([(host.host_id, &host)]),
+            TickWindow::default(),
+            &mut per_host,
+        );
+        assert_eq!(per_host[&host.host_id].len(), 1);
+        assert!(per_host[&host.host_id][&0].value.is_null());
+    }
+
+    #[test]
+    fn correlated_metric_ignores_hidden_descriptors() {
         let host_id = Uuid::from_u128(1);
         let mut hidden = list_descriptor("up", "prometheus", false);
         hidden.label = Some("not selected".to_string());
@@ -3324,6 +4519,7 @@ mod tests {
         let assignments = vec![
             AlertSourceAssignment {
                 id: Uuid::from_u128(10),
+                alert_source_id: Uuid::from_u128(100),
                 source: global_source,
                 scope_type: "global".to_string(),
                 scope_id: None,
@@ -3331,6 +4527,7 @@ mod tests {
             },
             AlertSourceAssignment {
                 id: Uuid::from_u128(20),
+                alert_source_id: Uuid::from_u128(200),
                 source: site_source,
                 scope_type: "site".to_string(),
                 scope_id: Some(site_id),
@@ -3372,6 +4569,7 @@ mod tests {
             .map(|host| (host.host_id, host))
             .collect::<HashMap<_, _>>();
         let scoped = ScopedAlertSource {
+            identity: SourceIdentity::AlertSource(Uuid::from_u128(9)),
             source: MonitoringQuerySourceConfig::default(),
             host_ids: vec![scoped_host_id],
         };

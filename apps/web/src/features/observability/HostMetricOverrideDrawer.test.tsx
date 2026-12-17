@@ -167,7 +167,7 @@ describe("HostMetricOverrideDrawer", () => {
     fireEvent.click(screen.getByRole("button", { name: /^cancel$/i }));
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
     expect(onOpenChange).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /^discard$/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 

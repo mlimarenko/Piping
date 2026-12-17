@@ -3,24 +3,19 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { Braces } from "lucide-react";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
-import FieldLabel from "@/shared/ui-shared/FieldLabel";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
+import { INPUT_ACTION, INPUT_ACTION_SPACE } from "@/shared/ui-primitives/controlSize";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSection from "@/shared/ui-shared/FormSection";
 import SecretField from "@/shared/ui-shared/SecretField";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
-import FormSelect, { type FormSelectOption } from "@/shared/ui-shared/FormSelect";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import ColorField from "@/shared/forms/ColorField";
+import { useVideoFamilyOptions } from "@/features/connections/videoFamily";
 import JumpChainField from "./JumpChainField";
 import SshOptionsField from "./SshOptionsField";
 import {
@@ -134,7 +129,7 @@ function VariableField({
     <div className="relative">
       <Input
         id={id}
-        className="w-full pr-8 text-sm"
+        className={`w-full text-sm ${INPUT_ACTION_SPACE}`}
         aria-label={label}
         value={text}
         placeholder={placeholder}
@@ -142,28 +137,30 @@ function VariableField({
       />
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="icon-sm"
             aria-label={t("connectionConfig.fields.insertVariable")}
-            className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center justify-center text-muted-foreground/50 hover:text-foreground transition-colors rounded outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className={INPUT_ACTION}
           >
-            <Braces className="h-3.5 w-3.5" />
-          </button>
+            <Braces />
+          </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent
           align="end"
-          className="min-w-[220px] max-h-[320px] overflow-y-auto"
+          className="min-w-[220px] max-w-[calc(100vw-16px)] max-h-[min(320px,var(--radix-dropdown-menu-content-available-height))] overflow-y-auto"
         >
           {groups.map((group, groupIndex) => (
             <div key={group.titleKey}>
               {groupIndex > 0 && <DropdownMenuSeparator />}
-              <DropdownMenuLabel className="text-xs uppercase tracking-wider text-muted-foreground/70">
+              <DropdownMenuLabel className="text-xs text-muted-foreground">
                 {t(`connectionConfig.fields.${group.titleKey}`)}
               </DropdownMenuLabel>
               {group.entries.map((entry) => (
                 <DropdownMenuItem
                   key={entry.token}
-                  className="text-[11px] font-mono"
+                  className="font-mono text-sm [overflow-wrap:anywhere]"
                   onSelect={() => onChange(`${text}${entry.token}`)}
                 >
                   {entry.label}
@@ -265,11 +262,9 @@ const RecordForm = ({
 }) => {
   const { t } = useTranslation();
   const { protocol, params } = draft;
-  const enabledId = useId();
   const baseId = useId();
   const hostId = useId();
   const uriId = useId();
-  const losslessId = useId();
 
   // Reveal resolved secret-ref values for the record being edited. Disabled on
   // create (no id) — the form's local literals are authoritative there.
@@ -361,13 +356,7 @@ const RecordForm = ({
   const isApp = protocol === "app";
   const isCctv = protocol === "cctv";
 
-  // Canonical DeviceFamily wire values (apps/api device_management domain).
-  const videoFamilyOptions: FormSelectOption[] = [
-    { value: "dvrip_sofia", label: t("connectionConfig.fields.familyDvripSofia", "DVRIP / Sofia (XMeye)") },
-    { value: "dahua", label: t("connectionConfig.fields.familyDahua", "Dahua") },
-    { value: "hikvision", label: t("connectionConfig.fields.familyHikvision", "Hikvision") },
-    { value: "onvif", label: t("connectionConfig.fields.familyOnvif", "ONVIF") },
-  ];
+  const videoFamilyOptions = useVideoFamilyOptions();
 
   // Shared password field — identical for the video and generic (ssh/rdp/vnc)
   // branches, which never render together, so one definition serves both.
@@ -408,7 +397,7 @@ const RecordForm = ({
           onChange={(value) => onChange({ ...draft, description: value })}
           placeholder={t("connectionConfig.descriptionPlaceholder")}
         />
-        <div className="flex items-center gap-3"><Switch id={enabledId} checked={draft.enabled} onCheckedChange={enabled => onChange({ ...draft, enabled })} /><FieldLabel htmlFor={enabledId}>{t("connectionConfig.available")}</FieldLabel></div>
+        <SwitchRow label={t("connectionConfig.available")} checked={draft.enabled} onCheckedChange={enabled => onChange({ ...draft, enabled })} />
         <details open={Boolean(draft.baseRecordId)} className="border-t border-border pt-4">
           <summary className="text-sm font-medium">{t("connectionConfig.inheritance")}</summary>
           <FormField
@@ -424,7 +413,6 @@ const RecordForm = ({
               onValueChange={(value) =>
                 onChange({ ...draft, baseRecordId: value === "__none__" ? "" : value })
               }
-              triggerClassName="h-9 text-sm"
               placeholder={t("connectionConfig.fields.baseRecordNone")}
               items={[
                 { id: "__none__", label: t("connectionConfig.fields.baseRecordNone") },
@@ -485,7 +473,6 @@ const RecordForm = ({
                 setParams({ ...params, family: value || undefined })
               }
               options={videoFamilyOptions}
-              triggerClassName="h-9 text-sm"
               placeholder={t("connectionConfig.fields.familyPlaceholder", "Select family")}
               aria-label={t("connectionConfig.fields.family", "Family")}
             />
@@ -606,20 +593,13 @@ const RecordForm = ({
               onChange={(value) => setOption("color_depth", numOrUndef(value))}
               placeholder={protocol === "vnc" ? "24" : "32"}
             />
-            <div className="flex items-start gap-3 sm:col-span-2 lg:col-span-3">
-              <Switch
-                id={losslessId}
+            <div className="sm:col-span-2 lg:col-span-3">
+              <SwitchRow
+                label={t("connectionConfig.fields.lossless")}
+                description={t("connectionConfig.fields.losslessHint")}
                 checked={params.options?.force_lossless ?? false}
                 onCheckedChange={(checked) => setOption("force_lossless", checked || undefined)}
               />
-              <div className="min-w-0">
-                <FieldLabel htmlFor={losslessId}>
-                  {t("connectionConfig.fields.lossless")}
-                </FieldLabel>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {t("connectionConfig.fields.losslessHint")}
-                </p>
-              </div>
             </div>
           </FormGrid>
         )}

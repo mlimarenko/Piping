@@ -4,6 +4,7 @@ import {
   defaultHiddenColumnsFor,
   normalizeTableColumnVisibility,
   type TableColumnVisibilityValue,
+  type TableColumnVisibilityEntry,
 } from "@/shared/settings/registry";
 
 const SETTING_KEY = "table.column_visibility";
@@ -11,7 +12,10 @@ const DEBOUNCE_MS = 500;
 
 export interface UseTableColumnVisibilityResult {
   hiddenColumns: Set<string>;
+  hasOverride: boolean;
   setHidden: (next: Set<string>) => void;
+  layout?: TableColumnVisibilityEntry;
+  setLayout?: (patch: Partial<Omit<TableColumnVisibilityEntry, "hidden">>) => void;
   reset: () => void;
   source: ReturnType<typeof useSetting<TableColumnVisibilityValue>>["source"];
 }
@@ -57,10 +61,25 @@ export function useTableColumnVisibility(tableId: string): UseTableColumnVisibil
       // Column visibility round-trips through the shared settings store, which
       // applies the change optimistically, restores it on failure and never
       // rejects: the table keeps rendering the effective value either way.
-      void setValue((prev) => ({ ...prev, [tableId]: { hidden: Array.from(next) } }));
+      void setValue((prev) => ({
+        ...prev,
+        [tableId]: { ...prev[tableId], hidden: Array.from(next) },
+      }));
     },
     [enabled, setValue, tableId],
   );
+
+  const setLayout = useCallback((patch: Partial<Omit<TableColumnVisibilityEntry, "hidden">>) => {
+    if (!enabled) return;
+    void setValue((prev) => ({
+      ...prev,
+      [tableId]: {
+        hidden: prev[tableId]?.hidden ?? Array.from(defaultHiddenColumnsFor(tableId)),
+        ...prev[tableId],
+        ...patch,
+      },
+    }));
+  }, [enabled, setValue, tableId]);
 
   const reset = useCallback(() => {
     if (!enabled) return;
@@ -76,5 +95,5 @@ export function useTableColumnVisibility(tableId: string): UseTableColumnVisibil
     }
   }, [enabled, resetValue, setValue, tableId, value]);
 
-  return { hiddenColumns, setHidden, reset, source: setting.source };
+  return { hiddenColumns, layout: value[tableId], setLayout, hasOverride: enabled && tableId in value, setHidden, reset, source: setting.source };
 }

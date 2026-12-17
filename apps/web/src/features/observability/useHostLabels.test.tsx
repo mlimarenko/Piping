@@ -51,6 +51,30 @@ afterEach(() => {
 });
 
 describe("useHostLabels request budget", () => {
+  it("keeps overlapping statuses while the inspector splits the batch, then accepts missing data", async () => {
+    let finish!: (value: ReturnType<typeof response>) => void;
+    vi.mocked(getHostLabels).mockImplementation(ids => ids.length === 2
+      ? Promise.resolve(response(ids))
+      : new Promise(resolve => {
+          if (ids[0] === "a") finish = resolve;
+          else resolve(response(ids));
+        }));
+    const { result, rerender } = renderHook(
+      ({ inspectedHostId }: { inspectedHostId?: string }) =>
+        useHostLabels(["a", "b"], { retainPrevious: false, inspectedHostId }),
+      { wrapper: Wrapper, initialProps: {} },
+    );
+    await waitFor(() => expect(result.current.byHost.size).toBe(2));
+    const prior = result.current.byHost.get("a");
+    rerender({ inspectedHostId: "b" });
+    await waitFor(() => expect(getHostLabels).toHaveBeenCalledTimes(3));
+    expect(result.current.isLoading).toBe(true);
+    expect(result.current.byHost.get("a")).toBe(prior);
+    act(() => finish(response([])));
+    await waitFor(() => expect(result.current.byHost.has("a")).toBe(false));
+    expect(result.current.byHost.has("b")).toBe(true);
+  });
+
   it("keeps the inspected host and a stable snapshot while the next rendered window is pending", async () => {
     let resolveWindow!: (value: ReturnType<typeof response>) => void;
     vi.mocked(getHostLabels).mockImplementation((ids) => ids.includes("next")

@@ -590,12 +590,12 @@ impl SqlxIpAddressRepository {
         }
         if let Some(device_id) = filter.device_id {
             where_state.and(builder);
-            builder.push("iface.device_id = ");
+            builder.push("ip.assigned_object_type_id = (SELECT id FROM inventory_content_type WHERE app_label = 'dcim' AND model = 'interface') AND iface.device_id = ");
             builder.push_bind(device_id);
         }
         if let Some(virtual_machine_id) = filter.virtual_machine_id {
             where_state.and(builder);
-            builder.push("viface.virtual_machine_id = ");
+            builder.push("ip.assigned_object_type_id = (SELECT id FROM inventory_content_type WHERE app_label = 'virtualization' AND model = 'vminterface') AND viface.virtual_machine_id = ");
             builder.push_bind(virtual_machine_id);
         }
         push_string_in(builder, &mut where_state, "ip.status", &filter.status);
@@ -942,6 +942,24 @@ impl IpAddressRepository for SqlxIpAddressRepository {
             .address
             .clone()
             .unwrap_or_else(|| preimage.address.clone());
+        if effective_address.contains(':') != preimage.address.contains(':') {
+            // Host primary fields reference the IP row, not a copy of its address.
+            let is_primary: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM dcim_device \
+                 WHERE primary_ip4_id = $1 OR primary_ip6_id = $1) \
+                 OR EXISTS (SELECT 1 FROM virtualization_virtualmachine \
+                 WHERE primary_ip4_id = $1 OR primary_ip6_id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(crate::errors::classify_sqlx_error_owned)?;
+            if is_primary {
+                return Err(AppError::Conflict(
+                    "Remove the primary IP assignment before changing the address family".into(),
+                ));
+            }
+        }
         let effective_dns = changes
             .dns_name
             .clone()

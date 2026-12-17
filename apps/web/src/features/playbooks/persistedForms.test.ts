@@ -22,6 +22,14 @@ describe("persisted job and schedule forms", () => {
     expect(updateScheduleRequest(form)).not.toHaveProperty("template_id");
     expect(updateScheduleRequest(form)).not.toHaveProperty("service_principal_id");
   });
+  it("persists the explicit site runner and clears it only when asked", () => {
+    const runner = { runner_id: "00000000-0000-4000-8000-000000000042", generation: 4 };
+    const form = { ...scheduleForm(schedule), outboundRunner: runner };
+    expect(scheduleRequest(form).outbound_runner).toEqual(runner);
+    expect(updateScheduleRequest(form).outbound_runner).toEqual(runner);
+    expect(updateScheduleRequest({ ...form, outboundRunner: null }).outbound_runner).toBeNull();
+    expect(scheduleForm({ ...schedule, outbound_runner: runner }).outboundRunner).toEqual(runner);
+  });
   it("round-trips fixed resolved identities and rejects incomplete targets", () => {
     const fixed: PlaybookSchedule = { ...schedule, targets: { kind: "fixed", targets: [{ hostname: "node", target_id: "11111111-1111-4111-8111-111111111111", source_id: "22222222-2222-4222-8222-222222222222" }] } };
     expect(scheduleRequest(scheduleForm(fixed)).targets).toEqual(fixed.targets);
@@ -32,9 +40,10 @@ describe("persisted job and schedule forms", () => {
     const source = "22222222-2222-4222-8222-222222222222";
     const item = { name: "node", target_id: target, source_id: source, target_kind: "connection_target", source_kind: "device", address_bound: true };
     const preview: PlaybookTargetSetPreview = { items: [item], total: 1, limit: 1000, truncated: false, target_set: { id: "set", name: "Set", mode: "static", entity_kind: "connection_target", selector: {}, created_at: "", updated_at: "" } };
-    expect(fixedTargetsFromPreview(preview)).toEqual([{ hostname: "node", target_id: target, source_id: source }]);
-    expect(() => fixedTargetsFromPreview({ ...preview, truncated: true })).toThrow();
-    expect(() => fixedTargetsFromPreview({ ...preview, items: [] })).toThrow();
-    expect(() => fixedTargetsFromPreview({ ...preview, items: [{ ...item, name: "" }] })).toThrow();
+    expect(fixedTargetsFromPreview(preview, "set")).toEqual([{ hostname: "node", target_id: target, source_id: source }]);
+    expect(() => fixedTargetsFromPreview(preview, "different")).toThrow();
+    expect(() => fixedTargetsFromPreview({ ...preview, truncated: true }, "set")).toThrow();
+    expect(() => fixedTargetsFromPreview({ ...preview, items: [] }, "set")).toThrow();
+    expect(() => fixedTargetsFromPreview({ ...preview, items: [{ ...item, name: "" }] }, "set")).toThrow();
   });
 });

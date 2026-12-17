@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
@@ -57,28 +57,6 @@ function TextField({
           disabled={disabled}
           onChange={(event) => onChange(event.target.value)}
         />
-      </FormFieldControl>
-    </FormField>
-  );
-}
-
-function SwitchField({
-  id,
-  label,
-  checked,
-  onChange,
-  disabled,
-}: {
-  id: string;
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <FormField htmlFor={id} label={label}>
-      <FormFieldControl>
-        <Switch id={id} checked={checked} disabled={disabled} onCheckedChange={onChange} />
       </FormFieldControl>
     </FormField>
   );
@@ -256,13 +234,10 @@ export function PolicyEditor({
           onChange={setName}
           disabled={disabled}
         />
-        <SwitchField
-          id="provisioning-policy-enabled"
-          label={t("observability.provisioning.enabled")}
-          checked={enabled}
-          onChange={setEnabled}
-          disabled={disabled}
-        />
+        <FormField>
+          <SwitchRow label={t("observability.provisioning.enabled")} checked={enabled}
+            onCheckedChange={setEnabled} disabled={disabled} />
+        </FormField>
       </FormGrid>
       <ScopeFields<ProvisioningScopeType>
         scopeType={scope}
@@ -368,13 +343,10 @@ export function PolicyEditor({
               ]}
               disabled={disabled}
             />
-            <SwitchField
-              id={`provisioning-interface-${index}-use-ip`}
-              label={t("observability.provisioning.useIp")}
-              checked={item.use_ip ?? true}
-              onChange={(value) => updateInterface(index, { use_ip: value })}
-              disabled={disabled}
-            />
+            <FormField>
+              <SwitchRow label={t("observability.provisioning.useIp")} checked={item.use_ip ?? true}
+                onCheckedChange={(value) => updateInterface(index, { use_ip: value })} disabled={disabled} />
+            </FormField>
             <TextField
               id={`provisioning-interface-${index}-ip`}
               label={t("observability.provisioning.ip")}

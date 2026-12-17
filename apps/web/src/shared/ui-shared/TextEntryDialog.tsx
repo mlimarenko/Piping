@@ -2,14 +2,8 @@ import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 
 export interface TextEntryDialogProps {

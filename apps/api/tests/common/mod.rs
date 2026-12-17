@@ -390,7 +390,8 @@ pub(crate) async fn build_test_app_state_with(
     let settings = Arc::new(settings);
     settings.validate_for_mode(settings.run_mode)?;
     let db_pool = build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&db_pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&db_pool)
+        .await?;
     reset_test_runtime_state(&db_pool).await?;
     let password_pepper = settings.auth.password_pepper.as_str();
     ensure_test_admin(&db_pool, password_pepper).await?;
@@ -553,6 +554,17 @@ pub(crate) async fn request_with_auth(
     Ok((status, body_bytes.to_vec()))
 }
 
+/// Inventory triggers capture fixture writes with the same native origin as an operator write.
+pub(crate) async fn begin_native_fixture(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL piping.inventory_origin='native'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Seed the FK chain a `dcim_device` requires (site, role, manufacturer, device
 /// type) plus the device row itself; return the device id and its generated name.
 ///
@@ -574,13 +586,7 @@ pub(crate) async fn seed_device(
     let device_id = Uuid::now_v7();
     let device_name = format!("{prefix}-device-{suffix}");
 
-    // Inventory triggers require explicit mutation provenance; the seeders are a
-    // synthetic native fixture, so they establish the native origin for the one
-    // transaction that writes the rows.
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET LOCAL piping.inventory_origin='native'")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = begin_native_fixture(pool).await?;
 
     sqlx::query(
         r#"

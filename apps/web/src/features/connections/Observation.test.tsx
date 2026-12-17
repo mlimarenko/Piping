@@ -45,15 +45,18 @@ describe("session observation", () => {
     expect(trigger).toHaveFocus();
   });
 
-  it("opens details with the table keyboard action and restores row focus", async () => {
+  it("opens details from the row and restores its only disclosure button", async () => {
     mocks.listActiveSessions.mockResolvedValue({items: [baseSession], total: 1});
     show();
-    const row = (await screen.findByRole("button", {name: "Target"})).closest("tr")!;
-    row.focus();
-    fireEvent.keyDown(row, {key: "Enter"});
+    const trigger = await screen.findByRole("button", {name: "Target"});
+    const row = screen.getByRole("row", { name: /Target/ });
+    expect(row).not.toHaveAttribute("tabindex");
+    fireEvent.click(row);
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByRole("heading", {name: "Session"})).toHaveFocus();
     fireEvent.click(screen.getByRole("button", {name: "Close details"}));
-    expect(row).toHaveFocus();
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
   });
 
   it("opens a capability-approved read-only viewer and closes without lifecycle calls", async () => {

@@ -11,10 +11,13 @@ import {
   sanitizeDataTableSortState,
   updateDataTableColumnFilters,
 } from "@/shared/ui-shared/tableState";
-import EmptyState from "@/shared/ui-shared/EmptyState";
+import CatalogEmptyState from "@/shared/ui-shared/CatalogEmptyState";
+import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import type { EntityOption } from "@/shared/ui-shared/EntitySelect";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
@@ -97,7 +100,6 @@ type FilterChip = {
   onClear: () => void;
 };
 
-const FILTER_CONTROL_CLASS = "h-9 text-sm";
 const LIFECYCLE_STATES: Record<string, string[]> = {
   session: ["pending", "active", "disconnected", "terminated", "failed"],
   transport: ["connected", "disconnected", "detached", "failed"],
@@ -258,6 +260,7 @@ const AuditLog = () => {
   const targetTypeForPicker = targetTypes.length === 1 ? targetTypes[0] : undefined;
 
   const targetIds = useMemo(() => targetFilters.map((option) => option.id), [targetFilters]);
+  const appliedCorrelation = correlation && UUID_PATTERN.test(correlation.value) ? correlation : null;
 
   const auditFilters = useMemo(() => ({
     query: debouncedSearch.trim() || undefined,
@@ -265,10 +268,10 @@ const AuditLog = () => {
     targetIds,
     stateDomain: stateDomain || undefined,
     stateValue: stateValue.trim() || undefined,
-    ...(correlation && UUID_PATTERN.test(correlation.value) ? { [correlation.key]: correlation.value } : {}),
+    ...(appliedCorrelation ? { [appliedCorrelation.key]: appliedCorrelation.value } : {}),
     from: toIsoDateTime(from),
     to: toIsoDateTime(to),
-  }), [channels, correlation, debouncedSearch, from, stateDomain, stateValue, targetIds, to]);
+  }), [appliedCorrelation, channels, debouncedSearch, from, stateDomain, stateValue, targetIds, to]);
 
   // Empty arrays must NOT count as active (Boolean([]) is true); check length
   // for the array dims and Boolean for the scalars explicitly.
@@ -280,27 +283,20 @@ const AuditLog = () => {
     targetIds.length > 0 ||
     results.length > 0 ||
     Boolean(auditFilters.query) ||
-    Boolean(stateDomain || stateValue || correlation) ||
+    Boolean(stateDomain || stateValue || appliedCorrelation) ||
     Boolean(from) ||
     Boolean(to);
+  const canReset = hasActiveFilters || Boolean(correlation || search);
   const advancedFilterCount = [
     Boolean(stateDomain || stateValue),
-    Boolean(correlation),
+    Boolean(appliedCorrelation),
   ].filter(Boolean).length;
 
   const activeFilterChips = useMemo<FilterChip[]>(() => {
     const chips: FilterChip[] = [];
-    if (correlation) chips.push({ key: "correlation", label: `${t(`auditLog.correlation.${correlation.key}`)}: ${correlation.value}`, onClear: () => { setCorrelation(null); setPage(0); } });
+    if (appliedCorrelation) chips.push({ key: "correlation", label: `${t(`auditLog.correlation.${appliedCorrelation.key}`)}: ${appliedCorrelation.value}`, onClear: () => { setCorrelation(null); setPage(0); } });
     if (stateDomain || stateValue) chips.push({ key: "state", label: `${t("auditLog.lifecycleState")}: ${stateValue ? lifecycleLabel(t, { domain: stateDomain, value: stateValue }) : t(`auditLog.stateDomains.${stateDomain}`)}`, onClear: () => { setStateDomain(""); setStateValue(""); setPage(0); } });
-    const trimmedSearch = search.trim();
-    if (trimmedSearch) {
-      chips.push({
-        key: "query",
-        label: `${t("auditLog.queryFilter")}: ${trimmedSearch}`,
-        onClear: () => { setSearch(""); setPage(0); },
-      });
-    }
-    if (channels.length > 0) {
+    if (channels.length > 1) {
       const labels = channels.map((value) => actorKindLabel(t, value)).join(", ");
       chips.push({
         key: "channel",
@@ -375,7 +371,7 @@ const AuditLog = () => {
       });
     }
     return chips;
-  }, [actorIds, actorSelection, channels, correlation, eventTypes, from, i18n, results, search, stateDomain, stateValue, t, targetFilters, targetTypes, to]);
+  }, [actorIds, actorSelection, appliedCorrelation, channels, eventTypes, from, i18n, results, stateDomain, stateValue, t, targetFilters, targetTypes, to]);
 
   // Column key -> backend sort key happens only here, at query-build time;
   // `sortState.key` stays the column key so the table's sort indicator matches.
@@ -450,6 +446,7 @@ const AuditLog = () => {
   };
 
   const resetFilters = () => {
+    primarySearchInput.current?.focus();
     setSearch("");
     setActorSelection(null);
     setTargetFilters([]);
@@ -636,7 +633,7 @@ const AuditLog = () => {
         title={t("auditLog.title")}
         icon={ScrollText}
         description={t("auditLog.description")}
-        badge={`${total} ${t("items")}`}
+        badge={auditQuery.isSuccess ? total : null}
       />
       <DataTable
         tableId="audit.log"
@@ -645,12 +642,14 @@ const AuditLog = () => {
         data={logs}
         getRowKey={r => r.id}
         loading={auditQuery.isPending}
-        error={auditQuery.isError ? t("auditLog.loadError") : undefined}
+        error={auditQuery.isError}
+        errorDescription={t("auditLog.loadError")}
         onRetry={() => auditQuery.refetch()}
         emptyState={
-          <EmptyState
-            icon={ScrollText}
-            title={t("auditLog.noEntries")}
+          <CatalogEmptyState
+            filtered={hasActiveFilters}
+            onReset={resetFilters}
+            emptyTitle={t("auditLog.noEntries")}
             description={t("auditLog.noEntriesDescription")}
           />
         }
@@ -667,9 +666,8 @@ const AuditLog = () => {
                 value={search}
                 onValueChange={(v) => { setSearch(v); setPage(0); }}
                 placeholder={t("auditLog.searchPlaceholder")}
-                className={cn(FILTER_CONTROL_CLASS, "pl-8")}
               />
-              <div className="min-w-[11rem] flex-1 basis-[12rem] lg:max-w-[15rem]">
+              <div className="min-w-0 flex-1 basis-[12rem] lg:max-w-[15rem]">
                 <MultiSelect
                   items={channelItems}
                   value={channels}
@@ -678,7 +676,6 @@ const AuditLog = () => {
                   searchPlaceholder={t("auditLog.channelSearchPlaceholder")}
                   emptyText={t("auditLog.lookupEmpty")}
                   aria-label={t("auditLog.channel")}
-                  triggerClassName={FILTER_CONTROL_CLASS}
                 />
               </div>
               <Hint content={t("auditLog.moreFilters")}><Button
@@ -700,11 +697,11 @@ const AuditLog = () => {
                   </span>
                 )}
               </Button></Hint>
-              <Hint content={t("auditLog.clearFilters")}><span className="inline-flex" tabIndex={hasActiveFilters ? -1 : 0}><Button
+              <Hint content={t("auditLog.clearFilters")}><span className="inline-flex" tabIndex={canReset ? -1 : 0}><Button
                 variant="ghost"
                 size="icon-sm"
                 className="shrink-0"
-                disabled={!hasActiveFilters}
+                disabled={!canReset}
                 aria-label={t("auditLog.clearFilters")}
                 onClick={resetFilters}
               >
@@ -717,35 +714,34 @@ const AuditLog = () => {
                 {t("auditLog.sessionLifecycle")}
               </Button>
             </div>
-             {showAdvancedFilters && (
-              <div className="grid w-full grid-cols-1 gap-3 rounded-md border border-border bg-card p-2 md:grid-cols-2 xl:grid-cols-4">
-                <label className="grid gap-1 text-xs">{t("auditLog.stateDomain")}
-                  <select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={stateDomain} onChange={e => { setStateDomain(e.target.value); setStateValue(""); setPage(0); }}>
-                    <option value="">{t("auditLog.anyStateDomain")}</option>
-                    {["session", "transport", "automation"].map(value => <option key={value} value={value}>{t(`auditLog.stateDomains.${value}`)}</option>)}
-                  </select>
-                </label>
-                <label className="grid gap-1 text-xs">{t("auditLog.stateValue")}
-                  <select className="h-9 rounded-md border border-input bg-background px-2 text-sm" value={stateValue} disabled={!stateDomain} onChange={e => { setStateValue(e.target.value); setPage(0); }}>
-                    <option value="">{t("auditLog.anyStateValue")}</option>
-                    {(LIFECYCLE_STATES[stateDomain] ?? []).map(value => <option key={value} value={value}>{t(`auditLog.states.${value}`)}</option>)}
-                  </select>
-                </label>
+            {showAdvancedFilters && (
+              <FormGrid className="w-full grid-cols-1 gap-3 py-2 md:grid-cols-2 xl:grid-cols-3">
+                <FormSelect label={t("auditLog.stateDomain")} value={stateDomain}
+                  onValueChange={value => { setStateDomain(value); setStateValue(""); setPage(0); }}
+                  options={[{ value: "", label: t("auditLog.anyStateDomain") },
+                    ...Object.keys(LIFECYCLE_STATES).map(value => ({ value, label: t(`auditLog.stateDomains.${value}`) }))]} />
+                <FormSelect label={t("auditLog.stateValue")} value={stateValue} disabled={!stateDomain}
+                  onValueChange={value => { setStateValue(value); setPage(0); }}
+                  options={[{ value: "", label: t("auditLog.anyStateValue") },
+                    ...(LIFECYCLE_STATES[stateDomain] ?? []).map(value => ({ value, label: t(`auditLog.states.${value}`) }))]} />
                 {(["requestId", "sessionId", "runId", "runGroupId"] as const).map(key => (
-                  <label key={key} className="grid gap-1 text-xs">{t(`auditLog.correlation.${key}`)}
-                    <Input aria-invalid={correlation?.key === key && !UUID_PATTERN.test(correlation.value)} value={correlation?.key === key ? correlation.value : ""} onChange={e => { setCorrelation(e.target.value ? { key, value: e.target.value.trim() } : null); setPage(0); }} />
-                    {correlation?.key === key && !UUID_PATTERN.test(correlation.value) && <span role="alert">{t("auditLog.invalidUuid")}</span>}
-                  </label>
+                  <FormField key={key} htmlFor={`audit-${key}`} label={t(`auditLog.correlation.${key}`)}
+                    error={correlation?.key === key && !appliedCorrelation ? t("auditLog.invalidUuid") : undefined}>
+                    <FormFieldControl>
+                      <Input id={`audit-${key}`} value={correlation?.key === key ? correlation.value : ""}
+                        onChange={e => { setCorrelation(e.target.value ? { key, value: e.target.value.trim() } : null); setPage(0); }} />
+                    </FormFieldControl>
+                  </FormField>
                 ))}
-              </div>
+              </FormGrid>
             )}
             {activeFilterChips.length > 0 && (
               <div className="flex w-full flex-wrap items-center gap-1.5">
                 {activeFilterChips.map((chip) => (
                   <Hint key={chip.key} content={chip.detail ?? chip.label}><button
                     type="button"
-                    onClick={chip.onClear}
-                    className="inline-flex h-6 max-w-[18rem] items-center gap-1 rounded-md border border-input/30 bg-muted px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                    onClick={() => { primarySearchInput.current?.focus(); chip.onClear(); }}
+                    className="inline-flex min-h-6 max-w-[min(100%,18rem)] items-center gap-1 rounded-md bg-muted px-2 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground max-md:min-h-[44px] pointer-coarse:min-h-[44px]"
                     aria-label={chip.label}
                   >
                     <span className="truncate">{chip.label}</span>

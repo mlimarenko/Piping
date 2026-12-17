@@ -1,5 +1,6 @@
 //! Inventory caching and persistence infrastructure modules with their public re-exports.
 pub mod caching;
+pub mod migrations;
 pub mod persistence;
 
 pub use caching::HostConfigCache;

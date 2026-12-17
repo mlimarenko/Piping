@@ -23,6 +23,7 @@ use crate::api::rest::request_context::{build_request_context, project_inventory
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, Facet, ResourceType};
 use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::ipam_service::PrimaryIpUpdate;
 use piping_inventory_domain::inventory::domain::VirtualMachine;
 use piping_inventory_domain::inventory::infrastructure::persistence::{
     VIRTUAL_MACHINE_COLUMNS, VirtualMachineFilter, VirtualMachineTypeRepository, parse_csv_strings,
@@ -33,12 +34,13 @@ use piping_inventory_domain::shared::request_context::RequestContext;
 use super::super::list_fields::prepare_inventory_ordering;
 use super::super::mutation_access::MutationAccess;
 use super::super::{
-    BulkCreateRequest, BulkCreateResponse, InventoryListEnvelope, RenderedConfigContextResponse,
-    VirtualMachineListRowResponse, VirtualMachinePayload, VirtualMachineResponse,
-    bump_host_config_cache_generation, custom_field_instance_context,
-    map_rendered_config_context_response, map_virtual_machine_response, masked_custom_fields,
-    normalize_optional_string, parse_optional_uuid, parse_required_string, parse_uuid,
-    push_bulk_error, push_primary_ip_ids, require_bulk_items, resolve_primary_ip,
+    BulkCreateRequest, BulkCreateResponse, HostCommentsAppendPayload, HostCommentsResponse,
+    InventoryListEnvelope, RenderedConfigContextResponse, VirtualMachineListRowResponse,
+    VirtualMachinePayload, VirtualMachineResponse, bump_host_config_cache_generation,
+    custom_field_instance_context, map_rendered_config_context_response,
+    map_virtual_machine_response, masked_custom_fields, normalize_optional_string,
+    parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, push_primary_ip_ids,
+    require_bulk_items, resolve_primary_ip, retain_visible_primary_ip_ids,
     validate_subject_custom_fields,
 };
 use crate::api::rest::routes::custom_fields::CONTENT_TYPE_VIRTUAL_MACHINE;
@@ -380,6 +382,11 @@ pub async fn get_virtual_machine(
                 Err(error) => return handle_app_error(error),
             };
             let mut response = map_virtual_machine_response(vm, primary_ip, custom_fields);
+            retain_visible_primary_ip_ids(
+                &mut response.primary_ip4_id,
+                &mut response.primary_ip6_id,
+                &ip_map,
+            );
             response.collected_host_fields = Some(fields);
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -512,7 +519,10 @@ pub async fn create_virtual_machine(
     )
     .await
     {
-        Ok(response) => (StatusCode::CREATED, Json(response)).into_response(),
+        Ok(response) => {
+            bump_host_config_cache_generation(&state).await;
+            (StatusCode::CREATED, Json(response)).into_response()
+        }
         Err(error) => handle_app_error(error),
     }
 }
@@ -533,7 +543,14 @@ async fn create_virtual_machine_record(
     let virtual_machine_type_id = payload.virtual_machine_type_id.flatten();
     let mut vcpus = payload.vcpus.flatten();
     let mut memory = payload.memory.flatten();
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
+    if payload.primary_ip4_id.is_some_and(|value| value.is_some())
+        || payload.primary_ip6_id.is_some_and(|value| value.is_some())
+    {
+        return Err(AppError::Validation(
+            "primary_ip4_id and primary_ip6_id are accepted only on update".into(),
+        ));
+    }
+    let primary_ip_input = normalize_optional_string(payload.primary_ip.flatten());
     let vm_id = Uuid::now_v7();
     apply_virtual_machine_type_defaults(
         state,
@@ -578,8 +595,9 @@ async fn create_virtual_machine_record(
         disk: payload.disk,
         description: payload.description,
         comments: payload.comments,
+        tags: payload.tags.unwrap_or_default(),
         custom_fields: custom_field_data,
-        local_context_data: payload.local_context_data,
+        local_context_data: payload.local_context_data.flatten(),
         piping_synced_at: None,
         ..Default::default()
     };
@@ -589,7 +607,7 @@ async fn create_virtual_machine_record(
             .map(|outcome| outcome.secret_intents)
             .unwrap_or_default(),
     )?;
-    let primary_ip_id = state
+    let (vm, primary_ip_id) = state
         .repositories
         .virtual_machines
         .create_with_secret_intents(
@@ -600,16 +618,14 @@ async fn create_virtual_machine_record(
             authorize,
         )
         .await?;
-    let primary_ip = match primary_ip_id {
+    let ip_map = match primary_ip_id {
         Some(ip_id) => {
             super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
                 .await?
-                .get(&ip_id)
-                .cloned()
         }
-        None => None,
+        None => Default::default(),
     };
-    bump_host_config_cache_generation(state).await;
+    let primary_ip = primary_ip_id.and_then(|id| ip_map.get(&id).cloned());
     let raw_custom_fields = vm.custom_fields.clone().unwrap_or(serde_json::Value::Null);
     let custom_fields = Some(
         masked_custom_fields(
@@ -620,106 +636,19 @@ async fn create_virtual_machine_record(
         )
         .await?,
     );
-    Ok(map_virtual_machine_response(vm, primary_ip, custom_fields))
-}
-
-/// Validate, persist, secret-bind, and primary-IP-bind one bulk VM payload. Any
-/// failure (parse, custom-field validation, create, secret intent, or
-/// primary-IP bind) fails just this item.
-async fn create_virtual_machine_item(
-    state: &AppState,
-    payload: VirtualMachinePayload,
-    context: &RequestContext,
-    authorize: &mut MutationAccess<'_>,
-) -> Result<VirtualMachineResponse, AppError> {
-    let name = parse_required_string(&payload.name, "name")?;
-    let cluster_id = parse_optional_uuid(payload.cluster_id, "cluster_id")?;
-    let site_id = parse_optional_uuid(payload.site_id, "site_id")?;
-    let tenant_id = parse_optional_uuid(payload.tenant_id, "tenant_id")?;
-    let role_id = parse_optional_uuid(payload.role_id, "role_id")?;
-    let mut platform_id = parse_optional_uuid(payload.platform_id.flatten(), "platform_id")?;
-    let virtual_machine_type_id = payload.virtual_machine_type_id.flatten();
-    let mut vcpus = payload.vcpus.flatten();
-    let mut memory = payload.memory.flatten();
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
-    apply_virtual_machine_type_defaults(
-        state,
-        virtual_machine_type_id,
-        &mut platform_id,
-        &mut vcpus,
-        &mut memory,
-    )
-    .await?;
-    // Validate + split per item; an invalid bag fails just this item.
-    let custom_field_outcome = Some(
-        validate_subject_custom_fields(
-            state,
-            CONTENT_TYPE_VIRTUAL_MACHINE,
-            payload.custom_fields,
-            piping_inventory_domain::custom_fields::application::CustomFieldWriteContext {
-                applicability: custom_field_instance_context(state, site_id, role_id, None).await?,
-                require_complete: true,
-                ..Default::default()
-            },
-        )
-        .await?,
-    );
-    let custom_field_data = custom_field_outcome
-        .as_ref()
-        .map(|outcome| outcome.custom_field_data.clone());
-    let vm = VirtualMachine {
-        id: Uuid::now_v7(),
-        external_id: None,
-        name,
-        cluster_id,
-        site_id,
-        tenant_id,
-        role_id,
-        platform_id,
-        virtual_machine_type_id,
-        status: payload.status,
-        primary_ip4_id: None,
-        primary_ip6_id: None,
-        vcpus,
-        memory,
-        disk: payload.disk,
-        description: payload.description,
-        comments: payload.comments,
-        custom_fields: custom_field_data,
-        local_context_data: payload.local_context_data,
-        piping_synced_at: None,
-        ..Default::default()
-    };
-    let inputs = state.services.custom_field_values.prepare_secret_intents(
-        vm.id,
-        custom_field_outcome
-            .map(|outcome| outcome.secret_intents)
-            .unwrap_or_default(),
-    )?;
-    let primary_ip_id = state
+    let collected_host_fields = state
         .repositories
         .virtual_machines
-        .create_with_secret_intents(
-            &vm,
-            inputs,
-            primary_ip_input.as_deref(),
-            &state.services.ipam,
-            authorize,
-        )
+        .collected_host_fields(vm.id)
         .await?;
-    let primary_ip = match primary_ip_id {
-        Some(ip_id) => {
-            super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
-                .await?
-                .get(&ip_id)
-                .cloned()
-        }
-        None => None,
-    };
-    let raw = vm.custom_fields.clone().unwrap_or(serde_json::Value::Null);
-    let custom_fields =
-        Some(masked_custom_fields(state, CONTENT_TYPE_VIRTUAL_MACHINE, vm.id, &raw).await?);
-    Ok(map_virtual_machine_response(vm, primary_ip, custom_fields))
+    let mut response = map_virtual_machine_response(vm, primary_ip, custom_fields);
+    retain_visible_primary_ip_ids(
+        &mut response.primary_ip4_id,
+        &mut response.primary_ip6_id,
+        &ip_map,
+    );
+    response.collected_host_fields = Some(collected_host_fields);
+    Ok(response)
 }
 
 /// Bulk-create virtual machines.
@@ -763,7 +692,8 @@ pub async fn bulk_create_virtual_machines(
             push_bulk_error(&mut errors, index, error);
             continue;
         }
-        match create_virtual_machine_item(&state, payload, &request_context, &mut authorize).await {
+        match create_virtual_machine_record(&state, payload, &request_context, &mut authorize).await
+        {
             Ok(response) => created.push(response),
             Err(error) => push_bulk_error(&mut errors, index, error),
         }
@@ -824,6 +754,77 @@ pub async fn update_virtual_machine(
     }
 }
 
+/// Append one comment segment to a virtual machine.
+///
+/// Only the canonical `comments` text is written; primary IP links, tags,
+/// custom fields, local context and relations keep their stored values. The
+/// reply carries the full stored text, so the virtual machine must be visible to
+/// the caller and the caller must have both Inventory `Read` and `Update`.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/inventory/virtual_machines/{id}",
+    tag = "inventory",
+    params(
+        ("id" = String, Path, description = "Virtual machine id"),
+    ),
+    request_body = HostCommentsAppendPayload,
+    responses(
+        (status = 200, description = "Virtual machine comments appended", body = HostCommentsResponse),
+        (status = 404, description = "Virtual machine not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "4XX", description = "Virtual machine comment append request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "5XX", description = "Virtual machine comment append request failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn append_virtual_machine_comments(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    EnvelopeJson(payload): EnvelopeJson<HostCommentsAppendPayload>,
+) -> impl IntoResponse {
+    use piping_inventory_domain::inventory::domain::native::dataflow::{
+        DataflowEndpoint, EndpointType,
+    };
+
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let vm_id = match parse_uuid(&id, "virtual_machine_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .virtual_machines
+        .append_comments(
+            vm_id,
+            &payload.append_comments,
+            &mut MutationAccess::for_inventory_host(
+                &state,
+                &request_context,
+                DataflowEndpoint {
+                    object_type: EndpointType::VirtualMachine,
+                    object_id: vm_id,
+                },
+            ),
+        )
+        .await
+    {
+        Ok(Some(comments)) => {
+            bump_host_config_cache_generation(&state).await;
+            (
+                StatusCode::OK,
+                Json(HostCommentsResponse {
+                    id: vm_id,
+                    comments,
+                }),
+            )
+                .into_response()
+        }
+        Ok(None) => handle_app_error(AppError::NotFound("Virtual machine not found".to_string())),
+        Err(error) => handle_app_error(error),
+    }
+}
+
 /// Validate, persist, primary-IP-bind, and mask one VM update payload.
 async fn update_virtual_machine_record(
     state: &AppState,
@@ -839,7 +840,24 @@ async fn update_virtual_machine_record(
     let tenant_id = parse_optional_uuid(payload.tenant_id, "tenant_id")?;
     let role_id = parse_optional_uuid(payload.role_id, "role_id")?;
     let platform_input = payload.platform_id;
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
+    let primary_ip_address = payload.primary_ip.as_ref().map(|value| {
+        value.as_deref().and_then(|address| {
+            let trimmed = address.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+    });
+    if primary_ip_address.is_some()
+        && (payload.primary_ip4_id.is_some() || payload.primary_ip6_id.is_some())
+    {
+        return Err(AppError::Validation(
+            "supply either primary_ip or primary_ip4_id/primary_ip6_id, not both".into(),
+        ));
+    }
+    let primary_ip_update = PrimaryIpUpdate {
+        address: primary_ip_address,
+        primary_ip4_id: payload.primary_ip4_id,
+        primary_ip6_id: payload.primary_ip6_id,
+    };
     let (
         existing_custom_fields,
         existing_local_context_data,
@@ -847,6 +865,7 @@ async fn update_virtual_machine_record(
         existing_platform,
         existing_vcpus,
         existing_memory,
+        existing_tags,
     ) = match state
         .services
         .inventory_admin
@@ -860,6 +879,7 @@ async fn update_virtual_machine_record(
             existing.platform_id,
             existing.vcpus,
             existing.memory,
+            existing.tags,
         ),
         Ok(None) => {
             return Err(AppError::NotFound("Virtual machine not found".to_string()));
@@ -898,9 +918,17 @@ async fn update_virtual_machine_record(
     .await?;
     let custom_field_data = Some(custom_field_outcome.custom_field_data);
 
-    // An omitted `local_context_data` preserves the stored value; a present
-    // value replaces it wholesale (arbitrary JSON, no validation).
-    let local_context_data = payload.local_context_data.or(existing_local_context_data);
+    // An omitted `local_context_data` preserves the stored value; explicit
+    // null clears it; a present value replaces it wholesale (arbitrary JSON,
+    // no validation).
+    let local_context_data = match payload.local_context_data {
+        None => existing_local_context_data,
+        Some(value) => value,
+    };
+    // Omitted tags preserve stored memberships; `[]` clears explicitly. The
+    // repository writes the column only when the request supplied the field.
+    let supplied_tags = payload.tags;
+    let tags = supplied_tags.clone().unwrap_or(existing_tags);
 
     let vm = VirtualMachine {
         id: vm_id,
@@ -920,6 +948,7 @@ async fn update_virtual_machine_record(
         disk: payload.disk,
         description: payload.description,
         comments: payload.comments,
+        tags,
         custom_fields: custom_field_data,
         local_context_data,
         piping_synced_at: None,
@@ -929,26 +958,39 @@ async fn update_virtual_machine_record(
         .services
         .custom_field_values
         .prepare_secret_intents(vm_id, custom_field_outcome.secret_intents)?;
-    let primary_ip_id = state
+    state
         .repositories
         .virtual_machines
         .update_with_secret_intents(
             &vm,
+            supplied_tags.as_deref(),
             inputs,
-            primary_ip_input.as_deref(),
+            primary_ip_update,
             &state.services.ipam,
             authorize,
         )
         .await?;
-    let primary_ip = match primary_ip_id {
-        Some(ip_id) => {
-            super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
-                .await?
-                .get(&ip_id)
-                .cloned()
-        }
-        None => None,
+    // The writer retains stored memberships whose Tag the caller cannot read;
+    // echo the stored set rather than the request's visible subset.
+    let mut vm = vm;
+    let stored = state
+        .services
+        .inventory_admin
+        .get_virtual_machine(vm_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Updated virtual machine not found".to_string()))?;
+    vm.tags = stored.tags;
+    vm.primary_ip4_id = stored.primary_ip4_id;
+    vm.primary_ip6_id = stored.primary_ip6_id;
+    let mut ip_ids = Vec::new();
+    push_primary_ip_ids(&mut ip_ids, vm.primary_ip4_id, vm.primary_ip6_id);
+    let ip_map = if ip_ids.is_empty() {
+        Default::default()
+    } else {
+        super::super::association_access::visible_primary_ip_addresses(state, context, &ip_ids)
+            .await?
     };
+    let primary_ip = resolve_primary_ip(vm.primary_ip4_id, vm.primary_ip6_id, &ip_map);
     bump_host_config_cache_generation(state).await;
     let raw_custom_fields = vm.custom_fields.clone().unwrap_or(serde_json::Value::Null);
     let custom_fields = Some(
@@ -960,7 +1002,13 @@ async fn update_virtual_machine_record(
         )
         .await?,
     );
-    Ok(map_virtual_machine_response(vm, primary_ip, custom_fields))
+    let mut response = map_virtual_machine_response(vm, primary_ip, custom_fields);
+    retain_visible_primary_ip_ids(
+        &mut response.primary_ip4_id,
+        &mut response.primary_ip6_id,
+        &ip_map,
+    );
+    Ok(response)
 }
 
 async fn authorize_vm_type_reference(

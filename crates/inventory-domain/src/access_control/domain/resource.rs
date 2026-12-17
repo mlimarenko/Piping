@@ -70,6 +70,8 @@ pub enum ResourceType {
     Branding,
     /// Proxy/relay node infrastructure resource
     ProxyNode,
+    /// Administrator-enrolled outbound runner bound to one Inventory site
+    SiteRunner,
     /// Observability/monitoring configuration resource
     Monitoring,
     /// Full-instance backup/restore resource
@@ -80,7 +82,7 @@ pub enum ResourceType {
 
 impl ResourceType {
     /// Every resource-type variant, used to enumerate the capability grid.
-    pub const ALL: [ResourceType; 33] = [
+    pub const ALL: [ResourceType; 34] = [
         ResourceType::ConnectionTarget,
         ResourceType::ConnectionSession,
         ResourceType::ConnectionFilterPreset,
@@ -111,6 +113,7 @@ impl ResourceType {
         ResourceType::Settings,
         ResourceType::Branding,
         ResourceType::ProxyNode,
+        ResourceType::SiteRunner,
         ResourceType::Monitoring,
         ResourceType::Backup,
         ResourceType::Cctv,
@@ -148,6 +151,7 @@ impl ResourceType {
             Self::Settings => "settings",
             Self::Branding => "branding",
             Self::ProxyNode => "proxy_node",
+            Self::SiteRunner => "site_runner",
             Self::Monitoring => "monitoring",
             Self::Backup => "backup",
             Self::Cctv => "cctv",
@@ -187,6 +191,7 @@ impl ResourceType {
             "settings" => Some(Self::Settings),
             "branding" => Some(Self::Branding),
             "proxy_node" => Some(Self::ProxyNode),
+            "site_runner" => Some(Self::SiteRunner),
             "monitoring" => Some(Self::Monitoring),
             "backup" => Some(Self::Backup),
             "cctv" => Some(Self::Cctv),
@@ -279,7 +284,12 @@ pub fn matches_resource_pattern(pattern: &str, resource_id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::ResourceType;
+    use crate::access_control::domain::{
+        Action, Policy, PolicyDecision, PolicyEffect, evaluate_policies_with_metadata,
+    };
 
     #[test]
     fn resource_type_rejects_the_retired_host_alias() {
@@ -292,6 +302,81 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&ResourceType::ConnectionTarget).unwrap(),
             "\"CONNECTION_TARGET\""
+        );
+    }
+
+    #[test]
+    fn site_runner_execution_requires_its_own_grant_on_the_authoritative_id() {
+        fn allow(action: Action, resource_type: ResourceType, resources: &[&str]) -> Policy {
+            Policy {
+                id: uuid::Uuid::from_u128(1),
+                name: "test".to_string(),
+                description: None,
+                effect: PolicyEffect::Allow,
+                actions: vec![action],
+                resource_types: vec![resource_type],
+                constraints: None,
+                subjects: Vec::new(),
+                resources: resources.iter().map(|value| (*value).to_string()).collect(),
+                enabled: true,
+            }
+        }
+        let runner = "00000000-0000-4000-8000-000000000042";
+        let other = "00000000-0000-4000-8000-000000000043";
+        let context = json!({});
+        let decision = |policies: &[Policy], resource_id: &str| {
+            evaluate_policies_with_metadata(
+                policies,
+                Action::ExecuteNative,
+                ResourceType::SiteRunner,
+                Some(resource_id),
+                &context,
+            )
+            .decision
+        };
+
+        assert_eq!(
+            decision(
+                &[allow(Action::Read, ResourceType::Inventory, &["*"])],
+                runner,
+            ),
+            PolicyDecision::Deny,
+            "Inventory Read is not runner execution authority"
+        );
+        assert_eq!(
+            decision(
+                &[allow(
+                    Action::ExecuteNative,
+                    ResourceType::PlaybookProject,
+                    &["*"],
+                )],
+                runner,
+            ),
+            PolicyDecision::Deny,
+            "broad project ExecuteNative is not runner execution authority"
+        );
+        assert_eq!(
+            decision(
+                &[allow(
+                    Action::ExecuteNative,
+                    ResourceType::SiteRunner,
+                    &[runner],
+                )],
+                runner,
+            ),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            decision(
+                &[allow(
+                    Action::ExecuteNative,
+                    ResourceType::SiteRunner,
+                    &[other],
+                )],
+                runner,
+            ),
+            PolicyDecision::Deny,
+            "a grant on another runner does not authorize this runner"
         );
     }
 
@@ -315,6 +400,7 @@ mod tests {
             ),
             ("playbook_project", ResourceType::PlaybookProject),
             ("playbook_job_template", ResourceType::PlaybookJobTemplate),
+            ("site_runner", ResourceType::SiteRunner),
         ] {
             assert_eq!(resource_type.as_str(), wire);
             assert_eq!(ResourceType::parse(wire), Some(resource_type.clone()));

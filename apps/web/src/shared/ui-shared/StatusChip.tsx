@@ -13,7 +13,7 @@ const StatusChip = ({ status, label, dot = true, className }: StatusChipProps) =
     positive: "status-chip status-positive",
     warning: "status-chip status-warning",
     negative: "status-chip status-negative",
-    neutral: "status-chip surface-chip text-muted-foreground",
+    neutral: "status-chip bg-surface-2 text-muted-foreground",
   }[status];
 
   const dotColor = {

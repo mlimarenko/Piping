@@ -2,7 +2,8 @@ import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Button } from "@/shared/ui-primitives/button";
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/shared/ui-primitives/sheet";
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/shared/ui-primitives/sheet";
+import { DialogHeader } from "@/shared/ui-primitives/dialog";
 import DefinitionGrid, { type DefinitionGridField } from "@/shared/ui-shared/DefinitionGrid";
 import DataflowEndpointMembers from "./DataflowEndpointMembers";
 import { DATAFLOW_CATALOG_ROUTES } from "./dataflowCatalogRoutes";
@@ -173,10 +174,10 @@ export default function CatalogDetailSheet({
   return <Sheet open={!!selection} onOpenChange={open => { if (!open) onClose(); }}>
     <SheetContent className="flex w-full flex-col gap-6 overflow-y-auto text-foreground sm:max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
       {selection && item && <>
-        <SheetHeader>
+        <DialogHeader>
           <SheetTitle className="break-words">{item.name}</SheetTitle>
           <SheetDescription>{t(selection.kind === "application" ? "dataflows.applicationHint" : selection.kind === "group" ? "dataflows.groupHint" : "dataflows.addressGroupHint")}</SheetDescription>
-        </SheetHeader>
+        </DialogHeader>
         <div className="flex flex-wrap items-center gap-2">
           {flowsHref && <Button asChild variant="outline" size="sm"><Link to={flowsHref}>{t("dataflows.catalogFlows")}</Link></Button>}
           {canEdit && editPath && <Button asChild variant="outline" size="sm"><Link to={editPath}>{t("edit")}</Link></Button>}

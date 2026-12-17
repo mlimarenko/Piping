@@ -1,6 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { type Locator, type Page } from "@playwright/test";
-import { expect, test } from "./fixtures";
+import { chooseSelectOption, expect, test } from "./fixtures";
 
 const PROOF_DIR = process.env.PWA97_PROOF_DIR;
 const ids = ["pane-proof-1", "pane-proof-2", "pane-proof-3"] as const;
@@ -60,12 +60,12 @@ async function openRoutedSessions(page: Page, viewport: { width: number; height:
 
 async function openThreePanes(page: Page, viewport = { width: 1280, height: 900 }, touch = false, sessionIds: readonly string[] = ids) {
   const { workspace, sockets, closes, messages } = await openRoutedSessions(page, viewport, sessionIds);
-    await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: touch ? "Split pane 1 stacked" : "Split pane 1 side-by-side", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 2", exact: true }).selectOption(ids[1]);
-    await workspace.getByRole("button", { name: "Pane 2 actions", exact: true }).click();
-    await page.getByRole("menuitem", { name: "Split pane 2 stacked", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 3", exact: true }).selectOption(ids[2]);
+  await workspace.getByRole("button", { name: "Session and panel actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: touch ? "Split stacked" : "Split side by side", exact: true }).click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2", exact: true }), "SSH · Local terminal 2");
+  await workspace.getByRole("button", { name: "Pane 2 actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Split stacked", exact: true }).click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 3", exact: true }), "SSH · Local terminal 3");
   await expect(workspace.getByRole("combobox")).toHaveCount(3);
   await expect(workspace.locator("[data-session-pane-viewer]:visible")).toHaveCount(3);
   // The workspace slides in on desktop. Capture its settled geometry rather
@@ -91,6 +91,43 @@ for (const viewport of [{ width: 1280, height: 900 }, { width: 390, height: 844 
     expect(sockets).toHaveLength(ids.length);
     expect(closes).toHaveLength(0);
     await screenshot(page, `security-handoff-${viewport.width}`);
+  });
+}
+
+for (const width of [320, 1024]) {
+  test(`reveals the focused session without reopening viewers at ${width}px`, async ({ page }) => {
+    const sessionIds = Array.from({ length: 6 }, (_, index) => `tab-${index}`);
+    const { workspace, sockets, closes } = await openRoutedSessions(page, { width, height: 720 }, sessionIds);
+    const tabs = workspace.getByRole("tablist", { name: "Switch session or playbook" });
+    const first = tabs.getByRole("tab").first();
+    const last = tabs.getByRole("tab").last();
+    await expect(workspace.locator(".xterm-screen").first()).toBeVisible();
+    await settle(workspace);
+    await first.press("End");
+    await expect(last).toHaveAttribute("aria-selected", "true");
+    await expect(last).toBeInViewport({ ratio: 1 });
+    await expect(workspace.getByRole("tabpanel", { name: /Local terminal 6/ })).toBeVisible();
+    await settle(workspace);
+    await expect(last).toBeFocused();
+    const name = last.getByText("Local terminal 6");
+    expect((await box(name)).width).toBeGreaterThan(44);
+    const close = tabs.getByRole("button", { name: "Close session: Local terminal 6" });
+    expect((await box(name)).x + (await box(name)).width).toBeLessThanOrEqual((await box(close)).x);
+    await screenshot(page, `sessions-last-${width}`);
+    await page.keyboard.press("Home");
+    await expect(first).toHaveAttribute("aria-selected", "true");
+    await expect(first).toBeInViewport({ ratio: 1 });
+    await page.addStyleTag({ content: "html { font-size: 200% !important }" });
+    await expect(first).toBeInViewport({ ratio: 1 });
+    expect((await box(first.getByText("Local terminal 1"))).width).toBeGreaterThan(44);
+    await screenshot(page, `sessions-large-type-${width}`);
+    expect(sockets).toHaveLength(sessionIds.length);
+    expect(closes).toHaveLength(0);
+    await tabs.getByRole("button", { name: "Close session: Local terminal 1" }).press("Enter");
+    await expect(tabs.getByRole("tab")).toHaveCount(sessionIds.length - 1);
+    await expect(tabs.getByRole("tab", { selected: true })).toBeFocused();
+    await expect.poll(() => closes.map(url => new URL(url).pathname)).toEqual(["/pane-proof/tab-0"]);
+    expect(sockets).toHaveLength(sessionIds.length);
   });
 }
 
@@ -133,7 +170,7 @@ test.describe("ConnectionsPanel native pane geometry", () => {
     const selects = workspace.getByRole("combobox", { name: /Session in pane/ });
     await expect(selects).toHaveCount(3);
     for (const select of await selects.all()) {
-      const controls = select.locator("..").locator("button, select");
+      const controls = select.locator("..").locator("button:visible");
       await expect(controls).toHaveCount(4);
       for (const control of await controls.all()) {
         const rect = await box(control);
@@ -208,9 +245,9 @@ test.describe("ConnectionsPanel native pane geometry", () => {
       const fourthId = "pane-proof-4";
       const { workspace, sockets, closes, typeIntoFirstViewer } = await openThreePanes(page, { width: 1280, height: 1400 }, true, [...ids, fourthId]);
       await workspace.getByRole("button", { name: "Pane 3 actions", exact: true }).click();
-      await page.getByRole("menuitem", { name: "Split pane 3 stacked", exact: true }).click();
+      await page.getByRole("menuitem", { name: "Split stacked", exact: true }).click();
       await expect(workspace.getByRole("combobox")).toHaveCount(4);
-      await workspace.getByRole("combobox", { name: "Session in pane 4", exact: true }).selectOption(fourthId);
+      await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 4", exact: true }), "SSH · Local terminal 4", "tap");
       await page.setViewportSize({ width: 844, height: 390 });
       await expect.poll(async () => (await box(workspace)).width).toBe(844);
       expect(await page.evaluate(() => matchMedia("(pointer: coarse)").matches)).toBe(true);
@@ -236,3 +273,55 @@ test.describe("ConnectionsPanel native pane geometry", () => {
     }
   });
 });
+
+for (const width of [1440, 320]) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test.describe(`${width}px in ${colorScheme}`, () => {
+      test.use({ colorScheme, hasTouch: width === 320 });
+
+      test("session picker closes with focus and swaps panes without replacing viewers", async ({ page }, info) => {
+        const pageErrors: string[] = [];
+        page.on("pageerror", error => pageErrors.push(error.message));
+        const { workspace, sockets, closes } = await openRoutedSessions(page, { width, height: 900 });
+        await expect(page.locator("html")).toHaveClass(new RegExp(`\\b${colorScheme}\\b`));
+        await workspace.getByRole("button", { name: "Session and panel actions", exact: true }).press("Enter");
+        await page.getByRole("menuitem", { name: width === 320 ? "Split stacked" : "Split side by side", exact: true }).press("Enter");
+        const first = workspace.getByRole("combobox", { name: "Session in pane 1", exact: true });
+        const second = workspace.getByRole("combobox", { name: "Session in pane 2", exact: true });
+        await expect(second).toHaveText("Choose a session");
+        await chooseSelectOption(second, "SSH · Local terminal 2", width === 320 ? "tap" : "keyboard");
+        await expect(second).toHaveText("SSH · Local terminal 2");
+        const viewers = ids.slice(0, 2).map(id => workspace.locator(`[data-session-pane-viewer="${id}"]`));
+        const original = await Promise.all(viewers.map(viewer => viewer.elementHandle()));
+
+        if (width === 320) expect((await box(second)).height).toBeGreaterThanOrEqual(44);
+        await second.press("ArrowDown");
+        const list = page.getByRole("listbox");
+        const selected = list.getByRole("option", { name: "SSH · Local terminal 2", exact: true });
+        await expect(selected).toBeFocused();
+        if (width === 320) {
+          await settle(list);
+          expect((await box(selected)).height).toBeGreaterThanOrEqual(44);
+        }
+        await page.screenshot({ path: info.outputPath("pane-options.png"), animations: "disabled" });
+        await page.keyboard.press("Escape");
+        await expect(page.getByRole("listbox")).toBeHidden();
+        await expect(second).toBeFocused();
+
+        await chooseSelectOption(second, "SSH · Local terminal 1", width === 320 ? "tap" : "keyboard");
+        await expect(first).toHaveText("SSH · Local terminal 2");
+        await expect(second).toHaveText("SSH · Local terminal 1");
+        await chooseSelectOption(second, "Choose a session");
+        await expect(second).toHaveText("Choose a session");
+        await expect(first).toHaveText("SSH · Local terminal 2");
+        for (const [index, viewer] of viewers.entries()) {
+          expect(await viewer.evaluate((node, previous) => node === previous, original[index])).toBe(true);
+        }
+        expect(sockets).toHaveLength(ids.length);
+        expect(closes).toHaveLength(0);
+        expect(pageErrors).toEqual([]);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      });
+    });
+  }
+}

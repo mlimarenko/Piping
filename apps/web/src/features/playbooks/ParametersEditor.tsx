@@ -5,6 +5,7 @@ import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import FormField from "@/shared/ui-shared/FormField";
+import { TogglePillGroup } from "@/shared/ui-shared/TogglePill";
 import { effectiveParameters, formatParameterValues, isSecretParameter, parameterErrors, parseParameterValues, parseVarsSchema, type Extravars, type JsonValue } from "./varsSchema";
 
 interface Props {
@@ -12,10 +13,12 @@ interface Props {
   value: string;
   onChange: (value: string) => void;
   onValidityChange: (valid: boolean) => void;
+  onIncompleteChange?: (incomplete: boolean) => void;
   inherited?: Extravars;
   fields?: readonly string[];
   requireAll?: boolean;
   disabled?: boolean;
+  labelledBy?: string;
 }
 
 function scalarText(value: JsonValue | undefined): string {
@@ -23,7 +26,7 @@ function scalarText(value: JsonValue | undefined): string {
   return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
-export default function ParametersEditor({ schema, value, onChange, onValidityChange, inherited = {}, fields, requireAll = true, disabled = false }: Readonly<Props>) {
+export default function ParametersEditor({ schema, value, onChange, onValidityChange, onIncompleteChange, inherited = {}, fields, requireAll = true, disabled = false, labelledBy }: Readonly<Props>) {
   const { t } = useTranslation();
   const id = useId();
   const [mode, setMode] = useState<"form" | "json" | "yaml">("form");
@@ -35,7 +38,9 @@ export default function ParametersEditor({ schema, value, onChange, onValidityCh
   try { values = parseParameterValues(value); } catch { invalid = true; }
   const effective = effectiveParameters(schema, inherited, values);
   const errors = invalid ? {} : parameterErrors(schema, effective, requireAll);
-  const valid = !invalid && !rawInvalid && Object.keys(fieldDrafts).length === 0 && Object.keys(errors).length === 0;
+  const incomplete = rawInvalid || Object.keys(fieldDrafts).length > 0;
+  const valid = !invalid && !incomplete && Object.keys(errors).length === 0;
+  useEffect(() => { onIncompleteChange?.(incomplete); }, [onIncompleteChange, incomplete]);
   useEffect(() => { onValidityChange(valid); }, [onValidityChange, valid]);
   const allSpecs = parseVarsSchema(schema).filter((spec) => !fields || fields.includes(spec.name));
   const secretSpecs = allSpecs.filter(isSecretParameter);
@@ -48,11 +53,22 @@ export default function ParametersEditor({ schema, value, onChange, onValidityCh
     onChange(JSON.stringify(updated, null, 2));
   };
   const raw = mode === "form" ? "" : draft ?? (invalid ? value : formatParameterValues(effective, mode));
-  return <section className="flex min-w-0 flex-col gap-4" aria-label={t("playbooks.parameters.title", { defaultValue: "Parameters" })}>
+  return <section className="flex min-w-0 flex-col gap-4" aria-labelledby={labelledBy ?? `${id}-title`}>
     <div className="flex flex-wrap items-center gap-2">
-      <h3 className="mr-auto text-sm font-medium">{t("playbooks.parameters.title", { defaultValue: "Parameters" })}</h3>
-      {(["form", "yaml", "json"] as const).map((format) => <Button key={format} type="button" size="sm" variant={mode === format ? "secondary" : "outline"} aria-pressed={mode === format} disabled={disabled || ((invalid || rawInvalid || Object.keys(fieldDrafts).length > 0) && format !== mode)} onClick={() => { setMode(format); setDraft(null); }}>{format === "form" ? t("playbooks.parameters.fields", { defaultValue: "Fields" }) : format.toUpperCase()}</Button>)}
+      {labelledBy === undefined && <h3 id={`${id}-title`} className="mr-auto text-sm font-medium">{t("playbooks.parameters.title", { defaultValue: "Parameters" })}</h3>}
+      <TogglePillGroup value={mode} options={(["form", "yaml", "json"] as const).map(format => ({
+        value: format,
+        label: format === "form" ? t("playbooks.parameters.fields") : format.toUpperCase(),
+        disabled: disabled || ((invalid || incomplete) && format !== mode),
+      }))} onValueChange={format => {
+        if (mode === format) return;
+        setMode(format);
+        setDraft(null);
+      }} />
     </div>
+    {(invalid || rawInvalid) && <p id={`${id}-error`} role="alert" className="text-sm text-destructive">
+      {t(mode === "yaml" ? "playbooks.parameters.invalidYaml" : "playbooks.parameters.invalidJson")}
+    </p>}
     {mode === "form" ? <div className="flex min-w-0 flex-col gap-4">
       {!specs.length && <p className="text-sm text-muted-foreground">{t("playbooks.parameters.noFields", { defaultValue: "No parameters to fill in." })}</p>}
       {specs.map((spec, index) => {
@@ -79,7 +95,7 @@ export default function ParametersEditor({ schema, value, onChange, onValidityCh
         >
           {spec.choices ? <FormSelect id={inputId} aria-label={spec.label} value={present ? JSON.stringify(current) : "__unset"} disabled={disabled || invalid} onValueChange={(next) => change(spec.name, next === "__unset" ? undefined : JSON.parse(next) as JsonValue)} options={[{ value: "__unset", label: t("playbooks.parameters.unset", { defaultValue: "Not set" }) }, ...spec.choices.map((choice) => ({ value: JSON.stringify(choice), label: typeof choice === "string" ? choice : JSON.stringify(choice) }))]} />
             : spec.type === "boolean" ? <FormSelect id={inputId} aria-label={spec.label} aria-invalid={Boolean(fieldError)} value={!present ? "__unset" : invalidBoolean ? "__invalid" : current === null ? "null" : current === true ? "true" : "false"} disabled={disabled || invalid} onValueChange={(next) => change(spec.name, next === "__unset" ? undefined : next === "null" ? null : next === "true")} options={[...(invalidBoolean ? [{ value: "__invalid", label: JSON.stringify(current), disabled: true }] : []), { value: "__unset", label: t("playbooks.parameters.unset", { defaultValue: "Not set" }) }, { value: "true", label: "true" }, { value: "false", label: "false" }, ...(spec.nullable ? [{ value: "null", label: "null" }] : [])]} />
-            : spec.type === "array" || spec.type === "object" || spec.type === "null" ? <Textarea id={inputId} aria-invalid={Boolean(fieldError)} value={fieldDrafts[spec.name] ?? (present ? JSON.stringify(current, null, 2) : "")} disabled={disabled || invalid} className="min-h-24 font-mono" placeholder={spec.type === "array" ? "[]" : "{}"} onChange={(event) => {
+            : spec.type === "array" || spec.type === "object" || spec.type === "null" ? <Textarea id={inputId} aria-invalid={Boolean(fieldError)} value={fieldDrafts[spec.name] ?? (present ? JSON.stringify(current, null, 2) : "")} disabled={disabled || invalid} className="min-h-24 hyphens-none font-mono" placeholder={spec.type === "array" ? "[]" : "{}"} onChange={(event) => {
               const text = event.target.value;
               if (!text.trim()) { change(spec.name, undefined); return; }
               try { change(spec.name, JSON.parse(text) as JsonValue); } catch { setFieldDrafts((previous) => ({ ...previous, [spec.name]: text })); }
@@ -88,16 +104,16 @@ export default function ParametersEditor({ schema, value, onChange, onValidityCh
           {spec.description && <p className="text-sm text-muted-foreground">{spec.description}</p>}
         </FormField>;
       })}
-      {secretSpecs.length > 0 && <div className="flex flex-col gap-1 rounded-md border border-dashed p-3">
+      {secretSpecs.length > 0 && <div className="flex flex-col gap-1">
         <p className="text-sm text-muted-foreground">{t("playbooks.parameters.secretsHint", { defaultValue: "These parameters are provided from the template's secret references through the run environment. They are references, not launch values." })}</p>
         {secretSpecs.map((spec) => <div key={spec.name} className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">{spec.label}</span><code className="text-xs text-muted-foreground">{spec.name}</code></div>)}
       </div>}
-    </div> : <Textarea aria-label={`${t("playbooks.parameters.title", { defaultValue: "Parameters" })} ${mode.toUpperCase()}`} value={raw} disabled={disabled} className="min-h-48 font-mono" onChange={(event) => {
+    </div> : <Textarea aria-label={`${t("playbooks.parameters.title")} ${mode.toUpperCase()}`} aria-invalid={invalid || rawInvalid}
+      aria-describedby={invalid || rawInvalid ? `${id}-error` : undefined} value={raw} disabled={disabled} className="min-h-48 hyphens-none font-mono" onChange={(event) => {
       const next = event.target.value;
       setDraft(next);
       try { onChange(JSON.stringify(parseParameterValues(next, mode), null, 2)); setRawInvalid(false); } catch { setRawInvalid(true); }
     }} />}
-    {(invalid || rawInvalid) && <p role="alert" className="text-sm text-destructive">{t("playbooks.parameters.invalid", { defaultValue: "Enter a YAML or JSON object. Duplicate YAML keys and aliases are not allowed." })}</p>}
     {!invalid && Object.entries(errors).filter(([name]) => !specs.some((spec) => spec.name === name)).map(([name]) => <p key={name} role="alert" className="text-sm text-destructive">{t("playbooks.parameters.undeclared", { defaultValue: "Remove undeclared parameter: {{name}}", name })}</p>)}
   </section>;
 }

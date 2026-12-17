@@ -90,7 +90,7 @@ def run(controller: pathlib.Path, checkout: pathlib.Path) -> None:
     if (transport, auth) not in (("https", "anonymous"), ("https", "https"), ("https", "bearer"), ("ssh", "ssh")):
         raise ValueError("unsupported authentication")
     if reference and (reference.startswith("-") or any(ord(c) < 33 or ord(c) == 127 for c in reference)):
-        raise ValueError("invalid reference")
+        raise ValueError("reference not found")
     with tempfile.TemporaryDirectory(prefix="piping-acquire-") as home:
         commit = acquire(controller, checkout, remote, reference, auth, home)
         emit_response(controller, checkout, commit)
@@ -128,7 +128,7 @@ def acquire(controller: pathlib.Path, checkout: pathlib.Path, remote: str, refer
     elif auth == "bearer":
         base += ["-c", "include.path=/job/controller/http-auth.conf"]
 
-    def git(*args: str) -> bytes:
+    def git(*args: str, invalid_reference: bool = False) -> bytes:
         process = subprocess.Popen(base + list(args), env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         captured = bytearray()
@@ -148,14 +148,16 @@ def acquire(controller: pathlib.Path, checkout: pathlib.Path, remote: str, refer
             diagnostic = bytes(captured).lower()
             category = ("host key verification failed" if b"host key verification failed" in diagnostic
                         else "authentication failed" if b"authentication failed" in diagnostic or b"permission denied" in diagnostic
-                        else "reference not found" if b"couldn't find remote ref" in diagnostic or b"not our ref" in diagnostic or b"needed a single revision" in diagnostic
+                        else "reference not found" if invalid_reference or b"couldn't find remote ref" in diagnostic or b"not our ref" in diagnostic or b"needed a single revision" in diagnostic
+                        else "transport unavailable" if any(marker in diagnostic for marker in (b"could not resolve host:", b"could not resolve hostname ", b"connection timed out", b"connection refused", b"network is unreachable"))
                         else "git command failed")
             raise ValueError(category)
         return output
 
+    if reference:
+        git("check-ref-format", "--allow-onelevel", reference, invalid_reference=True)
     git("clone", "--no-checkout", "--", remote, str(checkout))
     if reference:
-        git("check-ref-format", "--allow-onelevel", reference)
         git("-C", str(checkout), "fetch", "--no-tags", "--", "origin", reference)
     revision = ("FETCH_HEAD" if reference else "HEAD") + "^{commit}"
     commit = git("-C", str(checkout), "rev-parse", "--verify", "--end-of-options", revision).strip()
@@ -163,7 +165,7 @@ def acquire(controller: pathlib.Path, checkout: pathlib.Path, remote: str, refer
         raise ValueError("invalid commit")
     tree = git("-C", str(checkout), "ls-tree", "-rz", "--full-tree", commit.decode("ascii"))
     if any(record.startswith(b"160000 ") for record in tree.split(b"\0")):
-        raise ValueError("submodules are unsupported")
+        raise ValueError("unsupported repository tree")
     git("-C", str(checkout), "checkout", "--detach", commit.decode("ascii"), "--")
     return commit.decode("ascii")
 
@@ -177,12 +179,12 @@ def emit_response(controller: pathlib.Path, checkout: pathlib.Path, commit: str)
     def visit(directory, depth=0):
         nonlocal total
         if depth > 64:
-            raise ValueError("tree depth exceeded")
+            raise ValueError("snapshot limit exceeded")
         for item in sorted(os.scandir(directory), key=lambda item: os.fsencode(item.name)):
             if item.name == ".git" and pathlib.Path(directory) == checkout:
                 continue
             if item.name in (".git", ".gitmodules"):
-                raise ValueError("unsupported Git tree")
+                raise ValueError("unsupported repository tree")
             path = pathlib.Path(item.path)
             relative = path.relative_to(checkout).as_posix()
             relative.encode("utf-8", errors="strict")
@@ -190,7 +192,7 @@ def emit_response(controller: pathlib.Path, checkout: pathlib.Path, commit: str)
             if stat.S_ISLNK(metadata.st_mode):
                 target = os.readlink(path)
                 if os.path.isabs(target) or not path.resolve(strict=False).is_relative_to(checkout):
-                    raise ValueError("escaping link")
+                    raise ValueError("unsupported repository tree")
                 content = {"kind": "symlink", "target": target}
             elif stat.S_ISDIR(metadata.st_mode):
                 visit(path, depth + 1)
@@ -198,16 +200,18 @@ def emit_response(controller: pathlib.Path, checkout: pathlib.Path, commit: str)
             elif stat.S_ISREG(metadata.st_mode):
                 total += metadata.st_size
                 if metadata.st_size > 2 * 1024 * 1024 or total > 64 * 1024 * 1024:
-                    raise ValueError("snapshot size exceeded")
+                    raise ValueError("snapshot limit exceeded")
                 data = path.read_bytes()
-                if data.startswith(b"version https://git-lfs.github.com/spec/v1") or any(secret and secret in data for secret in secrets):
-                    raise ValueError("unsupported or credential-bearing tree")
+                if data.startswith(b"version https://git-lfs.github.com/spec/v1"):
+                    raise ValueError("unsupported repository tree")
+                if any(secret and secret in data for secret in secrets):
+                    raise ValueError("credential-bearing tree")
                 content = {"kind": "file", "bytes": list(data), "executable": bool(metadata.st_mode & 0o100)}
             else:
-                raise ValueError("unsupported entry")
+                raise ValueError("unsupported repository tree")
             entries.append({"path": relative, "content": content})
             if len(entries) > 2048:
-                raise ValueError("snapshot count exceeded")
+                raise ValueError("snapshot limit exceeded")
 
     visit(checkout)
     digest = hashlib.sha256()
@@ -231,7 +235,7 @@ def emit_response(controller: pathlib.Path, checkout: pathlib.Path, commit: str)
     if any(secret and (secret in encoded or secret in json.dumps(response, ensure_ascii=False).encode("utf-8")) for secret in secrets):
         raise ValueError("credential-bearing response")
     if len(encoded) > 16 * 1024 * 1024:
-        raise ValueError("acquisition response exceeded output bound")
+        raise ValueError("snapshot limit exceeded")
     sys.stdout.buffer.write(encoded)
     sys.stdout.buffer.flush()
 
@@ -249,7 +253,8 @@ if __name__ == "__main__":
     except Exception as error:
         if pathlib.Path(sys.argv[0]).name != "credential-helper":
             safe = {"host key verification failed", "authentication failed", "git command failed",
-                    "reference not found"}
+                    "reference not found", "transport unavailable", "unsupported repository tree",
+                    "snapshot limit exceeded"}
             message = str(error)
             print(message if message in safe else "acquisition failed", file=sys.stderr)
         sys.exit(1)

@@ -1,7 +1,6 @@
-import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { useTranslation } from "react-i18next";
 import { Globe, Layers, Network, Server, Waypoints } from "lucide-react";
-import { Hint } from "@/shared/ui-shared/Hint";
 import { cn } from "@/shared/lib/utils";
 import { FlowStatus, FlowStatusLine, FlowTrafficSummary } from "./DataflowConnection";
 import { endpointDisplayName, endpointTypeLabel } from "./dataflowEndpoints";
@@ -34,9 +33,9 @@ function FlowChip({ edge, nameOf, active, selectedFlowId, onSelect }: Readonly<{
     aria-label={t("dataflows.edgeBucket", { source: nameOf(edge.source), destination: nameOf(edge.destination), count: edge.flows.length })}
     onClick={() => onSelect(edge.key)}
     className={cn(
-      "flex min-h-8 w-full min-w-0 max-w-full flex-col gap-1 rounded-md border bg-background px-2 py-1 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-      active ? "border-primary bg-accent" : "border-border",
-      containsSelected && "selection-ring",
+      "flex min-h-8 w-full min-w-0 max-w-full flex-col gap-1 rounded-md bg-background px-2 py-1 text-left hover:bg-accent",
+      active && "bg-accent",
+      containsSelected && "selection-accent",
     )}
   >
     <FlowTrafficSummary flows={edge.flows} />
@@ -49,11 +48,12 @@ function FlowChip({ edge, nameOf, active, selectedFlowId, onSelect }: Readonly<{
   </button>;
 }
 
-function ObjectCard({ node, edge, internalEdges, focused, activeEdgeKey, selectedFlowId, nameOf, onFocus, onEdgeSelect, measureKey, className }: Readonly<{
+function ObjectCard({ node, edge, internalEdges, focused, centerButton, activeEdgeKey, selectedFlowId, nameOf, onFocus, onEdgeSelect, measureKey, className }: Readonly<{
   node: FlowNode;
   edge?: FlowEdge;
   internalEdges?: FlowEdge[];
   focused: boolean;
+  centerButton?: Ref<HTMLButtonElement>;
   activeEdgeKey: string | null;
   selectedFlowId?: string;
   nameOf: (key: string) => string;
@@ -67,27 +67,26 @@ function ObjectCard({ node, edge, internalEdges, focused, activeEdgeKey, selecte
   const type = endpointTypeLabel(node.endpoint, t);
   return <div
     className={cn(
-      "flex h-full min-w-0 items-start rounded-lg border bg-card p-2 shadow-sm",
-      focused ? "border-primary bg-accent/40 selection-ring" : "border-border",
+      "flex h-full min-w-0 items-start rounded-lg border border-border bg-card p-2",
+      focused && "bg-accent/40 selection-accent",
       className,
     )}
   >
     <div data-node-key={measureKey} className="flex min-w-0 flex-1 flex-col gap-1.5">
-      <Hint content={`${name} · ${node.endpoint.object_id ?? type}`}>
-        <button
-          type="button"
-          aria-pressed={focused}
-          aria-label={t("dataflows.highlightEndpoint", { name })}
-          onClick={() => onFocus(node.key)}
-          className="flex w-full min-w-0 items-start gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <NodeIcon node={node} />
-          <span className="flex min-w-0 flex-col gap-0.5">
-            <span className="break-words text-sm font-medium leading-5 [overflow-wrap:anywhere]">{name}</span>
-            <span className="break-words text-[13px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">{type}</span>
-          </span>
-        </button>
-      </Hint>
+      <button
+        ref={focused ? centerButton : undefined}
+        type="button"
+        aria-pressed={focused}
+        aria-label={t("dataflows.highlightEndpoint", { name })}
+        onClick={() => onFocus(node.key)}
+        className="flex w-full min-w-0 items-start gap-2 rounded-md px-1.5 py-1.5 text-left transition-colors hover:bg-accent"
+      >
+        <NodeIcon node={node} />
+        <span className="flex min-w-0 flex-col gap-0.5">
+          <span className="break-words text-sm font-medium leading-5 [overflow-wrap:anywhere]">{name}</span>
+          <span className="break-words text-[13px] leading-4 text-muted-foreground [overflow-wrap:anywhere]">{type}</span>
+        </span>
+      </button>
       {edge && <FlowChip edge={edge} nameOf={nameOf} active={activeEdgeKey === edge.key} selectedFlowId={selectedFlowId} onSelect={onEdgeSelect} />}
       {internalEdges && internalEdges.length > 0 && <div className="flex min-w-0 flex-col gap-1 border-t border-border pt-1.5">
         <span className="text-[13px] font-medium text-muted-foreground">{t("dataflows.internalFlow")}</span>
@@ -103,9 +102,10 @@ function sameHeights(left: ReadonlyMap<string, number>, right: ReadonlyMap<strin
   return true;
 }
 
-export default function DataflowTopology({ graph, relations, selectedEdgeKey, selectedFlowId, onFocus, onEdgeSelect }: Readonly<{
+export default function DataflowTopology({ graph, relations, centerButton, selectedEdgeKey, selectedFlowId, onFocus, onEdgeSelect }: Readonly<{
   graph: FlowGraph;
   relations: DataflowRelations;
+  centerButton?: Ref<HTMLButtonElement>;
   selectedEdgeKey: string | null;
   selectedFlowId?: string;
   onFocus: (key: string) => void;
@@ -171,6 +171,7 @@ export default function DataflowTopology({ graph, relations, selectedEdgeKey, se
     edge={edge}
     internalEdges={relations.center?.key === node.key ? relations.selfEdges : undefined}
     focused={relations.center?.key === node.key}
+    centerButton={centerButton}
     activeEdgeKey={selectedEdgeKey}
     selectedFlowId={selectedFlowId}
     nameOf={nameOf}

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   importFullBackup,
+  readBackupFile,
   type FullBackupArchive,
   type FullBackupImportSummary,
 } from "./backup-api";
@@ -35,6 +36,14 @@ describe("backup import API", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("reads a server timestamp with fractional seconds and rejects a malformed table", async () => {
+    const data = { ...archive, schemaVersion: null, createdAt: "2026-07-08T00:00:00.123456789+00:00" };
+    const file = (value: unknown) => new File([JSON.stringify(value)], "backup.json");
+    await expect(readBackupFile(file(data))).resolves.toEqual(data);
+    await expect(readBackupFile(file({ ...data, tables: [null] }))).rejects.toThrow();
+    await expect(readBackupFile(file({ ...data, tables: [{ ...data.tables[0], rows: null }] }))).rejects.toThrow();
   });
 
   it("sends dry-run restore previews without full-restore confirmation", async () => {
@@ -75,6 +84,13 @@ describe("backup import API", () => {
       selection: { sections: ["settings"] },
       rules: { defaultAction: "skip", sections: { settings: "replace" } },
     });
+  });
+
+  it("rejects a missing preview plan or an unconfirmed apply result", async () => {
+    const incomplete: FullBackupImportSummary = { applied: false, tableCount: 1, rowCount: 1, mode: "selective" };
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => response(incomplete)));
+    await expect(importFullBackup({ payload: archive, dryRun: true })).rejects.toThrow("Unexpected backup import result");
+    await expect(importFullBackup({ payload: archive, dryRun: false })).rejects.toThrow("Unexpected backup import result");
   });
 
   it("confirms apply requests by default", async () => {

@@ -31,7 +31,11 @@ pub use host_cache::{
     CachedHostAlerts, CachedHostLabels, CachedHostMetric, CachedHostState, alert_cache_generation,
     host_alerts_cache_key, host_labels_cache_key, read_host_states,
 };
-pub use poller::{ObservabilityPollSummary, poll_observability_list_metrics};
+pub use poller::{
+    ObservabilityPollSummary, SourceFailure, SourceFailureReason, SourceHealthRegistry,
+    SourceHealthSnapshot, SourceHealthTransition, SourceIdentity, SourceStage,
+    poll_observability_list_metrics,
+};
 pub use read_model::{
     discovery_hosts_from_rows, enrich_hosts_with_monitoring, enrich_hosts_with_monitoring_on,
     fetch_discovery_hosts,

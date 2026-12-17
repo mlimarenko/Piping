@@ -3,6 +3,7 @@ import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import i18n from "i18next";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import type { PermissionsValue } from "@/shared/auth/permissionsContext";
@@ -81,7 +82,7 @@ describe("SSO configuration form", () => {
   it("shows denial instead of cached settings or a blank form on forbidden", async () => {
     api.getSsoConfig.mockRejectedValue(new ApiError({ status: 403, message: "Forbidden" }));
     renderSso();
-    expect(await screen.findByText(/Your role doesn't grant|Ваша роль не предоставляет/i)).toBeInTheDocument();
+    await screen.findByText(i18n.t("accessDenied.body"));
     expect(screen.queryByRole("textbox", { name: "Issuer URL" })).not.toBeInTheDocument();
   });
 

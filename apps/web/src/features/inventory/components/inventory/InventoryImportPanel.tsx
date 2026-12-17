@@ -8,6 +8,7 @@ import {
 } from "@/features/inventory/bulkOperations";
 import { Button } from "@/shared/ui-primitives/button";
 import { Badge } from "@/shared/ui-primitives/badge";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 
 export interface InventoryImportPanelProps {
   defaultEntityType?: "devices" | "sites" | "virtual_machines";
@@ -71,35 +72,32 @@ export default function InventoryImportPanel({
       className="flex flex-col gap-3 rounded-md border border-border bg-card p-4"
     >
       <div className="flex flex-wrap items-center gap-2">
-        <select
+        <FormSelect
           aria-label="Entity type"
           value={entityType}
-          onChange={(e) => setEntityType(e.target.value as "devices" | "sites" | "virtual_machines")}
-          className="h-9 rounded-md border border-border bg-background px-2 text-sm"
-        >
-          <option value="sites">Sites</option>
-          <option value="devices">Devices</option>
-          <option value="virtual_machines">Virtual Machines</option>
-        </select>
-        <select
+          onValueChange={setEntityType}
+          options={[
+            { value: "sites", label: "Sites" },
+            { value: "devices", label: "Devices" },
+            { value: "virtual_machines", label: "Virtual Machines" },
+          ]}
+        />
+        <FormSelect
           aria-label="Source format"
           value={sourceFormat}
-          onChange={(e) => setSourceFormat(e.target.value as "csv" | "yaml")}
-          className="h-9 rounded-md border border-border bg-background px-2 text-sm"
-        >
-          <option value="csv">CSV</option>
-          <option value="yaml">YAML</option>
-        </select>
-        <select
+          onValueChange={setSourceFormat}
+          options={[{ value: "csv", label: "CSV" }, { value: "yaml", label: "YAML" }]}
+        />
+        <FormSelect
           aria-label="Import mode"
           value={mode}
-          onChange={(e) => setMode(e.target.value as "create" | "update" | "upsert")}
-          className="h-9 rounded-md border border-border bg-background px-2 text-sm"
-        >
-          <option value="create">Create</option>
-          <option value="update">Update</option>
-          <option value="upsert">Upsert</option>
-        </select>
+          onValueChange={setMode}
+          options={[
+            { value: "create", label: "Create" },
+            { value: "update", label: "Update" },
+            { value: "upsert", label: "Upsert" },
+          ]}
+        />
       </div>
 
       <textarea

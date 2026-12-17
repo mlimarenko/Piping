@@ -14,8 +14,10 @@ use super::{
     CreateRunGroupEventRecord,
 };
 use crate::contexts::playbooks::domain::{
-    JobTokenAudience, PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
+    JobTokenAudience, PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT, PlaybookPreDispatchRefusal,
+    PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus,
 };
+use piping_contracts::playbook_runner::DEPENDENCY_INSTALL_EXIT_CODE;
 use piping_inventory_domain::audit::domain::{AuditEmitterKind, AuditEvent};
 use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
 use serde_json::Value;
@@ -720,6 +722,7 @@ pub(super) async fn complete_run_group_batch_tx(
     audit_events: &mut Vec<AuditEvent>,
     record: &CompleteRunGroupBatchRecord,
     emitter: AuditEmitterKind,
+    refusal: Option<PlaybookPreDispatchRefusal>,
 ) -> Result<CompletedRunGroupBatchRecord, AppError> {
     if !record.group_status.is_terminal() {
         return Err(AppError::Validation(
@@ -742,6 +745,41 @@ pub(super) async fn complete_run_group_batch_tx(
     if group.status.is_terminal() {
         return validate_terminal_completion_replay_tx(tx, record, group).await;
     }
+    let refusal = refusal.filter(|_| {
+        group.status == PlaybookRunStatus::Leased
+            && group.lease_owner.as_deref() == Some(record.lease_owner.as_str())
+            && group.dispatch_id.is_none()
+            && group.dispatch_attempt == 0
+            && record.group_status == PlaybookRunStatus::Failed
+    });
+    let completed = complete_active_run_group_tx(tx, audit_events, record, &group, emitter).await?;
+    if let Some(refusal) =
+        refusal.filter(|_| completed.run_group.status == PlaybookRunStatus::Failed)
+    {
+        append_run_group_event_tx(
+            tx,
+            CreateRunGroupEventRecord {
+                run_group_id: group.id,
+                run_id: None,
+                host: None,
+                event_kind: PlaybookRunEventKind::Result,
+                event_type: PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT.into(),
+                message: None,
+                payload: json!({"reason_code": refusal}),
+            },
+        )
+        .await?;
+    }
+    Ok(completed)
+}
+
+async fn complete_active_run_group_tx(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    audit_events: &mut Vec<AuditEvent>,
+    record: &CompleteRunGroupBatchRecord,
+    group: &PlaybookRunGroup,
+    emitter: AuditEmitterKind,
+) -> Result<CompletedRunGroupBatchRecord, AppError> {
     let member_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM playbook_run WHERE run_group_id = $1")
             .bind(record.run_group_id)
@@ -774,7 +812,7 @@ pub(super) async fn complete_run_group_batch_tx(
         // Internal worker lifecycle failure without a supervisor receipt and
         // without a loadable member list: no host verdict exists, so members
         // are unreported, never Success or Failed.
-        return complete_unobserved_group_failure_tx(tx, audit_events, record, &group, emitter)
+        return complete_unobserved_group_failure_tx(tx, audit_events, record, group, emitter)
             .await;
     }
     let run_ids = record.runs.iter().map(|run| run.run_id).collect::<Vec<_>>();
@@ -1036,6 +1074,16 @@ async fn complete_empty_run_group_tx(
         }
     };
 
+    let mut payload = json!({
+        "status": record.group_status.as_str(),
+        "exit_code": record.exit_code,
+        "lease_owner": record.lease_owner,
+    });
+    if record.group_status == PlaybookRunStatus::Failed
+        && record.exit_code == Some(DEPENDENCY_INSTALL_EXIT_CODE)
+    {
+        payload["reason_code"] = json!("dependency_install_failed");
+    }
     append_run_group_event_tx(
         tx,
         CreateRunGroupEventRecord {
@@ -1050,11 +1098,7 @@ async fn complete_empty_run_group_tx(
                     .clone()
                     .unwrap_or_else(|| "Run group completed".to_string()),
             ),
-            payload: serde_json::json!({
-                "status": record.group_status.as_str(),
-                "exit_code": record.exit_code,
-                "lease_owner": record.lease_owner,
-            }),
+            payload,
         },
     )
     .await?;

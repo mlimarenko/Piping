@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { render } from "@/test/pageChrome";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -47,7 +48,7 @@ describe("assignment settings", () => {
   });
   it("creates and updates with job_template_id and consumes the saved response", async () => {
     setup();
-    await waitFor(() => expect(screen.getByRole("button", { name: "Create" })).toBeEnabled());
+    await waitFor(() => expect(within(screen.getByRole("banner")).getByRole("button", { name: "Create" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
     fireEvent.click(screen.getByRole("button", { name: "Fill assignment" }));
     fireEvent.click(screen.getByRole("button", { name: "Save assignment" }));

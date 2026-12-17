@@ -10,8 +10,8 @@ import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSection from "@/shared/ui-shared/FormSection";
 import FormSelect from "@/shared/ui-shared/FormSelect";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Input } from "@/shared/ui-primitives/input";
-import { Label } from "@/shared/ui-primitives/label";
 import { notify } from "@/shared/lib/notifications";
 import {
   createMyCredential,
@@ -204,17 +204,13 @@ function CredentialEditor({ credential }: Readonly<{ credential?: PersonalCreden
           </FormField>
         )}
         {!credential && (
-          <div className="flex items-center gap-2 pt-1">
-            <input
-              id="cred-default"
-              type="checkbox"
+          <label className="flex min-h-[44px] w-fit items-center gap-2 text-sm">
+            <Checkbox
               checked={form.isDefault}
-              onChange={(e) => setForm({ ...form, isDefault: e.target.checked })}
+              onCheckedChange={(checked) => setForm({ ...form, isDefault: checked === true })}
             />
-            <Label htmlFor="cred-default" className="text-sm">
-              {t("userSettings.markDefault")}
-            </Label>
-          </div>
+            {t("userSettings.markDefault")}
+          </label>
         )}
       </FormSection>
     </EntityEditorPage>

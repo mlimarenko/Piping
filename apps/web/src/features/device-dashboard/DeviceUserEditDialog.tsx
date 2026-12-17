@@ -6,15 +6,8 @@ import { Loader2 } from "lucide-react";
 import { ApiError } from "@/shared/api/client";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
 import FormField from "@/shared/ui-shared/FormField";
 import {

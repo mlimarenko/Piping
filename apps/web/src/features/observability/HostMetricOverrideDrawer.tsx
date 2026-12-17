@@ -14,9 +14,9 @@ import {
   SheetContent,
   SheetDescription,
   SheetFooter,
-  SheetHeader,
   SheetTitle,
 } from "@/shared/ui-primitives/sheet";
+import { DialogHeader } from "@/shared/ui-primitives/dialog";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import { useUnsavedChangesGuard } from "@/shared/ui-shared/useUnsavedChangesGuard";
 import {
@@ -213,7 +213,7 @@ const HostMetricOverrideForm = ({
   return (
     <Sheet open={open} onOpenChange={(next) => { if (!next) close(); }}>
       <SheetContent side="right" className="flex w-full flex-col gap-4 sm:max-w-md">
-        <SheetHeader>
+        <DialogHeader>
           <SheetTitle>
             {t("observability.hostOverride.title", {
               defaultValue: "Override metric for host",
@@ -227,7 +227,7 @@ const HostMetricOverrideForm = ({
                 "Per-host override of label, unit, and color rules for {{metric}} on {{host}}.",
             })}
           </SheetDescription>
-        </SheetHeader>
+        </DialogHeader>
 
         {overridesQuery.isPending ? (
           <div className="flex items-center gap-2 text-xs text-muted-foreground">

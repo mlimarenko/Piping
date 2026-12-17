@@ -73,9 +73,8 @@ describe("ConfigContexts shared CodeEditor integration", () => {
     const nameInput = screen.getByLabelText(new RegExp(`^${en.name}`, "i"));
     fireEvent.change(nameInput, { target: { value: "DNS Layer" } });
 
-    const editorHost = await screen.findByLabelText(en.configContexts.contextData);
-    await waitFor(() => expect(editorHost.querySelector(".cm-editor")).not.toBeNull());
-    const view = EditorView.findFromDOM(editorHost.querySelector<HTMLElement>(".cm-editor")!)!;
+    const textbox = await screen.findByRole("textbox", { name: en.configContexts.contextData });
+    const view = EditorView.findFromDOM(textbox)!;
 
     act(() => {
       view.dispatch({
@@ -107,9 +106,8 @@ describe("ConfigContexts shared CodeEditor integration", () => {
     const nameInput = screen.getByLabelText(new RegExp(`^${en.name}`, "i"));
     fireEvent.change(nameInput, { target: { value: "Broken Layer" } });
 
-    const editorHost = await screen.findByLabelText(en.configContexts.contextData);
-    await waitFor(() => expect(editorHost.querySelector(".cm-editor")).not.toBeNull());
-    const view = EditorView.findFromDOM(editorHost.querySelector<HTMLElement>(".cm-editor")!)!;
+    const textbox = await screen.findByRole("textbox", { name: en.configContexts.contextData });
+    const view = EditorView.findFromDOM(textbox)!;
 
     act(() => {
       view.dispatch({
@@ -142,7 +140,7 @@ describe("ConfigContexts shared CodeEditor integration", () => {
       name: new RegExp(en.configContexts.focusError, "i"),
     });
     expect(errorButton).toHaveTextContent(/\$\.broken\s+\(line\s+3,\s+column\s+1\)/i);
-    expect(editorHost).toHaveAttribute("aria-invalid", "true");
+    expect(textbox).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByRole("button", { name: en.create })).toBeDisabled();
 
     // Preview remains on the last valid revision, marked stale, and download is disabled.
@@ -165,9 +163,8 @@ describe("ConfigContexts shared CodeEditor integration", () => {
     const nameInput = screen.getByLabelText(new RegExp(`^${en.name}`, "i"));
     fireEvent.change(nameInput, { target: { value: "Preserved Draft" } });
 
-    const editorHost = await screen.findByLabelText(en.configContexts.contextData);
-    await waitFor(() => expect(editorHost.querySelector(".cm-editor")).not.toBeNull());
-    const view = EditorView.findFromDOM(editorHost.querySelector<HTMLElement>(".cm-editor")!)!;
+    const textbox = await screen.findByRole("textbox", { name: en.configContexts.contextData });
+    const view = EditorView.findFromDOM(textbox)!;
 
     act(() => {
       view.dispatch({
@@ -186,5 +183,26 @@ describe("ConfigContexts shared CodeEditor integration", () => {
     expect(await screen.findByRole("alertdialog")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: en.entityEditor.continueEditing }));
     expect(screen.getByRole("heading", { name: en.configContexts.createTitle })).toBeInTheDocument();
+  });
+
+  it("reports an empty search result and keeps a single create command", async () => {
+    mocks.listContexts.mockImplementation((q?: { name?: string }) =>
+      Promise.resolve(q?.name
+        ? { items: [], total: 0 }
+        : { items: [{ id: "ctx-1", name: "Base NTP", description: "", weight: 1000, active: true, data: "{}" }], total: 1 }),
+    );
+    mount();
+    await screen.findByText("Base NTP");
+
+    fireEvent.change(
+      screen.getByRole("textbox", { name: en.configContexts.searchContexts }),
+      { target: { value: "missing" } },
+    );
+
+    expect(await screen.findByText(en.configContexts.noResults)).toBeInTheDocument();
+    expect(screen.queryByText(en.configContexts.emptyHint)).not.toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: new RegExp(en.configContexts.newContext, "i") }),
+    ).toHaveLength(1);
   });
 });

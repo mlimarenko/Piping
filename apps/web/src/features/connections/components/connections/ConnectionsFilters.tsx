@@ -5,22 +5,12 @@ import SearchInput from "@/shared/ui-shared/SearchInput";
 import FormField from "@/shared/ui-shared/FormField";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import {
-  Dialog,
-  DialogClose,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/shared/ui-primitives/dialog";
 import { RadioGroup, RadioGroupItem } from "@/shared/ui-primitives/radio-group";
 import {
   X,
   ChevronDown,
   ChevronUp,
-  Check,
   Bookmark,
   Globe2,
   Lock,
@@ -29,6 +19,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
+import { ToggleMark } from "@/shared/ui-shared/TogglePill";
 import { useTranslation } from "react-i18next";
 import type { ConnectionTarget } from "@/shared/api/types";
 import {
@@ -165,6 +156,8 @@ const ConnectionsFilters = ({
 
   const clearAll = () => {
     setDraft(emptyFilterState());
+    setPendingPreset(null);
+    setSelectedOnly(false);
   };
 
   const totalSelected = FILTER_KEYS.reduce((s, k) => s + draft[k].size, 0);
@@ -234,7 +227,7 @@ const ConnectionsFilters = ({
     }
     return (
       <div className="space-y-1">
-        <div className="flex items-center gap-1.5 px-1 text-xs font-medium uppercase text-muted-foreground/70">
+        <div className="flex items-center gap-1.5 px-1 text-xs font-medium text-muted-foreground">
           <VisibilityIcon className="h-3 w-3" />
           <span>{t(`connections.filtersPanel.${visibility}`)}</span>
         </div>
@@ -252,10 +245,10 @@ const ConnectionsFilters = ({
                   setPendingPreset(preset);
                 }}
               >
-                <span className="block truncate text-xs font-medium leading-4 text-foreground">
+                <span className="block text-xs font-medium leading-4 text-foreground">
                   {preset.name}
                 </span>
-                <span className="block truncate text-xs leading-3 text-muted-foreground">
+                <span className="block text-xs text-muted-foreground">
                   {t("connections.filtersPanel.selectedValues", {
                     count: Object.values(preset.filters).reduce((sum, values) => sum + (values?.length ?? 0), 0),
                   })}
@@ -282,32 +275,17 @@ const ConnectionsFilters = ({
   };
 
   return (
-    <SurfaceCard className="flex min-h-0 w-full flex-col overflow-hidden rounded-none border-0 bg-transparent shadow-none">
-      <div className="flex items-center justify-between px-3 py-2 pr-12 border-b border-border/30">
-        <div className="flex items-center gap-1.5">
-          <DialogTitle className="text-base font-semibold text-foreground">{t("connections.filters")}</DialogTitle>
-          {totalSelected > 0 && (
-            <span className="flex items-center justify-center min-w-[16px] h-4 rounded-full bg-primary/15 text-primary text-xs font-semibold px-1">
-              {totalSelected}
-            </span>
-          )}
-        </div>
-        <div className="flex gap-1">
-          {totalSelected > 0 && (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="h-11 text-sm text-muted-foreground"
-              onClick={clearAll}
-            >
-              {t("connections.filtersPanel.clearAll")}
-            </Button>
-          )}
-        </div>
+    <SurfaceCard className="@container/filters flex min-h-0 w-full flex-col rounded-none bg-transparent [overflow-wrap:anywhere]">
+      <div className="flex min-h-[60px] shrink-0 flex-wrap items-center justify-between gap-x-1 border-b border-border py-[8px] pl-[12px] pr-[64px]">
+        <DialogTitle className="text-base font-semibold text-foreground">{t("connections.filters")}</DialogTitle>
+        {totalSelected > 0 && <Button variant="ghost" size="sm" className="min-h-[44px] px-1 text-sm text-muted-foreground @max-[16rem]/filters:text-xs" onClick={clearAll}>
+          {t("connections.filtersPanel.clearAll")}
+        </Button>}
       </div>
 
+      <div className="min-h-[120px] flex-1 overflow-y-auto p-[12px] sm:p-4">
       {totalSelected > 0 && (
-        <div className="px-2 py-1.5 border-b border-border/20 flex flex-wrap gap-1 max-h-32 overflow-y-auto">
+        <div className="mb-3 flex flex-wrap gap-1 border-b border-border/20 pb-2">
           {FILTER_KEYS.flatMap((gk) =>
             Array.from(draft[gk]).map((v) => ({ gk, v }))).slice(0, 3).map(({ gk, v }) => (
               <button
@@ -315,29 +293,28 @@ const ConnectionsFilters = ({
                 key={`${gk}-${v}`}
                 onClick={() => toggleOption(gk, v)}
                 aria-label={t("connections.filtersPanel.removeCondition", { field: t(`connections.filtersPanel.${gk}`), value: formatFilterOption(gk, v) })}
-                className="flex min-h-11 items-center gap-0.5 surface-chip px-2 rounded text-xs text-foreground hover:bg-destructive/10 hover:text-destructive transition-colors group"
+                className="group surface-chip flex min-h-[44px] max-w-full items-center gap-1 rounded px-2 text-left text-xs text-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
               >
-                <span className="truncate max-w-[200px]">{t(`connections.filtersPanel.${gk}`)}: {formatFilterOption(gk, v)}</span>
-                <X className="h-2.5 w-2.5 text-muted-foreground group-hover:text-destructive shrink-0" />
+                <span className="min-w-0">{t(`connections.filtersPanel.${gk}`)}: {formatFilterOption(gk, v)}</span>
+                <X className="size-3 shrink-0 text-muted-foreground group-hover:text-destructive" />
               </button>
             ))}
           {totalSelected > 3 && <span className="self-center text-xs text-muted-foreground">{t("connections.filtersPanel.moreSelected", { count: totalSelected - 3 })}</span>}
-          {FILTER_KEYS.filter((key) => draft[key].size > 0).map((key) => <button key={key} type="button" className="min-h-11 rounded px-2 text-xs text-primary hover:bg-accent" onClick={() => {
+          {FILTER_KEYS.filter((key) => draft[key].size > 0 && (expanded !== key || draft[key].size > 1 || fieldSearch || searches[key])).map((key) => <button key={key} type="button" className="min-h-11 rounded px-2 text-xs text-primary hover:bg-accent" onClick={() => {
             setFieldSearch(""); setExpanded(key); setSelectedOnly(true); setOptionPage(0); setSearches((previous) => ({ ...previous, [key]: "" }));
           }}>{t("connections.filtersPanel.reviewSelected", { field: t(`connections.filtersPanel.${key}`), count: draft[key].size })}</button>)}
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
-        <div className="mb-3 rounded-lg border border-border/40 px-2">
-          <div className="flex items-center justify-between gap-2">
-            <button type="button" className="flex min-h-11 min-w-0 flex-1 items-center gap-1.5 text-left" aria-expanded={savedOpen} onClick={() => setSavedOpen((open) => !open)}>
-              <Bookmark className="h-3.5 w-3.5 text-primary" />
-              <span className="truncate text-xs font-semibold text-foreground">
+        <div className="mb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button type="button" className="flex min-h-[44px] min-w-0 flex-1 items-center gap-1.5 text-left" aria-expanded={savedOpen} onClick={() => setSavedOpen((open) => !open)}>
+              <Bookmark className="size-3.5 shrink-0 text-primary @max-[16rem]/filters:hidden" />
+              <span className="text-xs font-semibold leading-4 text-foreground">
                 {t("connections.filtersPanel.savedFilters")}
               </span>
-              {" "}<span className="text-xs text-muted-foreground">{presetsError || presetsLoading ? null : totalPresetCount === 0 ? t("connections.filtersPanel.noSavedFilters") : totalPresetCount}</span>
-              <ChevronDown className="size-4 text-muted-foreground" />
+              {" "}{!presetsError && !presetsLoading && totalPresetCount > 0 && <span className="text-xs text-muted-foreground">{totalPresetCount}</span>}
+              <ChevronDown className={cn("size-4 shrink-0 text-muted-foreground", savedOpen && "rotate-180")} />
             </button>
             <div className="flex shrink-0 items-center gap-1">
               {presetsLoading && <span role="status" className="text-xs text-muted-foreground">{t("connections.filtersPanel.loadingPresets")}</span>}
@@ -350,14 +327,14 @@ const ConnectionsFilters = ({
                   <button
                     type="button"
                     disabled={totalSelected === 0 || savingPreset}
-                    className="flex size-11 items-center justify-center rounded-md border border-border/25 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary disabled:pointer-events-none disabled:opacity-40"
+                    className="flex size-[44px] items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary disabled:pointer-events-none disabled:opacity-40"
                     aria-label={t("connections.filtersPanel.save")}
                   >
                     {savingPreset ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                   </button>
                 </DialogTrigger></Hint>
                 <DialogContent
-                  className="surface max-w-[calc(100vw-2rem)] border-border/40 p-4 sm:max-w-sm"
+                  className="surface w-[calc(100vw-32px)] max-w-sm grid-cols-1 border-border/40 p-[16px] [overflow-wrap:anywhere]"
                   description={t("connections.filtersPanel.saveDescription")}
                 >
                   <DialogHeader>
@@ -400,7 +377,8 @@ const ConnectionsFilters = ({
                       <RadioGroup
                         value={presetVisibility}
                         onValueChange={(value) => setPresetVisibility(value as FilterPresetVisibility)}
-                        className="grid grid-cols-2 gap-2"
+                        aria-label={t("connections.filtersPanel.visibility")}
+                        className="grid grid-cols-[repeat(auto-fit,minmax(min(7rem,100%),1fr))] gap-2"
                       >
                         {(["private", "public"] as FilterPresetVisibility[]).map((visibility) => {
                           const Icon = visibility === "public" ? Globe2 : Lock;
@@ -422,7 +400,7 @@ const ConnectionsFilters = ({
                                 className="h-3.5 w-3.5 shrink-0"
                               />
                               <Icon className="h-3.5 w-3.5 shrink-0" />
-                              <span className="truncate font-medium">
+                              <span className="min-w-0 font-medium">
                                 {t(`connections.filtersPanel.${visibility}`)}
                               </span>
                             </label>
@@ -435,14 +413,14 @@ const ConnectionsFilters = ({
 
                   <DialogFooter className="gap-2 sm:space-x-0">
                     <DialogClose asChild>
-                      <Button variant="ghost" size="sm" className="h-11 md:h-8">
+                      <Button variant="ghost" size="sm" className="min-h-[44px] md:min-h-8">
                         {t("cancel")}
                       </Button>
                     </DialogClose>
                     <Button
                       type="button"
                       size="sm"
-                      className="h-11 md:h-8"
+                      className="min-h-[44px] md:min-h-8"
                       disabled={!canSavePreset}
                       onClick={() => void handleSavePreset()}
                     >
@@ -457,6 +435,7 @@ const ConnectionsFilters = ({
 
           {totalSelected === 0 && <p id={presetSaveHintId} className="px-1 pb-1 text-xs text-muted-foreground">{t("connections.filtersPanel.emptyPreset")}</p>}
 
+          {!presetsLoading && !presetsError && totalPresetCount === 0 && <p className="text-xs text-muted-foreground">{t("connections.filtersPanel.noSavedFilters")}</p>}
           {savedOpen && <div className="pb-2">
           {presetsError && <div role="alert" className="mx-1 mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-destructive">
             <span>{t("connections.filtersPanel.loadPresetsFailed")}</span>
@@ -467,7 +446,6 @@ const ConnectionsFilters = ({
             <SearchInput
               value={presetSearch}
               onValueChange={setPresetSearch}
-              onClear={() => setPresetSearch("")}
               clearLabel={t("connections.filtersPanel.clearSavedFiltersSearch")}
               placeholder={t("connections.filtersPanel.savedFiltersSearch")}
               className="h-11 rounded-md text-sm"
@@ -492,6 +470,7 @@ const ConnectionsFilters = ({
           const isExpanded = expanded === group.key;
           const groupSelected = draft[group.key]?.size ?? 0;
           const filteredOpts = getFilteredOptions(group);
+          const allSelected = filteredOpts.every(option => draft[group.key].has(option));
           const currentPage = Math.min(optionPage, Math.max(0, Math.ceil(filteredOpts.length / OPTION_PAGE_SIZE) - 1));
           const isEmpty = group.options.length === 0 && groupSelected === 0 && !(isExpanded && selectedOnly);
 
@@ -504,22 +483,22 @@ const ConnectionsFilters = ({
                 aria-expanded={isExpanded}
                 aria-disabled={isEmpty}
                 className={cn(
-                  "flex min-h-11 items-center justify-between w-full px-2 py-1.5 text-xs font-medium rounded-md transition-colors",
+                  "flex min-h-[44px] w-full flex-wrap items-center justify-between gap-1 rounded-md px-2 py-1.5 text-left text-xs font-medium transition-colors",
                   isEmpty
                     ? "text-muted-foreground/40 cursor-not-allowed"
                     : "text-foreground hover:bg-accent",
                 )}
               >
-                <div className="flex items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <span>{group.label}</span>
                   {groupSelected > 0 && (
-                    <span className="flex items-center justify-center min-w-[14px] h-3.5 rounded-full bg-primary/15 text-primary text-xs font-semibold px-1">
+                    <span className="rounded bg-primary/15 px-1 text-xs font-semibold text-primary">
                       {t("connections.filtersPanel.selectedValues", { count: groupSelected })}
                     </span>
                   )}
                 </div>
-                <div className="flex items-center gap-1">
-                  <span className="text-xs text-muted-foreground/60">{t("connections.filtersPanel.availableValues", { count: options[group.key].length })}</span>
+                <div className="flex min-w-0 items-center gap-1">
+                  <span className="text-xs text-muted-foreground">{t("connections.filtersPanel.availableValues", { count: options[group.key].length })}</span>
                   {!isEmpty &&
                     (isExpanded ? (
                       <ChevronUp className="h-3 w-3 text-muted-foreground" />
@@ -545,16 +524,13 @@ const ConnectionsFilters = ({
                     </div>
                   )}
 
-                  {(groupSelected > 0 || selectedOnly) && <button type="button" aria-pressed={selectedOnly} className="min-h-11 px-3 text-xs text-primary" onClick={() => { setSelectedOnly((value) => !value); setOptionPage(0); }}>{t("connections.filtersPanel.onlySelected")}</button>}
+                  {(selectedOnly || (groupSelected > 0 && groupSelected < group.options.length)) && <button type="button" aria-pressed={selectedOnly} className="min-h-11 px-3 text-xs text-primary" onClick={() => { setSelectedOnly((value) => !value); setOptionPage(0); }}>{t("connections.filtersPanel.onlySelected")}</button>}
                   {filteredOpts.length > 3 && (
-                    <div className="px-3 pb-1 flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-1 px-3 pb-1">
                       <button
                         type="button"
-                        className="min-h-11 text-xs text-primary/70 hover:text-primary transition-colors"
+                        className="min-h-11 text-xs text-primary hover:underline"
                         onClick={() => {
-                          const allSelected = filteredOpts.every((o) =>
-                            draft[group.key]?.has(o),
-                          );
                           if (allSelected) {
                             setDraft((prev) => { const next = cloneFilterState(prev); for (const value of filteredOpts) next[group.key].delete(value); return next; });
                           } else {
@@ -568,11 +544,11 @@ const ConnectionsFilters = ({
                           }
                         }}
                       >
-                        {filteredOpts.every((o) => draft[group.key]?.has(o))
+                        {allSelected
                           ? t("connections.filtersPanel.clearAll")
                           : t("selectAll")}
                       </button>
-                      {groupSelected > 0 && (
+                      {groupSelected > 0 && (!allSelected || groupSelected > filteredOpts.length) && (
                         <button
                           type="button"
                           className="min-h-11 text-xs text-muted-foreground hover:text-foreground transition-colors"
@@ -591,7 +567,7 @@ const ConnectionsFilters = ({
                     )}
                   >
                     {filteredOpts.length === 0 ? (
-                      <p className="text-xs text-muted-foreground/60 text-center py-2">
+                        <p className="text-xs text-muted-foreground text-center py-2">
                         {t("noResults")}
                       </p>
                     ) : (
@@ -612,29 +588,20 @@ const ConnectionsFilters = ({
                             }}
                             aria-pressed={isChecked}
                             className={cn(
-                              "flex min-h-11 items-center gap-2 w-full px-1.5 py-1 text-xs rounded-md transition-all text-left group",
+                              "flex min-h-11 items-center gap-2 w-full px-1.5 py-1 text-xs rounded-md transition-colors text-left",
                               isChecked
                                 ? "bg-primary/8 text-foreground"
                                 : "text-muted-foreground hover:text-foreground hover:bg-accent",
                             )}
                           >
-                            <div
-                              className={cn(
-                                "w-3.5 h-3.5 rounded border flex items-center justify-center shrink-0 transition-all",
-                                isChecked
-                                  ? "bg-primary border-primary"
-                                  : "border-input/30 group-hover:border-foreground/30",
-                              )}
-                            >
-                              {isChecked && <Check className="h-2.5 w-2.5 text-primary-foreground" />}
-                            </div>
-                            <span className="truncate flex-1">{formatFilterOption(group.key, opt)}</span>
+                            <ToggleMark active={isChecked} />
+                            <span className="min-w-0 flex-1">{formatFilterOption(group.key, opt)}</span>
                           </button>
                         );
                       })
                     )}
                   </div>
-                  {filteredOpts.length > OPTION_PAGE_SIZE && <div className="flex items-center justify-between">
+                  {filteredOpts.length > OPTION_PAGE_SIZE && <div className="flex flex-wrap items-center justify-between">
                     <Button variant="ghost" className="min-h-11" disabled={currentPage === 0} onClick={() => setOptionPage(currentPage - 1)}>{t("connections.filtersPanel.previousPage")}</Button>
                     <span className="text-xs text-muted-foreground">{currentPage * OPTION_PAGE_SIZE + 1}–{Math.min((currentPage + 1) * OPTION_PAGE_SIZE, filteredOpts.length)} / {filteredOpts.length}</span>
                     <Button variant="ghost" className="min-h-11" disabled={(currentPage + 1) * OPTION_PAGE_SIZE >= filteredOpts.length} onClick={() => setOptionPage(currentPage + 1)}>{t("connections.filtersPanel.nextPage")}</Button>
@@ -646,28 +613,23 @@ const ConnectionsFilters = ({
         })}
       </div>
 
-      {/* Responsive actions. On phones the count line stacks above the
-          controls, Reset takes its own full-width row (its Russian label is the
-          longest) and Cancel/Apply share the next, so every action is at least a
-          44px touch target and none escapes the dialog. The row re-flows at
-          `sm`, but the dense 32px height only returns at `md` — 768px, the app's
-          `use-mobile` boundary — so 640–767px is still a phone. This governs the
-          filters footer only; other fixed-height controls are unchanged. */}
-      <div className="flex flex-col gap-2 border-t border-border/30 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
-        <p className="min-w-0 text-xs text-muted-foreground">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border px-[12px] py-[8px]">
+        <p className="min-w-0 text-xs text-muted-foreground @max-[16rem]/filters:sr-only">
           {totalSelected > 0
             ? t("connections.filtersPanel.selectedValues", { count: totalSelected })
             : t("connections.filtersPanel.noneSelected")}
         </p>
-        <div className="flex w-full flex-wrap items-center gap-1.5 sm:w-auto sm:flex-nowrap sm:shrink-0">
+        <div className="flex w-full flex-wrap items-center gap-[6px] sm:w-auto">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            className="h-11 w-full text-sm md:h-8 sm:w-auto sm:flex-none sm:text-xs"
+            className="min-h-[44px] w-full px-1 py-[4px] text-sm disabled:border-transparent disabled:bg-transparent sm:w-auto sm:text-xs md:min-h-8 @max-[16rem]/filters:text-xs"
+            disabled={!dirty}
             onClick={() => {
-              setDraft(emptyFilterState());
+              setDraft(cloneFilterState(selected));
               setPendingPreset(null);
+              setSelectedOnly(false);
             }}
           >
             {t("connections.filtersPanel.reset")}
@@ -676,7 +638,7 @@ const ConnectionsFilters = ({
             type="button"
             variant="outline"
             size="sm"
-            className="h-11 flex-1 text-sm md:h-8 sm:flex-none sm:text-xs"
+            className="min-h-[44px] flex-auto py-[4px] text-sm sm:flex-none sm:text-xs md:min-h-8"
             onClick={onClose}
           >
             {t("cancel")}
@@ -684,7 +646,7 @@ const ConnectionsFilters = ({
           <Button
             type="button"
             size="sm"
-            className="h-11 flex-1 text-sm md:h-8 sm:flex-none sm:text-xs"
+            className="min-h-[44px] flex-auto py-[4px] text-sm sm:flex-none sm:text-xs md:min-h-8"
             disabled={!dirty}
             onClick={apply}
           >

@@ -28,6 +28,18 @@ another run's details. A later partial or failed pull does not advance this
 timestamp. The receipt describes what the NetBox token could see then; it does
 not establish what the current endpoint or token can see now.
 
+The census is bound to the source generation the worker applied: the provider
+origin and mode, the credential revision, the immutable mapping version and its
+digest, the absence policy, the observed manifest and the optional-namespace
+capability. A re-issued credential, a different endpoint or mode, or a changed
+plugin capability is a different area even at the same mapping version. The
+previous observation stays readable as historical evidence of what that run
+read; it is not the current area's census and says nothing about why a record
+is missing. The census response distinguishes a confirmed observation of the
+current area, a proven absence of any observation for it, and a state that
+cannot be established: the last case is reported as unknown with the historical
+observation attached, never as zero or as "nothing was ever observed".
+
 ## Absence and deletion
 
 Missing from a collection means **not observed**. Even a successful traversal
@@ -99,6 +111,22 @@ transport in the same domain does not reassign the recorded discrepancy.
 can read the object, the recorded source and the provider collection, including
 under a personal token's scopes. A `404` means the endpoint cannot provide an
 address, not that the object has no conflicts.
+
+### Preview a binding replacement
+
+Call `GET /api/v1/sync/binding-preparation` with `provider_id`, `source_entity`,
+`external_id`, `object_type` and the current native `object_id`. Add
+`proposed_object_id` to compare a different object of the same type.
+
+With `status: replacement_preview`, `binding` is the recorded pair and
+`proposed_binding` shows where that source identity would point instead.
+Only the recorded pair carries its observed revision. If the source, current
+object or proposed object is not readable, or the current pair no longer
+matches, the response contains neither pair. Passing the current ID again
+shows the existing binding, not a replacement.
+
+This GET changes neither object nor the binding. It does not check whether
+the destination is free or confirm that the remote object is the same instance.
 
 ## Source principal access
 

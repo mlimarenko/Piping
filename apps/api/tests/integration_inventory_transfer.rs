@@ -9,16 +9,16 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use uuid::Uuid;
 
-use piping_backend::contexts::sync::domain::inventory_preflight::FindingCode;
-use piping_backend::contexts::sync::domain::{
+use piping_sync::domain::inventory_preflight::FindingCode;
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InventoryEntity, MappingConfigDocument,
     MappingConfigurationStatus, MappingDirection, MappingRef, MappingTarget, Provider,
     ProviderType, SourceEntity, SourceIdentity, SourceRecord, SourceSnapshot,
 };
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::{
+use piping_sync::infrastructure::persistence::local_inventory_target::{
     LocalInventoryCatalog, assess_preparation,
 };
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 

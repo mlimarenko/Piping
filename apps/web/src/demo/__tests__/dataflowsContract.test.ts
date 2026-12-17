@@ -25,7 +25,7 @@ describe("dataflow demo API", () => {
   it("creates and filters typed application contacts without mixing another application's assignments", async () => {
     const application = await createApplication({ name: "Demo contact scope" });
     const assignment = await createResource("Contact Assignments", {
-      name: "", type: "contact_assignment", contactId: "ct-0000-0000-0000-000000000002", roleId: "cr-0000-0000-0000-000000000002",
+      name: "", type: "contact_assignment", contactId: "00000000-0000-4000-8000-000000006002", roleId: "00000000-0000-4000-8000-000000006102",
       object: { objectType: "inventory.application", objectId: application.id, label: null },
     });
     expect(assignment.object?.label).toBe(application.name);

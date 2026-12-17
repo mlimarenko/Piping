@@ -47,7 +47,7 @@ async fn assert_failed_claim_fetch_preserves_authorization(userinfo: UserinfoPla
     };
     let idp = spawn_fake_idp().await?;
     let pool = super::common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
 
     let fixture = AuthorizationFixture::insert(&pool).await?;
     let exchange = exchange_with(

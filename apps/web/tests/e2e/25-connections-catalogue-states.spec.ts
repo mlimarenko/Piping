@@ -123,6 +123,7 @@ test("a failed workspace chunk leaves navigation usable and sends a bounded repo
   });
   expect(reports.join("")).not.toMatch(/fixture-private-query|ConnectionsWorkspace-|https?:\/\//);
   await captureLayoutThemes(page, process.env.PWA114_SCREENSHOTS, "workspace-chunk-error");
+  await navigation.getByRole("button", { name: "Inventory", exact: true }).click();
   await navigation.getByRole("link", { name: "Resources", exact: true }).click();
   await expect(page).toHaveURL(/\/inventory\/resources/);
   await expectRoutedPage(page);

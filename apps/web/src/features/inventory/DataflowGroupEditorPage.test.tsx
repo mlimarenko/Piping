@@ -25,6 +25,7 @@ const catalog = vi.hoisted(() => ({
 const api = vi.hoisted(() => ({ listAllResources: vi.fn() }));
 vi.mock("./dataflowCatalog-api", () => catalog);
 vi.mock("./api", () => api);
+vi.mock("./custom-fields-api", async original => ({ ...(await original()), listContentTypes: () => Promise.resolve([]) }));
 
 const alpha = {
   id: "alpha", parent_id: null, application_id: "app-1", name: "Alpha", status: "active", effective_status: "disabled",
@@ -51,12 +52,33 @@ beforeEach(() => {
 });
 
 describe("flow group editor", () => {
+  it("only clears the references the operator removes while both catalogues are unavailable", async () => {
+    catalog.getDataflowGroup.mockResolvedValue({ ...alpha, parent_id: "parent" });
+    catalog.listDataflowGroups.mockRejectedValueOnce(new Error("offline"));
+    catalog.listApplications.mockRejectedValueOnce(new Error("offline"));
+    mount();
+    const application = await screen.findByRole("combobox", { name: "Application" });
+    const parent = screen.getByRole("combobox", { name: "Parent group" });
+    await waitFor(() => expect(parent).toHaveTextContent("Name unavailable"));
+    expect(application).toHaveTextContent("Name unavailable");
+    fireEvent.click(parent);
+    fireEvent.click(await screen.findByRole("option", { name: "No group" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    await waitFor(() => expect(catalog.updateDataflowGroup).toHaveBeenCalledWith(
+      "alpha", expect.objectContaining({ parent_id: null, application_id: "app-1" }),
+    ));
+  }, 15000);
+
   it("never offers a descendant as the parent and shows effective status and inherited tags read-only", async () => {
     mount();
     expect(await screen.findByRole("heading", { level: 1, name: "Group — Alpha" })).toBeInTheDocument();
     const parentSelect = screen.getByRole("combobox", { name: "Parent group" });
-    expect(await within(parentSelect).findByRole("option", { name: /^Gamma/ })).toBeInTheDocument();
-    expect(within(parentSelect).queryByRole("option", { name: /^Beta/ })).not.toBeInTheDocument();
+    await waitFor(() => expect(parentSelect).toBeEnabled());
+    fireEvent.click(parentSelect);
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getByRole("option", { name: /^Gamma/ })).toBeInTheDocument();
+    expect(within(list).queryByRole("option", { name: /^(Alpha|Beta)/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(list, { key: "Escape" });
 
     const facts = screen.getByRole("group", { name: "Effective status" });
     expect(within(facts).getAllByText("Disabled").length).toBeGreaterThan(0);
@@ -66,8 +88,10 @@ describe("flow group editor", () => {
   it("blocks a parent from another application without silently changing the group", async () => {
     mount();
     await screen.findByRole("heading", { level: 1, name: "Group — Alpha" });
-    await screen.findByRole("option", { name: /^Gamma/ });
-    fireEvent.change(screen.getByRole("combobox", { name: "Parent group" }), { target: { value: "gamma" } });
+    const parentSelect = screen.getByRole("combobox", { name: "Parent group" });
+    await waitFor(() => expect(parentSelect).toBeEnabled());
+    fireEvent.click(parentSelect);
+    fireEvent.click(await screen.findByRole("option", { name: /^Gamma/ }));
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     expect(screen.getByRole("alert")).toHaveTextContent("A child group must stay in the same application.");
     expect(catalog.updateDataflowGroup).not.toHaveBeenCalled();
@@ -77,6 +101,7 @@ describe("flow group editor", () => {
     catalog.updateDataflowGroup.mockRejectedValue(new ApiError({ status: 409, message: "flows reference this group", reasonCode: "CONFLICT" }));
     mount();
     await screen.findByRole("heading", { level: 1, name: "Group — Alpha" });
+    await waitFor(() => expect(screen.queryByRole("group", { name: /^Custom fields$/i })).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(catalog.updateDataflowGroup).toHaveBeenCalledWith("alpha", expect.objectContaining({ name: "Alpha", status: "active" })));
     expect(await screen.findByText("Move its flows and child groups first.")).toBeInTheDocument();

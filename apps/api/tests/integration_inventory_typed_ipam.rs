@@ -20,6 +20,85 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const CONTENT_TYPE_INTERFACE: &str = "dcim.interface";
 
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn host_interface_addresses_are_scoped_by_parent_type_and_uuid() -> TestResult {
+    let h = isolated_app::harness("host_interface_ips", 6).await?;
+    let pool = &h.state.db_pool;
+    let (device, _) = common::seed_device(pool, "interface-ip").await?;
+    let (status, body) = request(
+        &h.app,
+        "POST",
+        "/api/v1/inventory/virtual_machines",
+        Some(r#"{"name":"interface-ip-vm"}"#),
+        Some(&h.cookie),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let vm: Uuid = serde_json::from_value(serde_json::from_slice::<Value>(&body)?["id"].clone())?;
+    let iface = Uuid::now_v7();
+    let mut tx = common::begin_native_fixture(pool).await?;
+    sqlx::query(
+        "INSERT INTO dcim_interface (id, device_id, custom_field_data, name, _name, label, \
+         description, mark_connected, enabled, type, mgmt_only) \
+         VALUES ($1,$2,'{}','eth0','eth0','','',false,true,'virtual',false)",
+    )
+    .bind(iface)
+    .bind(device)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO virtualization_vminterface \
+         (id, virtual_machine_id, custom_field_data, name, _name, description, enabled) \
+         VALUES ($1,$2,'{}','eth0','eth0','',true)",
+    )
+    .bind(iface)
+    .bind(vm)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO ipam_ipaddress (assigned_object_id, assigned_object_type_id, address, \
+         custom_field_data, status, dns_name, description, comments) \
+         SELECT $1, id, CASE WHEN app_label='dcim' THEN '192.0.2.11/32'::inet \
+         ELSE '192.0.2.12/32'::inet END, '{}', 'active', '', '', '' \
+         FROM inventory_content_type WHERE (app_label,model) IN \
+         (('dcim','interface'),('virtualization','vminterface'))",
+    )
+    .bind(iface)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    for (field, host, kind) in [
+        ("device_id", device, CONTENT_TYPE_INTERFACE),
+        ("virtual_machine_id", vm, "virtualization.vminterface"),
+    ] {
+        let path =
+            format!("/api/v1/inventory/ip-addresses?{field}={host}&assigned_object_id={iface}");
+        for offset in [0, 1] {
+            let (status, body) = request(
+                &h.app,
+                "GET",
+                &format!("{path}&offset={offset}"),
+                None,
+                Some(&h.cookie),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::OK);
+            let page: Value = serde_json::from_slice(&body)?;
+            assert_eq!(page["total"], 1);
+            let items = page["items"].as_array().ok_or("missing address list")?;
+            if offset == 0 {
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["assigned_object"]["object_type"], kind);
+                assert_eq!(items[0]["assigned_object"]["object_id"], json!(iface));
+            } else {
+                assert!(items.is_empty());
+            }
+        }
+    }
+    isolated_app::shutdown(h).await
+}
+
 async fn insert_policy(
     state: &piping_backend::app::AppState,
     name: &str,

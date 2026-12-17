@@ -1,0 +1,31 @@
+{
+  "name": "PVE guest configured resources",
+  "description": "Preview-only mapping of configured vCPU cores and memory MiB. Select pve.qemu-vms or pve.lxc-containers as the source entity for the record. PVE source-kind bindings and activation are not supported. Missing configured vCPU produces an evaluation error and must be held, not cleared.",
+  "source_provider_id": "00000000-0000-4000-8000-000000000479",
+  "target": { "kind": "local_inventory" },
+  "direction": "pull",
+  "conflict_mode": "source_wins",
+  "entity_mappings": [
+    {
+      "source_entity": "pve.qemu-vms",
+      "target_entity": "piping.inventory.virtualmachine",
+      "field_mappings": [
+        {
+          "source_field": "name",
+          "target_field": "name",
+          "forward_transform": { "operator": "identity", "args": { "field": "name" } }
+        },
+        {
+          "source_field": "configured_vcpus",
+          "target_field": "vcpus",
+          "forward_transform": { "operator": "coerce", "args": { "field": "configured_vcpus", "to": "integer" } }
+        },
+        {
+          "source_field": "configured_memory_mib",
+          "target_field": "memory",
+          "forward_transform": { "operator": "coerce", "args": { "field": "configured_memory_mib", "to": "integer" } }
+        }
+      ]
+    }
+  ]
+}

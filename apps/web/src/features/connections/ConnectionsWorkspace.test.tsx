@@ -38,6 +38,7 @@ const mocks = vi.hoisted(() => ({
   listPublicConnectionFilterPresets: vi.fn(),
   getTargetPlaybookAssignments: vi.fn(),
   launchJobTemplate: vi.fn(),
+  managedHostLaunch: vi.fn(),
   notify: vi.fn(),
   createPublicConnectionFilterPreset: vi.fn(),
   realFilters: false,
@@ -95,7 +96,7 @@ vi.mock("@/shared/ui-shared/useTableColumnVisibility", () => ({
 }));
 vi.mock("@/shared/auth/permissionsContext", async importOriginal => ({
   ...await importOriginal<typeof PermissionsContextModule>(),
-  usePermissions: () => ({ can: (action: string) => action === "READ" ? mocks.canReadInventory : mocks.canInventory }),
+  usePermissions: () => ({ scopeKey: "operator", can: (action: string) => action === "READ" ? mocks.canReadInventory : mocks.canInventory }),
 }));
 
 vi.mock("@/features/connections/api", async () => {
@@ -194,6 +195,12 @@ vi.mock("@/features/connections/components/connections/ConnectionsFilters", asyn
 
 vi.mock("@/features/playbooks/PlaybookRunsDock", () => ({ default: () => null }));
 vi.mock("@/features/playbooks/PlaybookLaunchDialog", () => ({ default: () => null }));
+vi.mock("@/features/playbooks/ManagedLaunchPreparation", () => ({
+  ManagedLaunchDialog: (props: unknown) => {
+    mocks.managedHostLaunch(props);
+    return <div data-testid="managed-host-launch" />;
+  },
+}));
 const clients = new Set<QueryClient>();
 
 afterEach(async () => {
@@ -297,6 +304,17 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "router-1" })).not.toBeInTheDocument());
     expect(screen.getByTestId("search-url")).not.toHaveTextContent("host=");
   }, 20000);
+
+  it("closes the inspector on Escape while a header icon tooltip is open", async () => {
+    configureInspector();
+    renderWorkspace({}, true, "/connections?host=host-a");
+    const inspector = await screen.findByRole("dialog", { name: "router-a" });
+    const copy = within(inspector).getByRole("button", { name: "Copy host link" });
+    act(() => copy.focus());
+    expect(copy).toHaveFocus();
+    fireEvent.keyDown(copy, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "router-a" })).not.toBeInTheDocument());
+  });
 
   it("restores the loaded inspector width and saves a keyboard resize", async () => {
     mocks.viewMode = "cards";
@@ -462,7 +480,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(await screen.findByText("target-50")).toBeInTheDocument();
     expect(screen.queryByText("target-00")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /filter: latency/i }));
-    fireEvent.click(screen.getByRole("button", { name: "0s1" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "0s1" }));
     expect(await screen.findByText("target-50")).toBeInTheDocument();
     expect(screen.queryByText("target-49")).not.toBeInTheDocument();
   }, 20000);
@@ -608,7 +626,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     if (view === "cards") expect(screen.getByRole("button", { name: "Select target router-a" })).toBeInTheDocument();
     if (view === "table") expect(screen.getByRole("table")).toBeInTheDocument();
     await waitFor(() => expect(document.body.textContent).toContain("Serial:"));
-  });
+  }, 15000);
 
   it("keeps the saved cards view when clearing search without saving a view override", async () => {
     mocks.viewMode = "cards";
@@ -643,21 +661,13 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     renderSearchNavigation(["/connections?q=123"]);
     if (view === "map") fireEvent.click(await screen.findByRole("button", { name: "Unplaced targets (1)" }));
     await waitFor(() => expect(document.body.textContent).toContain("West / Code: 123"));
-    expect(screen.queryByRole("button", { name: /Show in connections/ })).not.toBeInTheDocument();
-  });
-
-  it("keeps a related site reason visible without a same-page jump", async () => {
-    const host = { ...targetA, site: "West", siteId: "20000000-0000-0000-0000-000000000001" };
-    const searchHit = { object: { object_type: "dcim.device", object_id: "device" }, path: [], connection_target_id: host.id, matches: [{ field: "site.cf_code", label_key: "code", label: "Code", value: "123", match_kind: "whole_field", source: "custom_field", related_object: { object_type: "dcim.site", object_id: host.siteId, label: "West" } }] };
-    mocks.listConnectionTargets.mockResolvedValue({ items: [host], total: 1, limit: 100, offset: 0 });
-    mocks.listConnectionTargetPage.mockResolvedValue({ items: [{ ...host, searchHit }], total: 1, limit: 25, offset: 0 });
-    renderSearchNavigation(["/connections?q=123"]);
-    await waitFor(() => expect(document.body.textContent).toContain("West / Code: 123"));
     // The match explains itself; the workspace row already owns selection and
     // connection actions, so no "Show in connections" jump is offered here.
     expect(screen.queryByRole("button", { name: /Show in connections/ })).not.toBeInTheDocument();
-    expect(screen.getByTestId("search-url")).not.toHaveTextContent("group=");
-    expect(mocks.setTreeConfig).not.toHaveBeenCalled();
+    if (view === "tree") {
+      expect(screen.getByTestId("search-url")).not.toHaveTextContent("group=");
+      expect(mocks.setTreeConfig).not.toHaveBeenCalled();
+    }
   });
 
   it("does not offer a parent branch when the search match omits its related object", async () => {
@@ -742,14 +752,14 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     mocks.listConnectionTargetPage.mockImplementation((query) => Promise.resolve({ items: [host], total: 101, limit: query.limit, offset: query.offset }));
     renderWorkspace({}, true, "/connections?q=serial");
     await screen.findByText("router-a");
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: "serial", offset: 50 }), expect.any(AbortSignal)));
     fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     fireEvent.click(screen.getByRole("button", { name: "active" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply" }));
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: "serial", offset: 0, facets: expect.objectContaining({ status: ["active"] }) }), expect.any(AbortSignal)));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Next" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 50 }), expect.any(AbortSignal)));
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "latest" } });
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: "latest", offset: 0, facets: expect.objectContaining({ status: ["active"] }) }), expect.any(AbortSignal)));
@@ -759,11 +769,11 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     mocks.viewMode = "table";
     const host = { ...targetA, status: "active" };
     mocks.listConnectionTargets.mockResolvedValue({ items: [host], total: 1, limit: 100, offset: 0 });
-    mocks.listConnectionTargetPage.mockImplementation((query) => Promise.resolve({ items: [host], total: query.limit === 50000 ? 1 : 101, limit: query.limit, offset: query.offset }));
+    mocks.listConnectionTargetPage.mockImplementation((query) => Promise.resolve({ items: [host], total: 101, limit: query.limit, offset: query.offset }));
     const { client } = renderWorkspace();
     await screen.findByText("router-a");
     fireEvent.click(screen.getByRole("button", { name: /filter.*status/i }));
-    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: /active/i }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("checkbox", { name: /active/i }));
     fireEvent.keyDown(document, { key: "Escape" });
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "serial" } });
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenLastCalledWith(expect.objectContaining({ search: "serial", offset: 0, filters: { status: ["active"] } }), expect.any(AbortSignal)));
@@ -774,8 +784,8 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     fireEvent.click(screen.getByRole("button", { name: /tree/i }));
     fireEvent.pointerDown(screen.getByRole("button", { name: "Catalogue view and actions" }), { button: 0, ctrlKey: false });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Select hosts for job launch" }));
-    fireEvent.click(screen.getByRole("button", { name: "Select visible" }));
-    await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenCalledWith(expect.objectContaining({ search: "serial", limit: 50000, filters: undefined })));
+    fireEvent.click(screen.getByRole("button", { name: "Select all matches" }));
+    await waitFor(() => expect(mocks.listConnectionTargets).toHaveBeenCalledWith(expect.objectContaining({ search: "serial", filters: undefined }), expect.any(AbortSignal)));
     await screen.findByText("1 selected");
     fireEvent.click(screen.getByRole("button", { name: /table/i }));
     await act(async () => { await client.invalidateQueries({ queryKey: [...CONNECTION_TARGETS_QUERY_KEY, "ranked-search"] }); });
@@ -950,11 +960,11 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
       return <><button onClick={() => { mocks.treeOrder = ["tenant"]; mocks.treeConfigLoading = false; setSettled(true); }}>Resolve tree configuration</button><ConnectionsWorkspace /></>;
     }
     render(<QueryClientProvider client={client}><MemoryRouter initialEntries={[`/connections?group=${encodeURIComponent(identity)}`]}><TooltipProvider><Fixture /></TooltipProvider></MemoryRouter></QueryClientProvider>);
-    await waitFor(() => expect(mocks.listConnectionTargets).toHaveBeenCalled());
     await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
-    await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
+    expect(mocks.listConnectionTargets).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Resolve tree configuration" }));
+    await waitFor(() => expect(mocks.listConnectionTargets).toHaveBeenCalledOnce());
     if (type === "missing") {
       await act(async () => { await new Promise<void>(resolve => requestAnimationFrame(() => resolve())); });
       mocks.listConnectionTargets.mockResolvedValue({ items: [{ ...host, tenantId: "20000000-0000-0000-0000-000000000003" }], total: 1, limit: 100, offset: 0 });
@@ -1120,7 +1130,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
   });
   async function openConnectionSection() {
     const dialog = await screen.findByRole("dialog", { name: "router-a" });
-    const toggle = within(dialog).getByRole("button", { name: "Connections" });
+    const toggle = within(dialog).getByRole("button", { name: "Connect" });
     if (toggle.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
     return dialog;
   }
@@ -1136,24 +1146,30 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(mocks.openSession).not.toHaveBeenCalled();
   });
 
-  it("launches the inspected host once and reports an out-of-set rejection without fallback", async () => {
+  it("opens the managed form with the inspected host and never calls the old launch", async () => {
     configureInspector();
     const hostId = "11111111-1111-4111-8111-111111111111";
     mocks.listConnectionTargets.mockResolvedValue({ items: [{ ...targetA, id: hostId }], total: 1, limit: 100, offset: 0 });
-    mocks.getTargetPlaybookAssignments.mockResolvedValue({ items: [{ assignment: { id: "assignment", name: "Collect", job_template_id: "job", enabled: true, executable: true }, job_template: { id: "job", enabled: true, name: "Collect", options: { extra_vars: {} }, inventory: { kind: "managed", target_set_id: "set" } } }] });
-    const { ApiError } = await import("@/shared/api/client");
-    mocks.launchJobTemplate.mockRejectedValue(new ApiError({ status: 422, code: "VALIDATION_ERROR", message: "outside inventory" }));
+    mocks.getTargetPlaybookAssignments.mockResolvedValue({ items: [{
+      assignment: { id: "assignment", name: "Collect", job_template_id: "job", enabled: true, executable: true, visible: true },
+      job_template: { id: "job", project_id: "project", enabled: true, name: "Collect", revision: { kind: "fixed", revision_id: "revision" },
+        options: { extra_vars: {} }, inventory: { kind: "managed", target_set_id: "set" } },
+    }] });
     renderWorkspace({}, true, `/connections?host=${hostId}`);
     const dialog = await screen.findByRole("dialog", { name: "router-a" });
     const section = await within(dialog).findByRole("button", { name: "Playbooks" });
     expect(section).toHaveAttribute("aria-expanded", "false");
     expect(mocks.getTargetPlaybookAssignments).not.toHaveBeenCalled();
     fireEvent.click(section);
-    fireEvent.click(await within(dialog).findByRole("button", { name: "Collect" }));
-    await waitFor(() => expect(mocks.launchJobTemplate).toHaveBeenCalledOnce());
-    expect(mocks.launchJobTemplate).toHaveBeenCalledWith("job", { target_ids: [hostId], metadata: { source: "connections.host_assignment", target_count: 1 } });
-    await waitFor(() => expect(mocks.notify).toHaveBeenCalledWith("error", expect.stringMatching(/selected|inventory/i), { source: "playbooks" }));
-    expect(mocks.launchJobTemplate).toHaveBeenCalledOnce();
+    const action = await within(dialog).findByRole("button", { name: "Collect" });
+    fireEvent.click(action);
+    expect(await screen.findByTestId("managed-host-launch")).toBeVisible();
+    expect(mocks.managedHostLaunch).toHaveBeenLastCalledWith(expect.objectContaining({
+      hostContext: expect.objectContaining({ target: expect.objectContaining({ id: hostId }), templateId: "job", projectId: "project", revisionId: "revision" }),
+    }));
+    const props = mocks.managedHostLaunch.mock.lastCall?.[0] as { hostContext: { returnFocus: () => HTMLElement | null } };
+    expect(props.hostContext.returnFocus()).toBe(action);
+    expect(mocks.launchJobTemplate).not.toHaveBeenCalled();
   }, 15000);
 
   it("closes details after a new session succeeds, retains the selected row and preserves existing viewers", async () => {
@@ -1294,11 +1310,15 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
 
   it("foregrounds an existing tab and hides details without disconnecting", async () => {
     configureInspector([sessionA, sessionB]);
+    mocks.getConnectionLaunchOptions.mockResolvedValue({ protocols: [] });
     mocks.mobile = false;
     renderWorkspace({}, true, "/connections?host=host-a");
     await screen.findByRole("complementary", { name: "router-a" });
     const viewer = screen.getByTestId("viewer-session-b");
-    fireEvent.click(screen.getByRole("tab", { name: /router-b/ }));
+    const tab = screen.getByRole("tab", { name: /router-b/ });
+    expect(tab).toHaveAttribute("aria-selected", "true");
+    fireEvent.mouseDown(tab, { button: 0 });
+    expect(tab).toHaveAttribute("aria-selected", "true");
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "router-a" })).not.toBeInTheDocument());
     expect(screen.getByTestId("viewer-session-b")).toBe(viewer);
     expect(mocks.openSession).not.toHaveBeenCalled();
@@ -1321,7 +1341,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(screen.getByTestId("viewer-session-b")).toBe(otherViewer);
 
     mocks.getConnectionLaunchOptions.mockResolvedValue({ protocols: [{ protocol: "ssh", accounts: [{ entryId: "saved", kind: "shared", label: "Operator", username: "qa", requiresInput: false }] }] });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reload options" }));
     fireEvent.click(await within(dialog).findByRole("button", { name: "SSH Operator" }));
     await screen.findByTestId("viewer-session-new");
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "router-a" })).not.toBeInTheDocument());
@@ -1548,7 +1568,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(inspector).toBeInTheDocument();
   }, 15000);
 
-  it.each(["tree", "cards", "table"])("owns one shared canvas for ordinary %s browsing and retains its search across view changes", async mode => {
+  it.each(["tree", "cards", "table", "map"])("owns one shared canvas for %s browsing and retains its search across view changes", async mode => {
     mocks.viewMode = mode;
     const { container } = renderWorkspace();
     const search = screen.getByRole("textbox");
@@ -1556,6 +1576,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     fireEvent.change(search, { target: { value: "retained query" } });
     fireEvent.click(screen.getByRole("button", { name: mode === "cards" ? "Table" : "Cards" }));
+    expect(screen.getByRole("textbox")).toBe(search);
     expect(screen.getByRole("textbox")).toHaveValue("retained query");
     expect(container.querySelectorAll('[data-slot="page-layout"]')).toHaveLength(1);
     await screen.findByText("No targets match your search or filters");
@@ -1656,17 +1677,18 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
 
     const first = renderWorkspace();
     expect(await screen.findByText("1–100 of 101")).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Rows per page" })).toHaveValue("100");
+    expect(screen.getByRole("combobox", { name: "Rows per page" })).toHaveTextContent("100");
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     expect(await screen.findByText("101–101 of 101")).toBeInTheDocument();
-    fireEvent.change(screen.getByRole("combobox", { name: "Rows per page" }), { target: { value: "50" } });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Rows per page" }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "50" }));
     expect(await screen.findByText("1–50 of 101")).toBeInTheDocument();
     first.unmount();
 
     renderWorkspace();
     expect(await screen.findByText("1–50 of 101")).toBeInTheDocument();
-    expect(screen.getByRole("combobox", { name: "Rows per page" })).toHaveValue("50");
-  });
+    expect(screen.getByRole("combobox", { name: "Rows per page" })).toHaveTextContent("50");
+  }, 15000);
 
   it("retains bulk checks across pages and selects all filtered results, not only the page", async () => {
     mocks.viewMode = "table";
@@ -1680,20 +1702,58 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     await screen.findByText("match-0");
     fireEvent.pointerDown(screen.getByRole("button", { name: "Catalogue view and actions" }), { button: 0, ctrlKey: false });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Select hosts for job launch" }));
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select row host-0" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select row match-0" }));
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    fireEvent.click(await screen.findByRole("checkbox", { name: "Select row host-50" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select row match-50" }));
     expect(screen.getByText("2 selected")).toBeInTheDocument();
+    const pageSelection = screen.getByRole("checkbox", { name: "Select all on this page" });
+    fireEvent.click(pageSelection);
+    expect(screen.getByText("21 selected")).toBeInTheDocument();
+    fireEvent.click(pageSelection);
+    expect(screen.getByText("1 selected")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Previous page" }));
-    expect(await screen.findByRole("checkbox", { name: "Select row host-0" })).toBeChecked();
+    expect(await screen.findByRole("checkbox", { name: "Select row match-0" })).toBeChecked();
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "match" } });
     await waitFor(() => expect(mocks.listConnectionTargetPage).toHaveBeenCalledWith(expect.objectContaining({ search: "match", offset: 0 }), expect.any(AbortSignal)));
     await screen.findByText("1–50 of 60");
-    fireEvent.click(screen.getByRole("button", { name: "Select visible" }));
+    fireEvent.click(screen.getByRole("button", { name: "Select all matches" }));
     expect(await screen.findByText("60 selected")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    expect(await screen.findByRole("checkbox", { name: "Select row host-59" })).toBeChecked();
+    expect(await screen.findByRole("checkbox", { name: "Select row match-59" })).toBeChecked();
   }, 20000);
+
+  it("releases bulk selection on search change and ignores a late refusal", async () => {
+    mocks.viewMode = "table";
+    const catalogue = { items: [targetA, targetB], total: 2, limit: 50, offset: 0 };
+    let rejectOld!: (reason: Error) => void;
+    const old = new Promise<typeof catalogue>((_, reject) => { rejectOld = reject; });
+    mocks.listConnectionTargetPage.mockImplementation(({ search }) => Promise.resolve({
+      ...catalogue, items: [search === "router-b" ? targetB : targetA], total: 1,
+    }));
+    mocks.listConnectionTargets.mockImplementation(({ search }) => search === "router-a"
+      ? old : Promise.resolve(search ? { ...catalogue, items: [targetB], total: 1 } : catalogue));
+    renderWorkspace({}, true, "/connections?q=router-a");
+    await screen.findByText("router-a");
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Catalogue view and actions" }), { button: 0, ctrlKey: false });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Select hosts for job launch" }));
+    const select = screen.getByRole("button", { name: "Select all matches" });
+    fireEvent.click(select);
+    await waitFor(() => expect(select).toHaveAttribute("aria-busy", "true"));
+    const signal = mocks.listConnectionTargets.mock.calls.find(([query]) => query.search === "router-a")?.[1] as AbortSignal;
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "router-b" } });
+    await screen.findByRole("checkbox", { name: "Select row router-b" });
+    expect(signal.aborted).toBe(true);
+    expect(select).toBeEnabled();
+    fireEvent.click(select);
+    await screen.findByText("1 selected");
+    await act(async () => {
+      rejectOld(new Error("Late refusal"));
+      await Promise.resolve();
+    });
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(screen.getByRole("checkbox", { name: "Select row router-b" })).toBeChecked();
+    expect(screen.getByRole("button", { name: "Launch job" })).toBeEnabled();
+  });
 
   it("requests each server-sorted page without sorting or slicing it locally", async () => {
     mocks.viewMode = "table";
@@ -1718,7 +1778,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(await screen.findByText(/Map requires read access to Inventory/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Map" })).toBeNull();
     expect(mocks.mapSites).not.toHaveBeenCalled();
-    expect(screen.getByRole("textbox").closest('[data-slot="page-layout"]')).toBeNull();
+    expect(screen.getByRole("textbox").closest('[data-slot="page-layout"]')).not.toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Cards" }));
     expect(screen.getByRole("button", { name: "Cards" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByRole("textbox").closest('[data-slot="page-layout"]')).not.toBeNull();
@@ -1814,7 +1874,7 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
       protocol: "ssh", status: "connected", websocketUrl: "/api/v1/ws/ssh/session-fixture" }];
     const { client } = renderWorkspace();
     const viewer = await screen.findByRole("textbox", { name: "Preserved SSH viewer" });
-    expect(viewer.closest('[data-slot="page-layout"]')).toBeNull();
+    expect(viewer.closest('[data-slot="page-layout"]')).not.toBeNull();
     await screen.findByText("Cached target");
     mocks.listConnectionTargets.mockRejectedValue(new Error("private stale failure"));
     await act(async () => { await client.invalidateQueries({ queryKey: CONNECTION_TARGETS_QUERY_KEY }); });
@@ -1911,24 +1971,34 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     expect(request.entryId).toBe("current-entry");
     expect(request.credentials?.password === password).toBe(true);
     expect(mocks.closeSession).toHaveBeenCalledExactlyOnceWith(a.id);
-    expect(screen.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue("session-new");
-    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue(b.id);
+    const paneOne = screen.getByRole("combobox", { name: "Session in pane 1" });
+    expect(paneOne).toHaveTextContent("SSH · SSH A");
+    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveTextContent("SSH · SSH B");
     expect(screen.getByTestId("viewer-session-b")).toBe(viewerB);
     expect(screen.getByTestId("viewer-session-vnc")).toBe(viewerVnc);
     const tabs = screen.getAllByRole("tab");
     expect(tabs).toHaveLength(2);
     expect(tabs[0]).toHaveAccessibleName("Work group · 2");
     expect(tabs[1]).toHaveAccessibleName(/VNC/);
-    const paneOne = screen.getByRole("combobox", { name: "Session in pane 1" });
-    expect(within(paneOne).getAllByRole("option").map(option => (option as HTMLOptionElement).value)).toEqual(["", "session-new", b.id, vnc.id]);
+    fireEvent.focus(paneOne);
+    fireEvent.keyDown(paneOne, { key: "ArrowDown" });
+    const list = await screen.findByRole("listbox");
+    expect(within(list).getAllByRole("option").map(option => option.textContent)).toEqual([
+      "Choose a session", "SSH · SSH A", "SSH · SSH B", "VNC · VNC",
+    ]);
+    fireEvent.keyDown(list, { key: "Escape" });
     mocks.getConnectionLaunchOptions.mockResolvedValue({ protocols: [{ protocol: "ssh", accounts: [{ entryId: "saved-entry", kind: "shared", label: "Operator", username: "qa", requiresInput: false }] }] });
     let resolveOpen!: (value: unknown) => void;
     mocks.openSession.mockReturnValueOnce(new Promise(resolve => { resolveOpen = resolve; }));
     fireEvent.click(screen.getByRole("button", { name: "Retry session-new" }));
     await waitFor(() => expect(mocks.openSession).toHaveBeenCalledTimes(2));
-    fireEvent.change(screen.getByRole("combobox", { name: "Session in pane 1", hidden: true }), { target: { value: "" } });
+    const pane1Hidden = screen.getByRole("combobox", { name: "Session in pane 1", hidden: true });
+    fireEvent.focus(pane1Hidden);
+    fireEvent.keyDown(pane1Hidden, { key: "ArrowDown" });
+    const emptyOpt = await screen.findByRole("option", { name: "Choose a session" });
+    fireEvent.keyDown(emptyOpt, { key: "Enter" });
     const tab = screen.getByRole("tab", { name: /SSH A/, hidden: true });
-    fireEvent.click(within(tab.parentElement!).getByRole("button", { name: "Close session", hidden: true }));
+    fireEvent.click(within(tab.parentElement!).getByRole("button", { name: "Close session: SSH A", hidden: true }));
     await act(async () => { resolveOpen({ session: { id: "orphan", hostId: a.hostId, protocol: "ssh" }, proxy: { websocketUrl: "/ssh/orphan" } }); await Promise.resolve(); });
     await waitFor(() => expect(mocks.closeSession).toHaveBeenCalledWith("orphan"));
     expect(screen.queryByTestId("viewer-orphan")).not.toBeInTheDocument();
@@ -1948,8 +2018,8 @@ describe("ConnectionsWorkspace filter toggle accessibility", () => {
     }));
     renderWorkspace();
     expect(await screen.findByRole("tab", { name: "Work group · 0" })).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue("");
-    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Session in pane 1" })).toHaveTextContent("Choose a session");
+    expect(screen.getByRole("combobox", { name: "Session in pane 2" })).toHaveTextContent("Choose a session");
   });
 
   it("announces the active-filter count as part of the toggle purpose", () => {

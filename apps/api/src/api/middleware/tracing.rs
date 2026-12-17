@@ -7,7 +7,7 @@ use crate::api::middleware::metrics::RequestMetricsContext;
 use crate::api::middleware::request_id::RequestId;
 use piping_inventory_domain::observability::{
     EventFields, LogLevel, attach_parent_context_from_headers, http_request_span, instrument_span,
-    log_error_event, log_event, log_operation_completion,
+    log_error_event, log_event, log_operation_completion, record_http_response,
 };
 
 /// Middleware to create per-request tracing span and record request metadata
@@ -72,6 +72,7 @@ pub async fn tracing_middleware(request: Request, next: Next) -> Response {
     // Execute request handler within span
     let response = instrument_span(span.clone(), next.run(request)).await;
     let status = response.status().as_u16();
+    record_http_response(&span, status);
 
     if status >= 500 {
         let error_fields = EventFields::default()

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::api::connection_target_visibility::resolve_inventory_read_context;
 use crate::api::middleware::auth::AuthContext;
 use crate::api::middleware::error::handle_app_error;
 use crate::api::middleware::request_id::RequestId;
@@ -18,13 +19,14 @@ use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAu
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
-use crate::contexts::sync::domain::{
+use piping_sync::domain::{
     Provider, ProviderType, SYNC_PROVIDER_CONSUMER_TYPE, SYNC_PROVIDER_FIELD_KEY_API_TOKEN,
     SYNC_PROVIDER_FIELD_KEY_WEBHOOK_SECRET, SourceBootstrapState, SourceBootstrapStateStatus,
 };
-use crate::contexts::sync::infrastructure::{
+use piping_sync::infrastructure::{
     PROVIDER_COLUMNS, ProviderListFilter, ProviderRepository, SourceBootstrapStateRepository,
 };
+use piping_inventory_domain::access_control::application::PolicyEvaluationServiceType;
 use piping_inventory_domain::access_control::domain::principal::{
     ServicePrincipalScope, ServicePrincipalStatus,
 };
@@ -203,8 +205,12 @@ pub async fn list_providers(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let filter = match source_list_filter(&query) {
+    let mut filter = match source_list_filter(&query) {
         Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    filter.readable_sources = match readable_source_ids(&state, &request_context).await {
+        Ok(ids) => Some(ids),
         Err(error) => return handle_app_error(error),
     };
     let total = match state
@@ -263,6 +269,7 @@ fn source_list_filter(query: &SourceListQuery) -> Result<ProviderListFilter, App
         provider_type,
         is_enabled,
         search: query.search.clone(),
+        readable_sources: None,
     })
 }
 
@@ -359,12 +366,12 @@ pub async fn get_provider(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    match state.services.source_service.get_source(provider_id).await {
-        Ok(Some(provider)) => match source_to_response(&state, provider).await {
-            Ok(response) => (StatusCode::OK, Json(response)).into_response(),
-            Err(error) => handle_app_error(error),
-        },
-        Ok(None) => handle_app_error(AppError::NotFound("Provider not found".to_string())),
+    let provider = match load_readable_source(&state, &request_context, provider_id).await {
+        Ok(provider) => provider,
+        Err(error) => return handle_app_error(error),
+    };
+    match source_to_response(&state, provider).await {
+        Ok(response) => (StatusCode::OK, Json(response)).into_response(),
         Err(error) => handle_app_error(error),
     }
 }
@@ -450,6 +457,18 @@ pub(super) async fn ensure_source_resource(
         .await
 }
 
+pub(super) async fn load_addressed_source(
+    state: &AppState,
+    request: &RequestContext,
+    id: Uuid,
+    action: Action,
+) -> Result<Provider, AppError> {
+    let provider = state.services.source_service.get_source(id).await?;
+    let domain_id = provider.as_ref().map(|source| source.domain_id);
+    ensure_source_resource(state, request, id, action, domain_id).await?;
+    provider.ok_or_else(|| AppError::NotFound("Provider not found".into()))
+}
+
 pub(super) fn source_policy_target(
     id: Uuid,
     persisted_domain_id: Option<Uuid>,
@@ -461,6 +480,57 @@ pub(super) fn source_policy_target(
         )])
     });
     (format!("inventory:source:{id}"), attributes)
+}
+
+/// Resolve the persisted source and require addressed Read independently of
+/// any collection or execution permission.
+pub(super) async fn load_readable_source(
+    state: &AppState,
+    request: &RequestContext,
+    provider_id: Uuid,
+) -> Result<Provider, AppError> {
+    let provider = state
+        .services
+        .source_service
+        .get_source(provider_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Provider not found".into()))?;
+    ensure_source_resource(
+        state,
+        request,
+        provider.id,
+        Action::Read,
+        Some(provider.domain_id),
+    )
+    .await?;
+    Ok(provider)
+}
+
+/// Apply the addressed policy to one request's source set before SQL counts
+/// or pagination. Denial excludes a source; other errors fail the read.
+pub(super) async fn readable_source_ids(
+    state: &AppState,
+    request: &RequestContext,
+) -> Result<Vec<Uuid>, AppError> {
+    let addresses = state.repositories.sync_providers.source_addresses().await?;
+    let read_context = resolve_inventory_read_context(state, request).await?;
+    let mut readable = Vec::with_capacity(addresses.len());
+    for (id, domain_id) in addresses {
+        let (resource, attributes) = source_policy_target(id, Some(domain_id));
+        match PolicyEvaluationServiceType::ensure_access_with_resolved_policies(
+            read_context.policies(),
+            request,
+            Action::Read,
+            ResourceType::Inventory,
+            Some(&resource),
+            attributes,
+        ) {
+            Ok(()) => readable.push(id),
+            Err(AppError::Forbidden(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(readable)
 }
 
 async fn ensure_principal_resource(
@@ -627,11 +697,14 @@ pub async fn update_provider(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let current = match state.services.source_service.get_source(provider_id).await {
-        Ok(Some(value)) => value,
-        Ok(None) => return handle_app_error(AppError::NotFound("Provider not found".to_string())),
-        Err(error) => return handle_app_error(error),
-    };
+    let current =
+        match load_addressed_source(&state, &request_context, provider_id, Action::Update).await {
+            Ok(value) => value,
+            Err(error) => return handle_app_error(error),
+        };
+    // The server-captured snapshot the PATCH is applied to; the repository
+    // refuses the full-row update if another writer committed first.
+    let expected = current.clone();
 
     let updated = Provider {
         id: current.id,
@@ -646,7 +719,12 @@ pub async fn update_provider(
         is_enabled: is_enabled.unwrap_or(current.is_enabled),
     };
 
-    let updated = match state.services.source_service.update_source(updated).await {
+    let updated = match state
+        .services
+        .source_service
+        .update_source(expected, updated)
+        .await
+    {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -698,6 +776,11 @@ pub async fn delete_provider(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    if let Err(error) =
+        load_addressed_source(&state, &request_context, provider_id, Action::Delete).await
+    {
+        return handle_app_error(error);
+    }
     match state
         .services
         .source_service
@@ -1162,10 +1245,7 @@ async fn source_to_response(
     Ok(SourceResponse {
         id: provider.id.to_string(),
         name: provider.name,
-        provider_type: match provider.provider_type {
-            ProviderType::Netbox => "netbox".to_string(),
-            ProviderType::Custom => "custom".to_string(),
-        },
+        provider_type: provider.provider_type.as_str().to_string(),
         config: sanitize_provider_config(provider.config),
         is_enabled: provider.is_enabled,
         secret_fields,
@@ -1208,6 +1288,7 @@ fn parse_provider_type(value: &str) -> Result<ProviderType, AppError> {
     match value {
         "netbox" => Ok(ProviderType::Netbox),
         "custom" => Ok(ProviderType::Custom),
+        "proxmox" => Ok(ProviderType::Proxmox),
         other => Err(AppError::Validation(format!(
             "Unknown provider_type '{}'",
             other

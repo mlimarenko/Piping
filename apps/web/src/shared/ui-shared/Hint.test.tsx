@@ -67,6 +67,15 @@ describe("Hint", () => {
     expect(screen.getByRole("tooltip")).toHaveTextContent("Unavailable");
   });
 
+  it("can keep a disabled action out of the tab order while preserving its name", () => {
+    render(<Hint content="Unavailable" tabStopWhenDisabled={false}><button aria-label="Move up" disabled>Up</button></Hint>);
+    const trigger = screen.getByRole("button", { name: "Move up" }).parentElement!;
+    expect(trigger).not.toHaveAttribute("tabindex");
+    expect(trigger.tabIndex).toBe(-1);
+    expect(trigger).toHaveAttribute("aria-label", "Move up");
+    expect(trigger).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("dismisses the focused hint with Escape without activating the action", async () => {
     render(<Hint content="Edit"><button aria-label="Edit">✎</button></Hint>);
     const button = screen.getByRole("button", { name: "Edit" });

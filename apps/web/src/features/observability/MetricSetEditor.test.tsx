@@ -139,6 +139,19 @@ beforeEach(() => {
 });
 
 describe("MetricSetEditor item order", () => {
+  it("identifies the first visible availability metric after visibility changes", async () => {
+    api.listMetricQueries.mockResolvedValue({ items: [
+      { id: "mq-it-cpu", enabled: true, semantic: "availability" },
+      { id: "mq-it-disk", enabled: true, semantic: "availability" },
+    ], total: 2 });
+    renderEditor();
+    const list = await renderedList();
+    await waitFor(() => expect(within(rowAt(list, 0)).getByText(/controls the indicator/)).toBeInTheDocument());
+    expect(within(rowAt(list, 2)).getByText("Availability metric")).toBeInTheDocument();
+    fireEvent.click(within(rowAt(list, 0)).getByRole("switch", { name: "In list" }));
+    await waitFor(() => expect(within(rowAt(list, 2)).getByText(/controls the indicator/)).toBeInTheDocument());
+  });
+
   it("writes distinct target positions when moving an item down", async () => {
     renderEditor();
     const list = await renderedList();
@@ -172,7 +185,7 @@ describe("MetricSetEditor item order", () => {
     });
 
     await waitFor(() => expect(rowLabels(list)).toEqual(["mem metric", "CPU load", "Disk free"]));
-    expect(rowOrders(list)).toEqual(["0", "1", "2"]);
+    expect(rowOrders(list)).toEqual(["1", "2", "3"]);
     expect(items.map((row) => row.sort_order)).toEqual([1, 0, 2]);
   });
 
@@ -182,6 +195,7 @@ describe("MetricSetEditor item order", () => {
     renderEditor();
     const list = await renderedList();
     expect(rowLabels(list)).toEqual(["CPU load", "mem metric", "Disk free"]);
+    expect(rowOrders(list)).toEqual(["1", "2", "3"]);
 
     fireEvent.click(within(rowAt(list, 0)).getByRole("button", { name: "Move metric down" }));
 
@@ -225,6 +239,7 @@ describe("MetricSetEditor item order", () => {
     fireEvent.click(button); // what the browser dispatches for Enter/Space on a native button
     await waitFor(() => expect(api.updateMetricSetItem).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(rowLabels(list)).toEqual(["mem metric", "CPU load", "Disk free"]));
+    await waitFor(() => expect(within(rowAt(list, 1)).getByRole("button", { name: "Move metric down" })).toHaveFocus());
   });
 
   it("keeps every control locked through sequential writes and unlocks only after refresh", async () => {

@@ -1142,6 +1142,21 @@ impl Default for PlaybookRuntimeConfig {
 /// and POSTs it to `base_url`, authenticated by `shared_secret`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AnsibleRunnerConfig {
+    /// Packaged execution image supplied by the distribution.
+    #[serde(default)]
+    pub bundled_image: Option<String>,
+    /// Local Compose runner replicas; absent for other deployments.
+    #[serde(default)]
+    pub local_replicas: Option<u32>,
+    /// Trusted HTTPS ingress for outbound runners. When configured, the backend
+    /// reserves up to one additional PostgreSQL connection for outbound lease
+    /// fences. It is separate from the application pool's `max_connections`.
+    /// Env override: `PIPING_ANSIBLE_RUNNER__OUTBOUND_ORIGIN`.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nonempty_runner_origin"
+    )]
+    pub outbound_origin: Option<String>,
     /// Base URL of the sidecar (`POST {base_url}/jobs`). Env override:
     /// `PIPING_ANSIBLE_RUNNER__BASE_URL`.
     #[serde(default = "default_ansible_runner_base_url")]
@@ -1161,6 +1176,15 @@ pub struct AnsibleRunnerConfig {
     pub forks: u32,
 }
 
+fn deserialize_optional_nonempty_runner_origin<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|value| !value.is_empty()))
+}
+
 fn default_ansible_runner_base_url() -> String {
     super::constants::DEFAULT_ANSIBLE_RUNNER_BASE_URL.to_string()
 }
@@ -1176,11 +1200,26 @@ fn default_ansible_runner_forks() -> u32 {
 impl Default for AnsibleRunnerConfig {
     fn default() -> Self {
         Self {
+            bundled_image: None,
+            local_replicas: None,
+            outbound_origin: None,
             base_url: default_ansible_runner_base_url(),
             shared_secret: String::new(),
             request_timeout_ms: default_ansible_runner_request_timeout_ms(),
             forks: default_ansible_runner_forks(),
         }
+    }
+}
+
+#[cfg(test)]
+mod ansible_runner_config_tests {
+    use super::AnsibleRunnerConfig;
+
+    #[test]
+    fn unset_compose_outbound_origin_does_not_enable_control() -> Result<(), serde_json::Error> {
+        let config: AnsibleRunnerConfig = serde_json::from_str(r#"{"outbound_origin":""}"#)?;
+        assert!(config.outbound_origin.is_none());
+        Ok(())
     }
 }
 

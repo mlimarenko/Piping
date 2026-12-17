@@ -29,11 +29,13 @@ use piping_backend::api::rest::routes::mapping_specs::{
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::shared::list_query::SortSpec;
 use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
-use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
-use piping_backend::contexts::sync::infrastructure::persistence::repositories::MappingConfigurationListFilters;
-use piping_backend::contexts::sync::infrastructure::persistence::repositories::mapping_configuration_repository::MappingConfigurationScope;
-use piping_backend::contexts::sync::{
-    domain::{Provider, ProviderType},
+use piping_sync::infrastructure::persistence::repositories::MappingConfigurationListFilters;
+use piping_sync::infrastructure::persistence::repositories::mapping_configuration_repository::MappingConfigurationScope;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase, SqlxMappingConfigurationRepository,
+};
+use piping_sync::{
+    domain::{MappingRef, Provider, ProviderType},
     infrastructure::persistence::ProviderRepository,
 };
 
@@ -104,6 +106,33 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
         .await?;
     }
 
+    let queued = Uuid::from_u128(1);
+    let running = Uuid::from_u128(2);
+    let terminal = Uuid::from_u128(3);
+    let wire = format!("{allowed_rule}:1");
+    for (id, source, version, status) in [
+        (queued, allowed_source, wire.clone(), "queued"),
+        (running, allowed_source, wire.clone(), "running"),
+        (terminal, allowed_source, wire.clone(), "completed"),
+        (
+            Uuid::from_u128(4),
+            allowed_source,
+            format!("{allowed_rule}:2"),
+            "running",
+        ),
+        (Uuid::from_u128(5), hidden_source, wire.clone(), "running"),
+    ] {
+        sqlx::query(
+            "INSERT INTO sync_job (id,provider_id,mapping_version,status) VALUES ($1,$2,$3,$4)",
+        )
+        .bind(id)
+        .bind(source)
+        .bind(version)
+        .bind(status)
+        .execute(pool)
+        .await?;
+    }
+
     let list = "/api/v1/sync/mapping-configurations?search=PIP486&sort=name&limit=1";
     let allowed_detail = format!("/api/v1/sync/mapping-configurations/{allowed_rule}:1");
     let hidden_detail = format!("/api/v1/sync/mapping-configurations/{hidden_rule}:1");
@@ -115,6 +144,38 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
         format!("/api/v1/providers/{hidden_source}/mapping-configurations/{allowed_rule}/1");
     let selector_ids =
         |body: &Value| body["selection"]["filters"][source_kind]["include_ids"].clone();
+
+    let admin_list = format!("{list}&provider_id={allowed_source}");
+    for path in [admin_list.as_str(), allowed_detail.as_str()] {
+        let (status, body) = common::request_with_auth(
+            &harness.app,
+            "GET",
+            path,
+            None,
+            Some(harness.cookie.as_str()),
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let value: Value = serde_json::from_slice(&body)?;
+        let item = if path == admin_list {
+            &value["items"][0]
+        } else {
+            &value
+        };
+        assert_eq!(item["in_flight_job_count"], 2);
+        assert_eq!(item["in_flight_job_id"], json!(running));
+    }
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sync/jobs/{running}"),
+        None,
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
 
     for (index, grants) in [
         vec![
@@ -128,19 +189,8 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
             "effect":"allow","actions":["READ"],"resources":[format!("inventory:source:{allowed_source}")]
         })],
     ].into_iter().enumerate() {
-        let user = Uuid::now_v7();
-        let username = format!("pip486-reader-{index}");
-        sqlx::query(
-            "INSERT INTO identity_user (id,username,email,status,auth_source) \
-             VALUES($1,$2,$3,'active','local')",
-        )
-        .bind(user).bind(&username).bind(format!("{username}@test.local")).execute(pool).await?;
-        sqlx::query(
-            "INSERT INTO auth_user_credential (user_id,password_hash,password_changed_at) \
-             SELECT $1,c.password_hash,now() FROM auth_user_credential c \
-             JOIN identity_user u ON u.id=c.user_id WHERE u.username=$2",
-        )
-        .bind(user).bind(TEST_ADMIN_USERNAME).execute(pool).await?;
+        let actor = isolated_app::LocalActor::create(harness).await?;
+        let user = actor.id;
 
         for (grant_index, mut grant) in grants.into_iter().enumerate() {
             grant["name"] = json!(format!("PIP486 reader {index} policy {grant_index}"));
@@ -154,9 +204,7 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
             ).await?;
             assert!(status.is_success(), "{status}: {}", String::from_utf8_lossy(&body));
         }
-        let cookie = common::login_and_get_cookie(
-            &harness.app, &username, common::TEST_ADMIN_PASSWORD,
-        ).await.ok_or("fixture reader login failed")?;
+        let cookie = actor.login(harness).await?;
 
         let get = |path: &str| {
             // The request owns its URI for the future.
@@ -173,6 +221,13 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
         assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(page["items"][0]["logical_id"], json!(allowed_rule));
         assert_eq!(selector_ids(&page["items"][0]), json!(["allowed-external-id"]));
+        if index == 0 {
+            assert_eq!(page["items"][0]["in_flight_job_count"], 2);
+            assert_eq!(page["items"][0]["in_flight_job_id"], json!(running));
+        } else {
+            assert_eq!(page["items"][0]["in_flight_job_count"], 0);
+            assert!(page["items"][0].get("in_flight_job_id").is_none());
+        }
         for (path, expected) in [
             (allowed_detail.as_str(), StatusCode::OK),
             (allowed_by_provider.as_str(), StatusCode::OK),
@@ -183,7 +238,17 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
             let (status, body) = get(path).await?;
             assert_eq!(status, expected, "{path}: {}", String::from_utf8_lossy(&body));
             if status == StatusCode::OK {
-                assert_eq!(selector_ids(&serde_json::from_slice(&body)?), json!(["allowed-external-id"]));
+                let value: Value = serde_json::from_slice(&body)?;
+                assert_eq!(selector_ids(&value), json!(["allowed-external-id"]));
+                if path == allowed_detail {
+                    if index == 0 {
+                        assert_eq!(value["in_flight_job_count"], 2);
+                        assert_eq!(value["in_flight_job_id"], json!(running));
+                    } else {
+                        assert_eq!(value["in_flight_job_count"], 0);
+                        assert!(value.get("in_flight_job_id").is_none());
+                    }
+                }
             } else {
                 assert!(!String::from_utf8_lossy(&body).contains("hidden-external-id"));
             }
@@ -199,6 +264,8 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
         }
 
         if index == 0 {
+            let (status, _) = get(&format!("/api/v1/sync/jobs/{}", Uuid::from_u128(5))).await?;
+            assert_eq!(status, StatusCode::FORBIDDEN);
             let (status, body) = common::request_with_auth(
                 &harness.app, "PATCH", &hidden_detail, Some(r#"{"name":"not visible"}"#), Some(cookie.as_str()), None,
             ).await?;
@@ -210,6 +277,33 @@ async fn assert_selector_visibility(harness: &isolated_app::Harness) -> TestResu
             assert!(!String::from_utf8_lossy(&body).contains("hidden-external-id"));
         }
     }
+    sqlx::query("UPDATE sync_job SET status = 'completed' WHERE id = ANY($1)")
+        .bind(vec![queued, running])
+        .execute(pool)
+        .await?;
+    let (status, body) = common::request_with_auth(
+        &harness.app,
+        "GET",
+        &allowed_detail,
+        None,
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let value: Value = serde_json::from_slice(&body)?;
+    assert_eq!(value["in_flight_job_count"], 0);
+    assert_eq!(value.get("in_flight_job_id"), Some(&Value::Null));
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "GET",
+        &format!("/api/v1/sync/jobs/{running}"),
+        None,
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
     Ok(())
 }
 
@@ -422,14 +516,15 @@ async fn sync_mapping_list_honors_logical_id_sort_filter_and_rejects_bad_sort()
         payload.get("message").and_then(Value::as_str),
         Some("Invalid sort key \"__bad__\"")
     );
-    use piping_backend::contexts::sync::domain::AbsencePolicy;
+    use piping_sync::domain::AbsencePolicy;
     let repo = &state.repositories.sync_mapping_configurations;
-    let first = repo.get(logical_a()?, 1).await?.expect("first version");
+    let first = repo.get(logical_a()?, 2).await?.expect("active version");
     assert_eq!(first.absence_policy, AbsencePolicy::RetainAndReport);
     let mut next = first.clone();
     next.version_id = 3;
     next.absence_policy = AbsencePolicy::DeleteSourceOwned;
-    repo.insert_new_version(&next, &[], &[]).await?;
+    repo.insert_new_version(&next, &[], &[], MappingVersionBase::FromVersion(2))
+        .await?;
     let stored = repo
         .get_document(logical_a()?, 3)
         .await?
@@ -444,7 +539,8 @@ async fn sync_mapping_list_honors_logical_id_sort_filter_and_rejects_bad_sort()
     );
     let mut clone = next.clone();
     clone.version_id = 4;
-    repo.insert_new_version(&clone, &[], &[]).await?;
+    repo.insert_new_version(&clone, &[], &[], MappingVersionBase::FromVersion(3))
+        .await?;
     assert_eq!(
         repo.get(logical_a()?, 4)
             .await?
@@ -627,7 +723,7 @@ async fn ensure_mapping_configuration_schema(
 
     // Schema is provisioned by the consolidated baseline; apply it if a bare
     // pool slipped through without migrations.
-    piping_backend::storage::database::migrations::run_migrations(pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(pool).await?;
 
     Ok(())
 }
@@ -653,7 +749,699 @@ async fn ensure_identity_group_membership_schema(
 
     // Schema is provisioned by the consolidated baseline; apply it if a bare
     // pool slipped through without migrations.
-    piping_backend::storage::database::migrations::run_migrations(pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(pool).await?;
+
+    Ok(())
+}
+
+async fn seed_http_rule(
+    pool: &PgPool,
+    reference: MappingRef,
+    source_provider_id: Uuid,
+    source_entity: &str,
+    target_entity: &str,
+    target_fields: &[&str],
+) -> TestResult {
+    sqlx::query(
+        "INSERT INTO mapping_configurations \
+         (logical_id, version_id, name, source_provider_id, status, direction, conflict_mode) \
+         VALUES ($1, $2, 'activation-authority-http', $3, 'active', 'pull', 'source_wins')",
+    )
+    .bind(reference.logical_id)
+    .bind(reference.version_id)
+    .bind(source_provider_id)
+    .execute(pool)
+    .await?;
+    let entity_mapping_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO entity_mappings \
+         (id, mapping_config_logical_id, mapping_config_version_id, \
+          source_entity, target_entity, enabled) \
+         VALUES ($1, $2, $3, $4, $5, true)",
+    )
+    .bind(entity_mapping_id)
+    .bind(reference.logical_id)
+    .bind(reference.version_id)
+    .bind(source_entity)
+    .bind(target_entity)
+    .execute(pool)
+    .await?;
+    for target_field in target_fields {
+        sqlx::query(
+            "INSERT INTO field_mappings \
+             (id, entity_mapping_id, source_field, target_field, forward_transform) \
+             VALUES ($1, $2, $3, $3, $4)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(entity_mapping_id)
+        .bind(*target_field)
+        .bind(json!({"op": "identity", "args": [{"field": *target_field}]}))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn seed_http_binding(
+    pool: &PgPool,
+    domain_id: Uuid,
+    source_entity: &str,
+    external_id: &str,
+    target_entity: &str,
+    local_id: Uuid,
+) -> TestResult {
+    sqlx::query(
+        "INSERT INTO sync_inventory_binding \
+         (domain_id, source_entity, external_id, target_entity, local_id) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(domain_id)
+    .bind(source_entity)
+    .bind(external_id)
+    .bind(target_entity)
+    .bind(local_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+fn activation_patch(source_entity: &str, target_entity: &str, fields: &[&str]) -> Value {
+    json!({
+        "entity_mappings": [{
+            "source_entity": source_entity,
+            "target_entity": target_entity,
+            "enabled": true,
+            "field_mappings": fields.iter().map(|field| json!({
+                "source_field": field,
+                "target_field": field,
+                "forward_transform": {"op": "identity", "args": [{"field": field}]},
+            })).collect::<Vec<_>>(),
+        }],
+    })
+}
+
+/// HTTP activation fixture: a proven field overlap returns a value-free 409 and
+/// never publishes the refused version; the previous active version stays.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn activation_field_authority_returns_value_free_conflict_and_keeps_prior_version()
+-> TestResult {
+    let harness = isolated_app::harness("pip469_activation_http", 43).await?;
+    let result = assert_activation_field_authority_http(&harness).await;
+    let cleanup = isolated_app::shutdown(harness).await;
+    result?;
+    cleanup
+}
+
+async fn assert_activation_field_authority_http(harness: &isolated_app::Harness) -> TestResult {
+    let pool = &harness.state.db_pool;
+    let source_domain = Uuid::now_v7();
+    let foreign_domain = Uuid::now_v7();
+    for (id, name, kind) in [
+        (
+            source_domain,
+            "activation-http-source",
+            ProviderType::Netbox,
+        ),
+        (
+            foreign_domain,
+            "activation-http-foreign",
+            ProviderType::Proxmox,
+        ),
+    ] {
+        harness
+            .state
+            .repositories
+            .sync_providers
+            .create(Provider {
+                id,
+                domain_id: id,
+                name: name.into(),
+                provider_type: kind,
+                config: json!({}),
+                is_enabled: true,
+            })
+            .await?;
+    }
+
+    let target = "piping.inventory.virtualmachine";
+    let source_entity = "virtualization.virtual-machines";
+    let shared_local_id = Uuid::now_v7();
+    let logical_id = Uuid::now_v7();
+    let foreign_logical_id = Uuid::now_v7();
+    seed_http_rule(
+        pool,
+        MappingRef::new(logical_id, 1),
+        source_domain,
+        source_entity,
+        target,
+        &["name"],
+    )
+    .await?;
+    seed_http_rule(
+        pool,
+        MappingRef::new(foreign_logical_id, 1),
+        foreign_domain,
+        "pve.qemu-vms",
+        target,
+        &["vcpus"],
+    )
+    .await?;
+    seed_http_binding(
+        pool,
+        source_domain,
+        source_entity,
+        "vm-1",
+        target,
+        shared_local_id,
+    )
+    .await?;
+    seed_http_binding(
+        pool,
+        foreign_domain,
+        "pve.qemu-vms",
+        "pve-1",
+        target,
+        shared_local_id,
+    )
+    .await?;
+
+    // A disjoint own version change publishes.
+    let payload = activation_patch(source_entity, target, &["name", "comments"]).to_string();
+    let (status, body) = common::request_with_auth(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/sync/mapping-configurations/{logical_id}:1"),
+        Some(payload.as_str()),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+
+    // Adding the foreign field on the same shared row is a value-free 409.
+    let payload =
+        activation_patch(source_entity, target, &["name", "comments", "vcpus"]).to_string();
+    let (status, body) = common::request_with_auth(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/sync/mapping-configurations/{logical_id}:2"),
+        Some(payload.as_str()),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        body_text.contains("sync.mapping_field_authority_conflict"),
+        "{body_text}"
+    );
+    assert!(
+        !body_text.contains("vcpus")
+            && !body_text.contains("pve")
+            && !body_text.contains(&foreign_domain.to_string()),
+        "the refusal must not disclose foreign fields or sources: {body_text}"
+    );
+
+    let versions: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT version_id, status FROM mapping_configurations \
+         WHERE logical_id = $1 ORDER BY version_id",
+    )
+    .bind(logical_id)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        versions,
+        vec![(1, "retired".to_string()), (2, "active".to_string())],
+        "the refused version must not replace the current active head; the superseded v1 stays historical"
+    );
+
+    Ok(())
+}
+
+/// A fresh PATCH based on a retired version must not recreate a revoked field
+/// list. The persistence owner compares the requested base with the active head
+/// inside the publication transaction.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn patch_to_retired_mapping_version_is_refused() -> TestResult {
+    let harness = isolated_app::harness("pip486_rule_head_patch", 44).await?;
+    let result = assert_retired_patch_refused(&harness).await;
+    let cleanup = isolated_app::shutdown(harness).await;
+    result?;
+    cleanup
+}
+
+async fn assert_retired_patch_refused(harness: &isolated_app::Harness) -> TestResult {
+    let pool = &harness.state.db_pool;
+    let provider = Uuid::now_v7();
+    harness
+        .state
+        .repositories
+        .sync_providers
+        .create(Provider {
+            id: provider,
+            domain_id: provider,
+            name: "rule-head-patch".into(),
+            provider_type: ProviderType::Netbox,
+            config: json!({"sync_mode": "pull_only"}),
+            is_enabled: true,
+        })
+        .await?;
+
+    let target = "piping.inventory.virtualmachine";
+    let source = "virtualization.virtual-machines";
+    let logical_id = Uuid::now_v7();
+    seed_http_rule(
+        pool,
+        MappingRef::new(logical_id, 1),
+        provider,
+        source,
+        target,
+        &["name"],
+    )
+    .await?;
+    let repository = SqlxMappingConfigurationRepository::new(pool.clone());
+    repository.retire(logical_id, 1, provider).await?;
+    seed_http_rule(
+        pool,
+        MappingRef::new(logical_id, 2),
+        provider,
+        source,
+        target,
+        &["vcpus"],
+    )
+    .await?;
+
+    let (status, body) = common::request_with_auth(
+        &harness.app,
+        "PATCH",
+        &format!("/api/v1/sync/mapping-configurations/{logical_id}:1"),
+        Some("{}"),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let body_text = String::from_utf8_lossy(&body);
+    assert!(
+        body_text.contains("sync.mapping_revision_conflict"),
+        "{body_text}"
+    );
+    assert!(
+        !body_text.contains("name") && !body_text.contains("vcpus"),
+        "the refusal must not expose a field list: {body_text}"
+    );
+
+    let versions: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT version_id, status FROM mapping_configurations \
+         WHERE logical_id = $1 ORDER BY version_id",
+    )
+    .bind(logical_id)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        versions,
+        vec![(1, "retired".to_string()), (2, "active".to_string())],
+        "a stale patch must not publish a new head"
+    );
+
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "DELETE",
+        &format!("/api/v1/sync/mapping-configurations/{logical_id}:1"),
+        None,
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "deleting a historical version must stay opaque"
+    );
+    let current: (i32, String) = sqlx::query_as(
+        "SELECT version_id, status FROM mapping_configurations \
+         WHERE logical_id = $1 AND status = 'active'",
+    )
+    .bind(logical_id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        current,
+        (2, "active".to_string()),
+        "deleting history must not retire the current record"
+    );
+
+    let body = json!({
+        "name": "provider-version",
+        "source_provider_id": provider,
+        "target": {"kind": "local_inventory"},
+        "direction": "pull",
+        "conflict_mode": "source_wins",
+        "entity_mappings": [{
+            "source_entity": source,
+            "target_entity": target,
+            "field_mappings": [{
+                "source_field": "name",
+                "target_field": "name",
+                "forward_transform": {"op": "identity", "args": [{"field": "name"}]},
+            }],
+        }],
+    })
+    .to_string();
+    let path = format!("/api/v1/providers/{provider}/mapping-configurations/{logical_id}/versions");
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "POST",
+        &path,
+        Some(body.as_str()),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert!(
+        status.is_client_error(),
+        "the provider version endpoint must require expected_version"
+    );
+    let (status, response_body) = common::request_with_auth(
+        &harness.app,
+        "POST",
+        &format!("{path}?expected_version=1"),
+        Some(body.as_str()),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        String::from_utf8_lossy(&response_body).contains("sync.mapping_revision_conflict"),
+        "a stale provider base must be refused by the same owner"
+    );
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "POST",
+        &format!("{path}?expected_version=2"),
+        Some(body.as_str()),
+        Some(harness.cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the latest editable base must publish the next head"
+    );
+    let versions: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT version_id, status FROM mapping_configurations \
+         WHERE logical_id = $1 ORDER BY version_id",
+    )
+    .bind(logical_id)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        versions,
+        vec![
+            (1, "retired".to_string()),
+            (2, "retired".to_string()),
+            (3, "active".to_string())
+        ],
+        "the provider version path must retire the previous active head"
+    );
+
+    Ok(())
+}
+
+/// Source Read is not a mutation grant. A readable mapping with a denied
+/// addressed Update/Delete cannot be retired or replaced, while another source
+/// with the same global capability still works.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn addressed_source_mutation_denies_retire_and_replacement() -> TestResult {
+    let harness = isolated_app::harness("pip486_addressed_mutation", 45).await?;
+    let result = assert_addressed_source_mutation(&harness).await;
+    let cleanup = isolated_app::shutdown(harness).await;
+    result?;
+    cleanup
+}
+
+async fn assert_addressed_source_mutation(harness: &isolated_app::Harness) -> TestResult {
+    let pool = &harness.state.db_pool;
+    let denied_provider = Uuid::now_v7();
+    let allowed_provider = Uuid::now_v7();
+    for (id, name) in [
+        (denied_provider, "addressed-denied"),
+        (allowed_provider, "addressed-allowed"),
+    ] {
+        harness
+            .state
+            .repositories
+            .sync_providers
+            .create(Provider {
+                id,
+                domain_id: id,
+                name: name.into(),
+                provider_type: ProviderType::Netbox,
+                config: json!({"sync_mode": "pull_only"}),
+                is_enabled: true,
+            })
+            .await?;
+    }
+
+    let target = "piping.inventory.virtualmachine";
+    let source = "virtualization.virtual-machines";
+    let denied_logical = Uuid::now_v7();
+    let allowed_logical = Uuid::now_v7();
+    seed_http_rule(
+        pool,
+        MappingRef::new(denied_logical, 1),
+        denied_provider,
+        source,
+        target,
+        &["name"],
+    )
+    .await?;
+    seed_http_rule(
+        pool,
+        MappingRef::new(allowed_logical, 1),
+        allowed_provider,
+        source,
+        target,
+        &["name"],
+    )
+    .await?;
+
+    let actor = isolated_app::LocalActor::create(harness).await?;
+    let user = actor.id;
+
+    for (index, mut grant) in [
+        json!({
+            "effect": "allow",
+            "actions": ["READ", "CREATE", "UPDATE", "DELETE"],
+            "resources": ["inventory:*"],
+        }),
+        json!({
+            "effect": "deny",
+            "actions": ["CREATE", "UPDATE", "DELETE"],
+            "resources": [format!("inventory:source:{denied_provider}")],
+            "constraints": {"sync_domain_id": denied_provider},
+        }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        grant["name"] = json!(format!("PIP486 addressed mutation {index}"));
+        grant["resource_types"] = json!(["inventory"]);
+        grant["subjects"] = json!([format!("user:{user}")]);
+        grant["enabled"] = json!(true);
+        let payload = grant.to_string();
+        let (status, body) = common::request_with_auth(
+            &harness.app,
+            "POST",
+            "/api/v1/admin/access-control/policies",
+            Some(payload.as_str()),
+            Some(harness.cookie.as_str()),
+            None,
+        )
+        .await?;
+        assert!(
+            status.is_success(),
+            "{status}: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+    let cookie = actor.login(harness).await?;
+
+    let detail = format!("/api/v1/sync/mapping-configurations/{denied_logical}:1");
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "GET",
+        &detail,
+        None,
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the source must stay readable before testing mutation denial"
+    );
+
+    let provider_delete =
+        format!("/api/v1/providers/{denied_provider}/mapping-configurations/{denied_logical}/1");
+    for (method, path) in [
+        ("DELETE", detail.as_str()),
+        ("DELETE", provider_delete.as_str()),
+    ] {
+        let (status, _) = common::request_with_auth(
+            &harness.app,
+            method,
+            path,
+            None,
+            Some(cookie.as_str()),
+            None,
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {path} must refuse addressed source mutation, got {status}"
+        );
+    }
+    let denied_status: String = sqlx::query_scalar(
+        "SELECT status FROM mapping_configurations WHERE logical_id = $1 AND version_id = 1",
+    )
+    .bind(denied_logical)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(denied_status, "active", "a denied retire must not act");
+
+    let body = json!({
+        "name": "addressed-version",
+        "source_provider_id": denied_provider,
+        "target": {"kind": "local_inventory"},
+        "direction": "pull",
+        "conflict_mode": "source_wins",
+        "entity_mappings": [{
+            "source_entity": source,
+            "target_entity": target,
+            "field_mappings": [{
+                "source_field": "name",
+                "target_field": "name",
+                "forward_transform": {"op": "identity", "args": [{"field": "name"}]},
+            }],
+        }],
+    })
+    .to_string();
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "PATCH",
+        &detail,
+        Some("{}"),
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a denied addressed Update must not publish from PATCH"
+    );
+    let post_path = format!(
+        "/api/v1/providers/{denied_provider}/mapping-configurations/{denied_logical}/versions?expected_version=1"
+    );
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "POST",
+        &post_path,
+        Some(body.as_str()),
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a denied addressed Update must not publish from provider POST"
+    );
+    let create_body = json!({
+        "provider_id": denied_provider,
+        "name": "addressed-create",
+        "target": {"kind": "local_inventory"},
+        "direction": "pull",
+        "conflict_mode": "source_wins",
+        "entity_mappings": [{
+            "source_entity": source,
+            "target_entity": target,
+            "field_mappings": [{
+                "source_field": "name",
+                "target_field": "name",
+                "forward_transform": {"op": "identity", "args": [{"field": "name"}]},
+            }],
+        }],
+    })
+    .to_string();
+    let (status, _) = common::request_with_auth(
+        &harness.app,
+        "POST",
+        "/api/v1/sync/mapping-configurations",
+        Some(create_body.as_str()),
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a denied addressed Create must not publish a new rule"
+    );
+    let created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mapping_configurations WHERE name = 'addressed-create'",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(created, 0, "denied create must not insert a mapping");
+    let versions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM mapping_configurations WHERE logical_id = $1")
+            .bind(denied_logical)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(versions, 1, "denied mutations must not add a version");
+
+    let allowed_detail = format!("/api/v1/sync/mapping-configurations/{allowed_logical}:1");
+    let (status, body) = common::request_with_auth(
+        &harness.app,
+        "PATCH",
+        &allowed_detail,
+        Some("{}"),
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "an allowed source must still publish: {}",
+        String::from_utf8_lossy(&body)
+    );
+    let allowed_versions: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT version_id, status FROM mapping_configurations \
+         WHERE logical_id = $1 ORDER BY version_id",
+    )
+    .bind(allowed_logical)
+    .fetch_all(pool)
+    .await?;
+    assert_eq!(
+        allowed_versions,
+        vec![(1, "retired".to_string()), (2, "active".to_string())]
+    );
 
     Ok(())
 }

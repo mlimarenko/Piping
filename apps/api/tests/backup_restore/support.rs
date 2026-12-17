@@ -26,7 +26,7 @@ pub(crate) async fn suite_guard() -> OwnedMutexGuard<()> {
 
 pub(crate) async fn migrated_pool() -> Result<PgPool, TestError> {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|error| format!("run migrations: {error}"))?;
     Ok(pool)

@@ -46,7 +46,7 @@ export const PLAYBOOK_SCHEDULES_TABLE_CONFIG: PlaybooksTableConfig = {
 };
 
 export const PLAYBOOK_RUN_GROUPS_TABLE_CONFIG: PlaybooksTableConfig = {
-  sortKeys: ["started_at", "status", "duration", "total_runs"],
+  sortKeys: ["started_at", "duration"],
   filterColumns: [
     { colKey: "status", param: "status", serialize: serializeDataTableFilterValuesCsv },
   ],

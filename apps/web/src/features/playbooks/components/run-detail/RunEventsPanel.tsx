@@ -2,9 +2,10 @@ import { useMemo, useRef, useState } from "react";
 import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDown, FileText, Terminal, XCircle } from "lucide-react";
+import { FileText } from "lucide-react";
 
 import { Badge } from "@/shared/ui-primitives/badge";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import {
   listPlaybookRunArtifacts,
   type PlaybookArtifact,
@@ -16,21 +17,19 @@ import {
   isStopping,
   runStatusLabelKey,
   runStatusVariant,
-  statusPhase,
 } from "@/features/playbooks/runPhase";
 import {
   consoleOutputEvents,
   formatRunOutputEvent,
 } from "@/features/playbooks/runOutput";
-import { useAutoScroll } from "@/features/playbooks/useAutoScroll";
 import { usePlaybookRunStream } from "@/features/playbooks/usePlaybookRunStream";
 import { ArtifactViewer } from "./ArtifactViewer";
 import {
   AnsibleEventLine,
   EmptyOutputState,
   OutputEndMarker,
+  RunEventLog,
 } from "./RunOutputView";
-import { PhaseGlyph } from "./RunStatusBar";
 import { formatArtifactTypeLabel, formatSize } from "./artifactFormat";
 import { latestReadableStatusMessage } from "./runEventText";
 import { useLiveRun } from "./useLiveRun";
@@ -45,38 +44,38 @@ export function RunEventsPanel({
   run,
   panelActive,
   pollPerRun,
+  addressed = false,
+  blockedBeforeDispatch = false,
 }: {
   run: PlaybookRun;
   panelActive: boolean;
   pollPerRun: boolean;
+  addressed?: boolean;
+  blockedBeforeDispatch?: boolean;
 }) {
   const { t } = useTranslation();
+  const { scopeKey } = usePermissions();
   const [viewingArtifact, setViewingArtifact] = useState<PlaybookArtifact | null>(null);
-  const outputAnchor = useRef<HTMLDivElement>(null);
-  const artifactFocus = useCollectionPreviewFocus(outputAnchor, panelActive);
 
   const seedTerminal = isTerminalStatus(run.status);
   const live = useLiveRun(run, panelActive, pollPerRun);
 
   // Live WS stream while the run is non-terminal.
-  const stream = usePlaybookRunStream(run.id, panelActive && !seedTerminal);
+  const stream = usePlaybookRunStream(run.id, panelActive && !seedTerminal && !blockedBeforeDispatch && !addressed);
 
   const effectiveStatus = stream.status ?? live.status;
-  const phase = statusPhase(effectiveStatus);
   const terminal = isTerminalStatus(effectiveStatus);
-  const failed = effectiveStatus === "failed" || effectiveStatus === "timed_out";
   const canceled = effectiveStatus === "canceled";
-  const unreported = effectiveStatus === "unreported";
   // Stopping: cancel_requested_at is available from the polled live run data.
   const runIsStopping = isStopping(effectiveStatus, live.cancel_requested_at);
   const effectiveExitCode = stream.exitCode ?? live.exit_code ?? null;
-  const effectiveError = stream.errorMessage ?? live.error_message ?? null;
-
-  const eventsQuery = useAccumulatedRunEvents(run.id, panelActive && (!stream.isLive || terminal), terminal);
-  const polledEvents = eventsQuery.events;
+  const eventsQuery = useAccumulatedRunEvents(run.id, panelActive && !blockedBeforeDispatch && (!stream.isLive || terminal), terminal);
+  const polledEvents = useMemo(() => addressed
+    ? eventsQuery.events.filter(event => event.run_id === run.id && event.run_group_id === run.run_group_id)
+    : eventsQuery.events, [addressed, eventsQuery.events, run.id, run.run_group_id]);
   const events = useMemo(
-    () => (stream.events.length > 0 ? stream.events : polledEvents),
-    [stream.events, polledEvents],
+    () => (eventsQuery.isError || blockedBeforeDispatch ? [] : stream.events.length > 0 ? stream.events : polledEvents),
+    [eventsQuery.isError, blockedBeforeDispatch, stream.events, polledEvents],
   );
   const outputEvents = useMemo(() => consoleOutputEvents(events), [events]);
   const renderedOutputEvents = useMemo(
@@ -94,7 +93,7 @@ export function RunEventsPanel({
   );
   const statusMessage = useMemo(() => latestReadableStatusMessage(events), [events]);
   const showSpinner =
-    renderedOutputEvents.length === 0 &&
+    !blockedBeforeDispatch && !eventsQuery.isError && renderedOutputEvents.length === 0 &&
     (stream.isLive ||
       (!terminal && !eventsQuery.isError) ||
       (!stream.isLive && eventsQuery.isPending));
@@ -104,76 +103,38 @@ export function RunEventsPanel({
   else if (!terminal) emptyOutputMessage = t("playbooks.runDetail.outputEmptyRunning");
 
   const artifactsQuery = useQuery({
-    queryKey: ["playbooks", "run-artifacts", run.id],
+    queryKey: ["playbooks", "run-artifacts", run.id, scopeKey],
     queryFn: () => listPlaybookRunArtifacts(run.id, { limit: 50 }),
-    enabled: panelActive,
+    enabled: panelActive && !blockedBeforeDispatch && !eventsQuery.isError,
     refetchInterval: terminal ? false : 5000,
   });
-  const artifacts = artifactsQuery.data?.items ?? [];
+  const artifacts = blockedBeforeDispatch || eventsQuery.isError || artifactsQuery.isError ? [] : artifactsQuery.data?.items ?? [];
+  const activeArtifact = addressed && viewingArtifact
+    ? artifacts.find(artifact => artifact.id === viewingArtifact.id) ?? null
+    : viewingArtifact;
 
-  const { containerRef, userScrolled, onScroll, scrollToBottom } =
-    useAutoScroll<HTMLDivElement>(renderedOutputEvents.length);
+  const regionRef = useRef<HTMLDivElement>(null);
+  const artifactFocus = useCollectionPreviewFocus(regionRef, panelActive);
 
   return (
-    <div ref={outputAnchor} role="region" aria-label={t("playbooks.nativeConsole.events", { defaultValue: "Run events (not native output)" })} tabIndex={-1} className="flex min-h-0 flex-1 flex-col space-y-2 rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      <RunOutcomeSummary events={polledEvents} loading={eventsQuery.isPending} failed={eventsQuery.isError} />
-      {/* Per-run status row */}
-      <div className="flex flex-wrap items-center gap-2 px-0.5">
-        {failed ? (
-          <XCircle className="h-3.5 w-3.5 shrink-0 text-status-negative" />
-        ) : (
-          <PhaseGlyph phase={phase} failed={failed} canceled={canceled} unreported={unreported} className="h-3.5 w-3.5" />
-        )}
-        {runIsStopping ? (
-          <Badge variant="status-staging" className="rounded-md">
-            {t("playbooks.runStatus.stopping")}
+    <div className="min-w-0 shrink-0 space-y-2">
+      {!blockedBeforeDispatch && <RunOutcomeSummary events={polledEvents} loading={eventsQuery.isPending} failed={eventsQuery.isError} />}
+      <div className="rounded-md bg-card">
+        <div className="flex flex-wrap items-center gap-2 px-3 py-2">
+          <h3 className="text-sm font-medium">{t("playbooks.nativeConsole.events")}</h3>
+          <Badge variant={runIsStopping ? "status-staging" : runStatusVariant(effectiveStatus)} className="rounded-md">
+            {t(runIsStopping ? "playbooks.runStatus.stopping" : runStatusLabelKey(effectiveStatus))}
           </Badge>
-        ) : (
-          <Badge
-            variant={runStatusVariant(effectiveStatus)}
-            className="rounded-md"
-          >
-            {t(runStatusLabelKey(effectiveStatus))}
-          </Badge>
-        )}
-        {stream.isLive && !terminal ? (
-          <span className="flex shrink-0 items-center gap-2 text-xs font-medium text-status-positive">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-status-positive" />
-            {t("playbooks.runDetail.live")}
-          </span>
-        ) : null}
-        {effectiveExitCode !== null ? (
-          <Badge variant="secondary" className="rounded-md font-mono">
+          {stream.isLive && !terminal && <span className="text-xs font-medium text-status-positive">{t("playbooks.runDetail.live")}</span>}
+          {effectiveExitCode !== null && <span className="text-xs tabular-nums text-muted-foreground">
             {t("playbooks.runDetail.exitCode", { code: effectiveExitCode })}
-          </Badge>
-        ) : null}
-        {statusMessage ? (
-          <span className="min-w-0 flex-1 break-words text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {statusMessage}
-          </span>
-        ) : null}
-      </div>
-
-      {effectiveError ? (
-        <p className="rounded-md border border-status-negative bg-card px-3 py-2 text-sm text-status-negative">
-          {effectiveError}
-        </p>
-      ) : null}
-
-      {/* Output stream */}
-      <div className="relative flex min-h-0 flex-1 flex-col rounded-md border border-border bg-background">
-        <div className="flex items-center gap-1.5 border-b border-border/30 px-2.5 py-1.5">
-          <Terminal className="h-3 w-3 text-muted-foreground" />
-          <span className="text-sm font-medium text-foreground">
-            {t("playbooks.nativeConsole.events", { defaultValue: "Run events (not native output)" })}
-          </span>
+          </span>}
+          {statusMessage && <p className="basis-full text-sm text-muted-foreground [overflow-wrap:anywhere]">{statusMessage}</p>}
         </div>
-        <div
-          ref={containerRef}
-          className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto p-2"
-          onScroll={onScroll}
-        >
-          {showSpinner ? (
+        <RunEventLog follow regionRef={regionRef}>
+          {eventsQuery.isError ? (
+            <p role="alert" className="text-sm text-status-negative">{t("playbooks.runDetail.outputLoadFailed")}</p>
+          ) : showSpinner ? (
             <EmptyOutputState spinning message={emptyOutputMessage} />
           ) : renderedOutputEvents.length === 0 ? (
             <EmptyOutputState spinning={false} message={emptyOutputMessage} />
@@ -186,24 +147,13 @@ export function RunEventsPanel({
               />
             ))
           )}
-          {terminal ? <OutputEndMarker status={effectiveStatus} /> : null}
-        </div>
-        {userScrolled ? (
-          <button
-            type="button"
-            onClick={scrollToBottom}
-            className="absolute bottom-3 right-3 flex min-h-9 items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <ArrowDown className="h-3 w-3" />
-            {t("playbooks.runDetail.scrollToBottom")}
-          </button>
-        ) : null}
+          {terminal && renderedOutputEvents.length > 0 && <OutputEndMarker status={effectiveStatus} />}
+        </RunEventLog>
       </div>
 
-      {/* Artifacts — each row opens an inline content viewer */}
       {artifacts.length > 0 ? (
-        <div className="rounded-md border border-border bg-background">
-          <div className="flex items-center gap-1.5 border-b border-border/30 px-2.5 py-1.5">
+        <div className="rounded-md bg-card">
+          <div className="flex items-center gap-1.5 px-3 py-2">
             <FileText className="h-3 w-3 text-muted-foreground" />
             <span className="text-sm font-medium text-foreground">
               {t("playbooks.runDetail.artifacts", { count: artifacts.length })}
@@ -215,29 +165,28 @@ export function RunEventsPanel({
                 key={artifact.id}
                 type="button"
                 onClick={event => { artifactFocus.capture(event.currentTarget); setViewingArtifact(artifact); }}
-                className="flex min-h-9 w-full items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                className="flex min-h-11 w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               >
-                <span className="truncate text-sm font-medium text-foreground">
+                <span className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">
                   {artifact.name}
                 </span>
-                <div className="flex shrink-0 items-center gap-1.5">
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5 [overflow-wrap:anywhere]">
                   <span className="text-xs text-muted-foreground">
                     {formatSize(artifact.content_size_bytes)}
                   </span>
                   <span className="rounded-md bg-muted px-2 py-1 text-xs text-muted-foreground">
                     {formatArtifactTypeLabel(artifact.artifact_type, t)}
                   </span>
-                </div>
+                </span>
               </button>
             ))}
           </div>
         </div>
       ) : null}
 
-      {/* Artifact content viewer (modal dialog on top of the non-modal sheet) */}
-      {viewingArtifact !== null ? (
+      {activeArtifact !== null ? (
         <ArtifactViewer
-          artifact={viewingArtifact}
+          artifact={activeArtifact}
           onClose={() => setViewingArtifact(null)}
           onCloseAutoFocus={artifactFocus.onCloseAutoFocus}
         />

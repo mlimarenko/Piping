@@ -4,11 +4,12 @@ use super::{
     CreateAssignmentRecord, CreateExecutionEnvironmentRecord, CreateJobTemplateRecord,
     CreateJobTokenRecord, CreateProjectRecord, CreateRunEventRecord, CreateRunGroupEventRecord,
     CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord, CreatedRunGroupRecord,
-    DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
-    LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
+    DueScheduleRecord, FencedOutboundRun, FinalizeRunGroupCancelRecord,
+    FinalizedRunGroupCancelRecord, LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord,
+    LeasedScheduleOccurrenceRecord, OutboundRunCheck, OutboundRunnerAuthority,
     PlaybookAssignmentListFilter, PlaybookIdentitySearch, PlaybookIdentitySearchItem,
     PlaybookRunListFilter, PlaybookScheduleListFilter, PlaybookTargetSetListFilter,
-    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns, SeedSystemCatalogRecord,
+    ReleaseScheduleOccurrenceRecord, RunGroupWithRuns, RunLeaseQueue, SeedSystemCatalogRecord,
     SeededSystemCatalog, SetActiveRunTimeoutsRecord, StartLeasedRunsRecord, StartedRunRecord,
     TargetAssignmentsRecord, TimedOutRunsRecord, TimeoutStuckRunsRecord, UpdateAssignmentRecord,
     UpdateScheduleRecord, UpdateTargetSetRecord,
@@ -16,19 +17,21 @@ use super::{
 use crate::contexts::playbooks::application::playbook_service::{
     EventRunLaunch, PlaybookLaunchAuthorizer, PlaybookRunGroupEventListFilter,
 };
+use crate::contexts::playbooks::domain::catalog::CatalogItemRevision;
 use crate::contexts::playbooks::domain::{
     JobTemplate, JobTokenAudience, LaunchSpec, PlaybookArtifact, PlaybookAssignment,
-    PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun, PlaybookRunEvent,
-    PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule, PlaybookServicePrincipalSummary,
-    PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview, PlaybookTargetSet,
-    PlaybookTargetSetListItem, PlaybookTargetSetMember, PlaybookTargetSetPreview, Project,
-    ProjectEntry, ProjectRevision, RevisionChange,
+    PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookPreDispatchRefusal, PlaybookRun,
+    PlaybookRunEvent, PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule,
+    PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
+    PlaybookTargetSet, PlaybookTargetSetListItem, PlaybookTargetSetMember,
+    PlaybookTargetSetPreview, Project, ProjectEntry, ProjectRevision, RevisionChange,
 };
 use async_trait::async_trait;
 use piping_contracts::playbook_runner::{ConsoleAck, ConsolePage, RunnerConsoleBatch};
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::shared::pagination::PageResult;
 use serde_json::Value;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 #[async_trait]
@@ -56,6 +59,12 @@ pub trait PlaybookRepository:
         project_id: Uuid,
         revision_id: Uuid,
     ) -> Result<Option<ProjectRevision>, AppError>;
+    /// Existence and Git provenance of one project revision without its tree.
+    async fn project_revision_identity(
+        &self,
+        project_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Option<CatalogItemRevision>, AppError>;
     async fn fork_project(
         &self,
         project_id: Uuid,
@@ -118,7 +127,20 @@ pub trait PlaybookRepository:
 
     async fn get_project(&self, id: Uuid) -> Result<Option<Project>, AppError>;
 
-    async fn create_project(&self, record: CreateProjectRecord) -> Result<Project, AppError>;
+    /// Whether this project's authoritative SCM binding names this exact
+    /// credential, destination and provisioning origin. A binding to a merely
+    /// referenced named secret, or to another URL, returns false.
+    async fn project_credential_is_provisioned(
+        &self,
+        project_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<bool, AppError>;
+
+    async fn create_project(
+        &self,
+        record: CreateProjectRecord,
+        initial_entries: Option<Vec<ProjectEntry>>,
+    ) -> Result<Project, AppError>;
 
     /// One page of job templates plus the total match count. `search` is applied
     /// to `name` before `LIMIT`/`COUNT`.
@@ -137,6 +159,16 @@ pub trait PlaybookRepository:
     ) -> Result<(Vec<PlaybookIdentitySearchItem>, i64), AppError>;
 
     async fn get_job_template(&self, id: Uuid) -> Result<Option<JobTemplate>, AppError>;
+
+    /// Current names of the addressed job templates, keyed by id. One bounded
+    /// `ANY` query; a missing row is omitted rather than synthesized.
+    async fn job_template_names(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, AppError>;
+
+    /// Job and project identities for addressed Read, in name/ID page order.
+    async fn own_catalog_job_addresses(
+        &self,
+        search: Option<&str>,
+    ) -> Result<Vec<(Uuid, Uuid)>, AppError>;
 
     async fn create_job_template(
         &self,
@@ -291,6 +323,21 @@ pub trait PlaybookRepository:
         limit: i64,
     ) -> Result<Vec<PlaybookTargetPreviewItem>, AppError>;
 
+    /// Resolve only addressed targets, without the widening semantics of selector pins.
+    async fn resolve_targets_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<PlaybookTargetPreviewItem>, AppError>;
+
+    /// Intersect a saved target set's static or dynamic membership with the
+    /// addressed ids. A guarded launch uses this instead of resolving the whole
+    /// set under a limit and narrowing afterwards.
+    async fn resolve_target_set_selection(
+        &self,
+        id: Uuid,
+        target_ids: &[Uuid],
+    ) -> Result<Option<Vec<PlaybookTargetPreviewItem>>, AppError>;
+
     async fn create_assignment(
         &self,
         record: CreateAssignmentRecord,
@@ -305,10 +352,14 @@ pub trait PlaybookRepository:
 
     async fn delete_assignment(&self, id: Uuid) -> Result<bool, AppError>;
 
+    /// Eligible assignments for one target, filtered by addressed access before
+    /// the caller's limit is applied. `can_access` receives the assignment and
+    /// job-template ids; a denied candidate does not consume the limit.
     async fn list_target_assignments(
         &self,
         target_id: Uuid,
         limit: i64,
+        can_access: &(dyn Fn(Uuid, Uuid) -> Result<bool, AppError> + Sync),
     ) -> Result<Option<TargetAssignmentsRecord>, AppError>;
 
     /// Read-only settings list of service principals.
@@ -426,6 +477,9 @@ pub trait PlaybookRepository:
         run_group_id: Uuid,
         limit: i64,
     ) -> Result<Option<RunGroupWithRuns>, AppError>;
+
+    async fn get_run_group(&self, run_group_id: Uuid)
+    -> Result<Option<PlaybookRunGroup>, AppError>;
 
     /// Persist a cancellation request for the run's execution group. Work that
     /// has no dispatch identity terminalizes immediately; dispatched work stays
@@ -558,13 +612,29 @@ pub trait PlaybookRepository:
     async fn lease_queued_groups(
         &self,
         record: LeaseQueuedRunsRecord,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<Vec<PlaybookRunGroup>, AppError>;
+
+    /// Live authority of one outbound runner: site, generation and whether a
+    /// credential verifier is still enrolled. Revocation keeps the row as a
+    /// tombstone, so a missing row and a revoked row are distinct states.
+    async fn get_outbound_runner_authority(
+        &self,
+        runner_id: Uuid,
+    ) -> Result<Option<OutboundRunnerAuthority>, AppError>;
+
+    async fn lock_outbound_run(
+        &self,
+        queue: RunLeaseQueue<'_>,
+        check: OutboundRunCheck<'_>,
+    ) -> Result<FencedOutboundRun, AppError>;
 
     /// Durably accept the group dispatch. Works with an empty `run_ids` list so
     /// a zero-host launch still receives its group callback token.
     async fn start_leased_runs(
         &self,
         record: StartLeasedRunsRecord,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<Vec<StartedRunRecord>, AppError>;
 
     /// Transition the group and its dispatching members to `running`.
@@ -573,6 +643,8 @@ pub trait PlaybookRepository:
         run_group_id: Uuid,
         lease_owner: &str,
         now: chrono::DateTime<chrono::Utc>,
+        queue: RunLeaseQueue<'_>,
+        receipt: Option<&piping_contracts::playbook_runner::RunnerDispatchReceipt>,
     ) -> Result<Option<PlaybookRunGroup>, AppError>;
 
     /// Update the execution timeout for already-started runs owned by the
@@ -611,6 +683,7 @@ pub trait PlaybookRepository:
     async fn complete_run_group_batch(
         &self,
         record: CompleteRunGroupBatchRecord,
+        refusal: Option<PlaybookPreDispatchRefusal>,
     ) -> Result<CompletedRunGroupBatchRecord, AppError>;
 
     async fn complete_run_group_batch_with_callback(

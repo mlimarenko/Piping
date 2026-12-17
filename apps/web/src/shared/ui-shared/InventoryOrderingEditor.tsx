@@ -1,10 +1,9 @@
 import { useTranslation } from "react-i18next";
 import type { InventoryOrdering } from "@/shared/settings/inventoryOrdering";
-import { MoreHorizontal } from "lucide-react";
 import SearchableSelect from "@/shared/ui-shared/SearchableSelect";
-import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import RowActions from "@/shared/ui-shared/RowActions";
+import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
 import { Button } from "@/shared/ui-primitives/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui-primitives/tooltip";
 
 export interface InventoryOrderingField {
   key: string;
@@ -28,16 +27,20 @@ export function InventoryOrderingEditor({ value, availableFields, onChange, disa
   const emit = (next: readonly InventoryOrdering[]) => onChange(next.filter((entry) => availableFields.some((field) => field.key === entry.field)).slice(0, 8));
   const update = (index: number, item: InventoryOrdering) => emit(value.map((entry, i) => i === index ? item : entry));
   const unused = availableFields.filter((field) => !value.some((entry) => entry.field === field.key));
-  const actions = (name: string, index: number, length: number, onMove: (to: number) => void, onRemove: () => void) => <DropdownMenu>
-    <Tooltip><TooltipTrigger asChild><DropdownMenuTrigger asChild><Button type="button" variant="ghost" size="icon" disabled={disabled} aria-label={`${label("actions", "Actions")} ${name}`}><MoreHorizontal className="size-4" /></Button></DropdownMenuTrigger></TooltipTrigger><TooltipContent>{label("actions", "Actions")}</TooltipContent></Tooltip>
-    <DropdownMenuContent align="end"><DropdownMenuItem disabled={index === 0} onSelect={() => onMove(index - 1)}>{label("moveUp", "Move up")}</DropdownMenuItem><DropdownMenuItem disabled={index === length - 1} onSelect={() => onMove(index + 1)}>{label("moveDown", "Move down")}</DropdownMenuItem><DropdownMenuItem onSelect={onRemove}>{label("remove", "Remove")}</DropdownMenuItem></DropdownMenuContent>
-  </DropdownMenu>;
-  return <div className="flex flex-col gap-3">
+  const actions = (name: string, index: number, length: number, onMove: (to: number) => void, onRemove: () => void) => (
+    <RowActions disabled={disabled} label={`${label("actions", "Actions")} ${name}`}>
+      <DropdownMenuItem disabled={index === 0} onSelect={() => onMove(index - 1)}>{label("moveUp", "Move up")}</DropdownMenuItem>
+      <DropdownMenuItem disabled={index === length - 1} onSelect={() => onMove(index + 1)}>{label("moveDown", "Move down")}</DropdownMenuItem>
+      <DropdownMenuItem onSelect={onRemove}>{label("remove", "Remove")}</DropdownMenuItem>
+    </RowActions>
+  );
+  return <div className="@container/ordering flex min-w-0 flex-col gap-3">
     {value.map((entry, index) => {
       const field = availableFields.find((item) => item.key === entry.field);
       const ids = entry.category_value_ids ?? []; const choices = field?.categoryOptions ?? [];
       return <div key={entry.field} className="flex flex-col gap-1 border-b border-border pb-2">
-        <div className="flex min-w-0 flex-wrap items-center gap-2"><div className="min-w-32 flex-1">
+        <div className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-[8px] @min-[23rem]/ordering:grid-cols-[minmax(0,1fr)_auto_auto]">
+          <div className="min-w-0 @max-[23rem]/ordering:col-span-2">
           <SearchableSelect
             value={entry.field}
             selectedLabel={field?.label ?? label("unavailable", "Unavailable field")}
@@ -52,7 +55,7 @@ export function InventoryOrderingEditor({ value, availableFields, onChange, disa
             }}
           />
         </div>
-          <Button type="button" variant="outline" size="sm" disabled={disabled} aria-label={`${label("direction", "Direction")} ${index + 1}`} onClick={() => update(index, { ...entry, direction: entry.direction === "asc" ? "desc" : "asc" })}>{entry.direction === "asc" ? label("ascending", "Ascending") : label("descending", "Descending")}</Button>
+          <Button type="button" variant="outline" className="px-[6px]" disabled={disabled} aria-label={`${label("direction", "Direction")} ${index + 1}`} onClick={() => update(index, { ...entry, direction: entry.direction === "asc" ? "desc" : "asc" })}>{entry.direction === "asc" ? label("ascending", "Ascending") : label("descending", "Descending")}</Button>
           {actions(field?.label ?? label("unavailable", "Unavailable field"), index, value.length, (to) => emit(move(value, index, to)), () => emit(value.filter((_, i) => i !== index)))}
         </div>
         {field?.kind === "category" && <div className="flex min-w-0 flex-col gap-1 pl-3">

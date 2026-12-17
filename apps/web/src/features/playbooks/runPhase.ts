@@ -1,4 +1,4 @@
-import type { PlaybookRunEvent, PlaybookRunStatus } from "@/features/playbooks/api";
+import type { PlaybookRunEvent, PlaybookRunGroup, PlaybookRunStatus } from "@/features/playbooks/api";
 
 /**
  * Coarse lifecycle phase derived from the authoritative run `status`.
@@ -34,6 +34,62 @@ export function statusPhase(status: PlaybookRunStatus): RunPhase {
 
 export function isTerminalStatus(status: PlaybookRunStatus): boolean {
   return TERMINAL_STATUSES.has(status);
+}
+
+/** Neutral fallback when a run group has no authorized playbook name. */
+export const RUN_GROUP_FALLBACK_NAME_KEY = "playbooks.nativeConsole.run";
+export function runGroupLabel(group: PlaybookRunGroup | undefined): string | undefined {
+  return group?.template_name ?? group?.launch_spec?.playbook_paths?.[0];
+}
+/** Shared label for a native inventory, which has no resolved host rows. */
+export const RUN_GROUP_NATIVE_INVENTORY_KEY = "playbooks.jobDraft.nativeInventory";
+
+/**
+ * Native inventory does not resolve a host list, so a group with zero host
+ * runs is complete rather than an empty managed selection. Only that case
+ * replaces the run counters; native groups that do carry runs keep them.
+ */
+export function showsNativeInventory(
+  group: Pick<PlaybookRunGroup, "launch_spec">,
+  totalRuns: number,
+): boolean {
+  return totalRuns === 0 && group.launch_spec?.inventory.kind === "native";
+}
+
+export function runGroupOutcome(group: PlaybookRunGroup): "partial" | "notDispatched" | null {
+  if (isTerminalStatus(group.status) && group.succeeded_runs > 0 && group.failed_runs + group.timeout_runs > 0) {
+    return "partial";
+  }
+  if (group.status === "failed" && group.dispatch_id == null && group.dispatch_attempt === 0) {
+    return "notDispatched";
+  }
+  return null;
+}
+
+export type RunGroupOutcome = NonNullable<ReturnType<typeof runGroupOutcome>>;
+
+export function runGroupOutcomeLabelKey(outcome: RunGroupOutcome) {
+  return `playbooks.runDetail.phase.${outcome}` as const;
+}
+
+export function runGroupOutcomeVariant(outcome: RunGroupOutcome) {
+  return outcome === "partial" ? "status-staging" as const : "status-failed" as const;
+}
+
+export function preDispatchRefusalLabelKey(reason: string | null | undefined) {
+  switch (reason) {
+    case "revision_unavailable":
+    case "access_denied":
+    case "credentials_unavailable":
+    case "preparation_failed":
+      return `playbooks.runDetail.refusal.${reason}` as const;
+    default:
+      return "playbooks.runDetail.notDispatchedHint" as const;
+  }
+}
+
+export function hasIncompleteRunnerJournal(message: string | null | undefined) {
+  return message === "structured notification was refused by the backend; required host/task events are missing";
 }
 
 /**

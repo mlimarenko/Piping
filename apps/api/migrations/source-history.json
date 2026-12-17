@@ -116,6 +116,10 @@
     {
       "name": "0029_release_1_0_1.sql",
       "sha384": "632d447128d3b3f18d73d93884eefd950bfd8e9a4af0affa7d31c95e621df35b0d93173ae0e307daa5ca462b768880c3"
+    },
+    {
+      "name": "0030_release_1_0_3.sql",
+      "sha384": "8016556a2802730ac84c770c225f6e66c576e1a0665bdabf42574388ca018a3f8ebcb36abdac2fefb328bb39c7579467"
     }
   ]
 }

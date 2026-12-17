@@ -19,11 +19,14 @@ function usePassiveTouch(onTouch: (element: HTMLElement) => void, allowDisabled 
   };
 }
 
-export function Hint({ content, children, disabled = false, passive = false }: {
+export function Hint({ content, children, disabled = false, passive = false, side, tabStopWhenDisabled = true }: {
   content: ReactNode;
   children: ReactElement;
   disabled?: boolean;
   passive?: boolean;
+  side?: "top" | "bottom" | "left" | "right";
+  /** Disabled actions that only mirror another control stay out of the tab order. */
+  tabStopWhenDisabled?: boolean;
 }) {
   const props = children.props as { disabled?: boolean; "aria-label"?: string; "aria-describedby"?: string; onPointerDown?: (event: PointerEvent<HTMLElement>) => void; onClick?: (event: MouseEvent<HTMLElement>) => void };
   const disabledTrigger = disabled || props.disabled === true;
@@ -40,7 +43,7 @@ export function Hint({ content, children, disabled = false, passive = false }: {
     <TooltipProvider>
       <Tooltip open={open} onOpenChange={setOpen}>
         <TooltipTrigger asChild>
-          {disabledTrigger ? <span tabIndex={0}
+          {disabledTrigger ? <span {...(tabStopWhenDisabled ? { tabIndex: 0 } : {})}
             className="inline-flex rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             aria-label={props["aria-label"] ?? (typeof content === "string" ? content : undefined)}
             aria-describedby={props["aria-describedby"]}
@@ -49,7 +52,7 @@ export function Hint({ content, children, disabled = false, passive = false }: {
             onClick={touch.onClick}
           >{children}</span> : passiveChild}
         </TooltipTrigger>
-        {content != null && <TooltipContent>{content}</TooltipContent>}
+        {content != null && <TooltipContent side={side}>{content}</TooltipContent>}
       </Tooltip>
     </TooltipProvider>
   );

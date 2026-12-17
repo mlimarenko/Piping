@@ -1,3 +1,4 @@
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -6,7 +7,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -80,7 +80,7 @@ export function useUnsavedChangesGuard(dirty: boolean, saving = false): UnsavedC
           <AlertDialogTitle>{t("entityEditor.discardTitle")}</AlertDialogTitle>
           <AlertDialogDescription>{t("entityEditor.discardDescription")}</AlertDialogDescription>
         </AlertDialogHeader>
-        <AlertDialogFooter>
+        <DialogFooter>
           <AlertDialogCancel>{t("entityEditor.continueEditing")}</AlertDialogCancel>
           <AlertDialogAction onClick={() => {
             if (saving) return;
@@ -91,7 +91,7 @@ export function useUnsavedChangesGuard(dirty: boolean, saving = false): UnsavedC
             action?.();
             allowExit.current = false;
           }}>{t("entityEditor.discard")}</AlertDialogAction>
-        </AlertDialogFooter>
+        </DialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   );

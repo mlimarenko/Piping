@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -9,6 +9,7 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import EntityDetail from "@/shared/ui-shared/EntityDetail";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import PageState from "@/shared/ui-shared/PageState";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
 import {
@@ -82,6 +83,7 @@ export default function ExternalTargetDetail() {
     },
     listHref,
   });
+  const previewButton = useRef<HTMLButtonElement>(null);
   const preview = useApiMutation<StaticTargetGroupPreviewResponse, StaticTargetGroupRequest>({
     mutationFn: (body) => previewStaticTargetGroup(body),
   });
@@ -125,7 +127,6 @@ export default function ExternalTargetDetail() {
   const targets: StaticTargetItem[] = [...detail.targets].sort(
     (left, right) => left.sort_order - right.sort_order,
   );
-  const previewError = preview.error;
 
   return (
     <EntityDetail
@@ -177,16 +178,14 @@ export default function ExternalTargetDetail() {
               {t("observability.externalTargets.targets", { defaultValue: "Targets" })}
             </h2>
             <p className="text-xs text-muted-foreground">
-              {t("observability.externalTargets.inventoryCallout", {
-                defaultValue:
-                  "These endpoints are typed in by hand. They are not inventory hosts: no host, site, role or tenant labels are added, and nothing is resolved from the inventory.",
-              })}
+              {t("observability.externalTargets.inventoryCallout")}
             </p>
           </div>
           <Button
             variant="outline"
             className="gap-1.5"
-            disabled={preview.isPending}
+            ref={previewButton}
+            loading={preview.isPending}
             onClick={() => preview.mutate(previewRequest(detail))}
           >
             <Eye className="size-4" />
@@ -194,6 +193,7 @@ export default function ExternalTargetDetail() {
           </Button>
         </div>
 
+        {preview.isError && <SubmissionAlert trigger={previewButton}>{t("observability.externalTargets.previewFailed")}</SubmissionAlert>}
         {targets.length === 0 ? (
           <p className="rounded-md border border-dashed border-border bg-background p-3 text-xs text-muted-foreground">
             {t("observability.externalTargets.noTargets", {
@@ -238,12 +238,6 @@ export default function ExternalTargetDetail() {
           </ul>
         )}
 
-        {previewError && (
-          <p role="alert" className="text-xs text-status-negative">
-            {t("observability.externalTargets.previewFailed", { defaultValue: "Preview failed" })}
-            : {previewError.message}
-          </p>
-        )}
         {preview.data && (
           <div className="grid gap-2">
             <p className="text-xs text-muted-foreground">

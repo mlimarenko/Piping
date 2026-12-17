@@ -78,6 +78,19 @@ describe("VM type forms", () => {
   });
 });
 
+describe.each(["Devices", "Virtual Machines"] as const)("%s primary IP updates", (entity) => {
+  it("never sends the visible or hidden primary_ip text value as a host command", () => {
+    const editing: Resource = { id: "host", name: "Web", type: entity, primaryIp: "192.0.2.10/32" };
+    const initial = buildEntityDraft(entity, editing);
+    expect(draftToResourceUpdate(entity, { ...initial, name: "Web 2" }, entity, editing, initial)).not.toHaveProperty("primaryIp");
+    expect(draftToResourceUpdate(entity, { ...initial, primaryIp: "" }, entity, editing, initial)).not.toHaveProperty("primaryIp");
+
+    const hidden: Resource = { id: "host", name: "Web", type: entity };
+    const hiddenInitial = buildEntityDraft(entity, hidden);
+    expect(draftToResourceUpdate(entity, { ...hiddenInitial, name: "Web 3" }, entity, hidden, hiddenInitial)).not.toHaveProperty("primaryIp");
+  });
+});
+
 /**
  * Regression lock for the "phantom Name field" bug class: an inventory entity
  * whose display label the read side derives from a non-name column (IPAM

@@ -191,10 +191,13 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
         connconf_assignments: Arc::new(state.repositories.connconf_assignments.clone()),
     });
     let [base, root, hop1, hop2, key0, key1, key2] = [(); 7].map(|_| Uuid::now_v7());
+    let hop2_host =
+        std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (hop2.as_u128() & (u128::MAX >> 32)))
+            .to_string();
     let base_params = json!({"credentials":{"private_key":key0.to_string()}});
     record(pool, base, None, base_params.clone()).await?;
     record(pool, hop1, None, json!({"host":"192.0.2.11","port":2201,"credentials":{"username":"hop-one","private_key":key1.to_string()}})).await?;
-    record(pool, hop2, None, json!({"host":"192.0.2.12","port":2202,"credentials":{"username":"hop-two","private_key":key2.to_string()}})).await?;
+    record(pool, hop2, None, json!({"host":hop2_host,"port":2202,"credentials":{"username":"hop-two","private_key":key2.to_string()}})).await?;
     let hop_options = json!({"openssh":{"Compression":"yes","ServerAliveInterval":"19"}});
     sqlx::query("UPDATE connconf_record SET params=jsonb_set(params,'{options}',$1) || '{\"timeout_secs\":7}'::jsonb WHERE id=$2")
         .bind(&hop_options).bind(hop1).execute(pool).await?;
@@ -338,7 +341,13 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
     for (endpoint, host, port, user, key) in [
         (&payload, "192.0.2.10", 2222, "root-user", key0),
         (&payload["jump"][0], "192.0.2.11", 2201, "hop-one", key1),
-        (&payload["jump"][1], "192.0.2.12", 2202, "hop-two", key2),
+        (
+            &payload["jump"][1],
+            hop2_host.as_str(),
+            2202,
+            "hop-two",
+            key2,
+        ),
     ] {
         assert_eq!(endpoint["host"], host);
         assert_eq!(endpoint["port"], port);
@@ -363,6 +372,26 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
             .contains(&json!(pins[3]))
     );
     store.0.lock().unwrap().clear();
+    let missing_hop_pin = service
+        .resolve_delegated_ssh_record(
+            root,
+            None,
+            SshRecordPurpose::EndpointBound,
+            &authorizer(None, None),
+        )
+        .await
+        .expect_err("an unpinned jump must be refused");
+    assert!(
+        matches!(missing_hop_pin, AppError::Validation(message) if message.contains("verified host key"))
+    );
+    assert!(store.0.lock().unwrap().is_empty());
+
+    let hop2_pin = format!("[{hop2_host}]:2202 ssh-ed25519 bW5v");
+    state
+        .repositories
+        .connections
+        .persist_observed_host_key_lines(std::slice::from_ref(&hop2_pin))
+        .await?;
     let endpoint_bound = service
         .resolve_delegated_ssh_record(
             root,
@@ -371,12 +400,11 @@ async fn delegated_record_chain_fences_keys_and_preserves_endpoints() -> TestRes
             &authorizer(None, None),
         )
         .await?;
-    assert!(
-        !endpoint_bound["known_hosts_lines"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(pins[2]))
+    assert_eq!(
+        endpoint_bound["known_hosts_lines"],
+        json!([pins[0], pins[1], hop2_pin])
     );
+    assert_eq!(*store.0.lock().unwrap(), vec![key0, key1, key2]);
     for invalid in [
         json!([{"host":"inventory.example.test","port":2204}]),
         json!([{"host":"missing.example.test"}]),

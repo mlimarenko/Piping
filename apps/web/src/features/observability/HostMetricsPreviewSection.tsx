@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/shared/ui-primitives/button";
+import { ApiError } from "@/shared/api/client";
 import {
   AlertTriangle,
-  ChevronDown,
-  ChevronRight,
   CircleHelp,
   Loader2,
   Pencil,
@@ -25,7 +25,6 @@ import {
 } from "@/features/observability/hostObservabilitySummary";
 import {
   filterMetricsWithResolvedSources,
-  groupMetricsByCategory,
   mergeMetricSampleSeries,
   metricHasValue,
   metricKey,
@@ -35,6 +34,7 @@ import {
 import MetricWidgetCard, {
   type MetricSparklinePoint,
 } from "@/features/observability/MetricWidgetCard";
+import MetricGroups from "./MetricGroups";
 import { useMetricHistory } from "@/features/observability/useMetricHistory";
 import { useMonitoringDisplayPolicy } from "@/features/observability/monitoringDisplayPolicy";
 import { cn } from "@/shared/lib/utils";
@@ -65,6 +65,7 @@ interface HostMetricsPreviewSectionProps {
   visible?: boolean;
   enabled?: boolean;
   onConfiguredMetricsChange?: (configured: boolean) => void;
+  emptyLabel?: string;
 }
 
 function categoryStorageKey(kind: HostKind | undefined): string {
@@ -309,6 +310,7 @@ const HostMetricsPreviewSection = ({
   visible = true,
   enabled = true,
   onConfiguredMetricsChange,
+  emptyLabel,
 }: HostMetricsPreviewSectionProps) => {
   const { t } = useTranslation();
   const { can } = usePermissions();
@@ -436,20 +438,17 @@ const HostMetricsPreviewSection = ({
   }
 
   if (observabilityQuery.isError) {
+    const status = observabilityQuery.error instanceof ApiError ? observabilityQuery.error.status : undefined;
     return (
-      <div className="flex items-start gap-2 py-1 text-xs text-muted-foreground">
-        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-status-warning" />
-        <span>{observabilityQuery.error.message}</span>
+      <div className="flex flex-wrap items-center gap-2 py-1 text-xs">
+        <p role="alert">{t(status === 404 ? "hostCardLayout.metricsTargetMissing" : status === 403 ? "hostCardLayout.metricsDenied" : "hostCardLayout.metricsLoadFailed")}</p>
+        {status !== 404 && status !== 403 && <Button type="button" size="sm" variant="outline" disabled={observabilityQuery.isFetching} onClick={() => void observabilityQuery.refetch()}>{t("retry")}</Button>}
       </div>
     );
   }
 
-  if (!hasMetricDescriptors || !hasInspectorMetrics || !canResolveLatestSource) {
-    return null;
-  }
-
-  if (latestQuery.data?.configured === false) {
-    return null;
+  if (!canResolveLatestSource || latestQuery.data?.configured === false) {
+    return emptyLabel ? <p className="py-1 text-xs text-muted-foreground">{emptyLabel}</p> : null;
   }
 
   if (latestQuery.isPending && !latestQuery.data) {
@@ -463,9 +462,9 @@ const HostMetricsPreviewSection = ({
 
   if (latestQuery.isError && !latestQuery.data) {
     return (
-      <div className="flex items-start gap-2 py-1 text-xs text-muted-foreground">
-        <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-status-warning" />
-        <span>{latestQuery.error.message}</span>
+      <div className="flex flex-wrap items-center gap-2 py-1 text-xs">
+        <p role="alert">{t("hostCardLayout.metricsLoadFailed")}</p>
+        <Button type="button" size="sm" variant="outline" disabled={latestQuery.isFetching} onClick={() => void latestQuery.refetch()}>{t("retry")}</Button>
       </div>
     );
   }
@@ -481,21 +480,11 @@ const HostMetricsPreviewSection = ({
     hasStaleLatestError,
   );
 
-  const uncategorizedTitle = t("observability.inspector.uncategorized", {
-    defaultValue: "Other",
-  });
-  const groups = groupMetricsByCategory(visibleMetrics, uncategorizedTitle);
-  // Per the spec: only render the grouping shell when more than one bucket
-  // would appear. All-uncategorized (one bucket) and the empty case fall
-  // through to the calm flat list — no header, no noise.
-  const renderGrouped = groups.length > 1;
-
   const renderMetricRow = (metric: MonitoringMetricDescriptor) => {
     const key = metricKey(metric);
     const overridable = Boolean(metric.metric_query_id) && (can("CREATE", "MONITORING", "entry") || can("UPDATE", "MONITORING", "entry") || can("DELETE", "MONITORING", "entry"));
     return (
       <MetricCardWithHistory
-        key={key}
         metric={metric}
         latest={latestByMetric.get(key)}
         loading={latestQuery.isPending}
@@ -510,51 +499,11 @@ const HostMetricsPreviewSection = ({
   };
 
   return (
-    <div className="space-y-0.5">
+    <div className="min-w-0 space-y-2">
       <HostObservabilitySummaryBar summary={summary} />
-      {renderGrouped ? (
-        <div className="space-y-1">
-          {groups.map((group) => {
-            const collapsed = isCollapsed(group.key);
-            const headerId = `obs-group-${host.id}-${group.key}`;
-            const panelId = `${headerId}-panel`;
-            return (
-              <div key={group.key} className="space-y-0.5">
-                <button
-                  type="button"
-                  id={headerId}
-                  className="flex min-h-8 w-full items-center gap-1.5 rounded-sm py-1 pr-2 text-xs font-medium text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-expanded={!collapsed}
-                  aria-controls={panelId}
-                  onClick={() => toggle(group.key)}
-                >
-                  {collapsed ? (
-                    <ChevronRight className="h-3 w-3 shrink-0" aria-hidden />
-                  ) : (
-                    <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
-                  )}
-                  <span className="truncate">{group.title}</span>
-                  <span aria-hidden="true" className="ml-auto rounded-full bg-muted px-1.5 text-xs font-normal text-muted-foreground">
-                    {group.metrics.length}
-                  </span>
-                </button>
-                {!collapsed && (
-                  <div
-                    id={panelId}
-                    role="region"
-                    aria-labelledby={headerId}
-                    className="ml-2 space-y-0.5 border-l border-border pl-2"
-                  >
-                    {group.metrics.map(renderMetricRow)}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <div className="space-y-0.5">{visibleMetrics.map(renderMetricRow)}</div>
-      )}
+      {visibleMetrics.length === 0 && emptyLabel && <p className="py-1 text-xs text-muted-foreground">{emptyLabel}</p>}
+      {visibleMetrics.length > 0 && <MetricGroups metrics={visibleMetrics} renderMetric={renderMetricRow}
+        isCollapsed={isCollapsed} onToggle={toggle} />}
       {editingMetric && editingMetric.metric_query_id ? (
         <HostMetricOverrideDrawer
           open={true}

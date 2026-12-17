@@ -247,6 +247,14 @@ export async function apiErrorFromResponse(response: Response): Promise<ApiError
   });
 }
 
+/**
+ * Send a credential-bearing write without replaying it under a refreshed session
+ * or a later cookie. Session recovery still runs; only the replay is skipped, so
+ * the caller sees the refusal and can resubmit deliberately.
+ */
+export const noReplayFetch = (request: Request): Promise<Response> =>
+  sendWithSession(request, (attempt) => fetch(attempt), "no-replay");
+
 const errorMiddleware: Middleware = {
   async onResponse({ response }) {
     if (response.ok) return response;

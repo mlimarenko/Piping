@@ -510,13 +510,14 @@ function MetricInspectorRow({
 
   return (
     <div
-      className="group/inspector-row relative flex items-center gap-2 py-1 pl-2.5 pr-1 text-xs"
+      data-slot="metric-reading"
+      className="group/inspector-row relative grid min-w-0 grid-cols-[minmax(0,1fr)_minmax(0,auto)] items-center gap-x-2 gap-y-1 py-1.5 ps-2.5 pe-1 text-xs @max-[16rem]/metric-rows:grid-cols-1"
       aria-label={`${title}: ${displayed}`}
     >
       {/* 2px hairline rail carries the status color; visually quiet, no card border */}
       <span
         className={cn(
-          "absolute inset-y-1 left-0 w-[2px] rounded-full",
+          "absolute inset-y-1 start-0 w-[2px] rounded-full",
           status === "neutral" && !isError ? "bg-transparent" : effectiveStyle.rail,
         )}
         aria-hidden
@@ -534,7 +535,7 @@ function MetricInspectorRow({
         </div>
         {!loading && <MetricSampleMetadata latest={latest} />}
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5 @max-[16rem]/metric-rows:justify-start">
         {widget === "sparkline" && !showEmDash && (
           <MetricSparkline
             series={series}
@@ -551,14 +552,14 @@ function MetricInspectorRow({
           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
         ) : (
           <span
-            className="max-w-[min(10rem,32cqw)] text-right tabular-nums text-foreground [overflow-wrap:anywhere]"
+            className="min-w-0 max-w-[min(10rem,100%)] text-right font-medium tabular-nums text-foreground [overflow-wrap:anywhere] @max-[16rem]/metric-rows:text-left"
           >
             {displayed}
           </span>
         )}
         {rowAction ? (
           // Keep the override action readable without hover, including touch.
-          <span className="text-muted-foreground">
+          <span className="ms-auto text-muted-foreground">
             {rowAction}
           </span>
         ) : null}

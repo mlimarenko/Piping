@@ -1,9 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 type Owner = { id: string; navigationToken: string };
+type EditorInvoker = Element | React.RefObject<HTMLElement | null> | null;
 interface Registration {
   claim: (owner: Owner) => () => void;
-  blockActions: (id: string) => (invoker?: Element | null) => void;
+  blockActions: (id: string) => (invoker?: EditorInvoker) => void;
 }
 interface ChromeState {
   navigationToken: string;
@@ -31,8 +32,9 @@ export function PageChromeProvider({ navigationToken, children }: { navigationTo
   const blockActions = useCallback((id: string) => {
     pendingFocus.current.delete(id);
     setBlockers(current => new Set(current).add(id));
-    return (invoker?: Element | null) => {
-      if (invoker instanceof HTMLElement) pendingFocus.current.set(id, invoker);
+    return (invoker?: EditorInvoker) => {
+      const element = invoker instanceof Element ? invoker : invoker?.current;
+      if (element instanceof HTMLElement) pendingFocus.current.set(id, element);
       setBlockers(current => {
         const next = new Set(current);
         next.delete(id);
@@ -67,7 +69,7 @@ export function usePageChromeHosts() {
   if (!value) throw new Error("PageChrome requires the shell PageChromeProvider");
   return value;
 }
-export function usePageActionsBlocker(id: string, active: boolean, invoker?: Element | null) {
+export function usePageActionsBlocker(id: string, active: boolean, invoker?: EditorInvoker) {
   const { blockActions } = usePageChromeRegistration();
   useLayoutEffect(() => {
     if (!active) return;

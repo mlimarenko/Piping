@@ -13,7 +13,7 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
@@ -214,6 +214,7 @@ interface DraftState {
   defaultShowInInspector: boolean;
   default_show_in_list: boolean;
   enabled: boolean;
+  availability: boolean;
   sourceType: string;
   queryType: string;
   lastPromqlQueryType: string;
@@ -239,6 +240,7 @@ const EMPTY_DRAFT: DraftState = {
   defaultShowInInspector: true,
   default_show_in_list: true,
   enabled: true,
+  availability: false,
   sourceType: "prometheus",
   queryType: "promql",
   lastPromqlQueryType: "promql",
@@ -280,6 +282,7 @@ function draftFromItem(item: MetricQueryItem): DraftState {
     defaultShowInInspector: item.default_show_in_inspector,
     default_show_in_list: item.default_show_in_list,
     enabled: item.enabled,
+    availability: item.semantic === "availability",
     sourceType: item.source_type,
     queryType: item.query_type,
     lastPromqlQueryType,
@@ -449,6 +452,8 @@ const MetricQueryForm = ({ item }: { item: MetricQueryItem | null }) => {
       default_show_in_inspector: draft.defaultShowInInspector,
       default_show_in_list: draft.default_show_in_list,
       enabled: draft.enabled,
+      semantic: draft.availability ? "availability" : null,
+      exporter_id: item?.exporter_id ?? null,
       source_type: draft.sourceType,
       query_type: draft.queryType,
       value_type: draft.valueType,
@@ -864,7 +869,7 @@ const MetricQueryForm = ({ item }: { item: MetricQueryItem | null }) => {
                     type="button"
                     variant="outline"
                     size="sm"
-                    className="h-8 self-end text-sm"
+                    className="self-end text-sm"
                     onClick={handleRunTest}
                     disabled={!canTest}
                   >
@@ -968,31 +973,14 @@ const MetricQueryForm = ({ item }: { item: MetricQueryItem | null }) => {
             }} result={testResult?.source_resolved && !testResult.error ? testResult : undefined} />
           </FormSection>
 
-          <div className="grid gap-4 sm:grid-cols-3">
-            <label className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-              <span className="text-sm font-medium">
-                {t("observability.metric.showByDefault", { defaultValue: "Show in inspector" })}
-              </span>
-              <Switch
-                checked={draft.defaultShowInInspector}
-                onCheckedChange={(v) => set("defaultShowInInspector", v)}
-              />
-            </label>
-            <label className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-              <span className="text-sm font-medium">
-                {t("observability.metric.showInList", { defaultValue: "Show in list" })}
-              </span>
-              <Switch
-                checked={draft.default_show_in_list}
-                onCheckedChange={(v) => set("default_show_in_list", v)}
-              />
-            </label>
-            <label className="flex items-center justify-between rounded-md border border-border px-3 py-2">
-              <span className="text-sm font-medium">
-                {t("observability.metric.enabled", { defaultValue: "Enabled" })}
-              </span>
-              <Switch checked={draft.enabled} onCheckedChange={(v) => set("enabled", v)} />
-            </label>
+          <div className="flex min-w-0 flex-wrap gap-x-6 gap-y-1">
+            <SwitchRow label={t("observability.metric.showByDefault")} checked={draft.defaultShowInInspector}
+              onCheckedChange={v => set("defaultShowInInspector", v)} />
+            <SwitchRow label={t("observability.metric.showInList")} checked={draft.default_show_in_list}
+              onCheckedChange={v => set("default_show_in_list", v)} />
+            <SwitchRow label={t("observability.metric.useForAvailability")} checked={draft.availability}
+              onCheckedChange={v => set("availability", v)} />
+            <SwitchRow label={t("observability.metric.enabled")} checked={draft.enabled} onCheckedChange={v => set("enabled", v)} />
           </div>
         </fieldset>
 

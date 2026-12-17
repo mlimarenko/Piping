@@ -96,8 +96,8 @@ pub use dcim::device_types::{
     list_device_types, update_device_type,
 };
 pub use dcim::devices::{
-    bulk_create_devices, create_device, delete_device, get_device, get_device_config_context,
-    list_devices, update_device,
+    append_device_comments, bulk_create_devices, create_device, delete_device, get_device,
+    get_device_config_context, list_devices, update_device,
 };
 pub use dcim::front_ports::{
     bulk_create_front_ports, create_front_port, delete_front_port, get_front_port,
@@ -253,13 +253,13 @@ pub use ipam::vlans::{
     bulk_create_vlans, create_vlan, delete_vlan, get_vlan, list_vlans, update_vlan,
 };
 pub use ipam::vrfs::{bulk_create_vrfs, create_vrf, delete_vrf, get_vrf, list_vrfs, update_vrf};
+pub use native::bgp_sessions::{
+    create_bgp_session, delete_bgp_session, get_bgp_session, list_bgp_sessions, update_bgp_session,
+};
 pub use native::bookmarks::{
     delete_inventory_bookmark, list_inventory_bookmarks, upsert_inventory_bookmark,
 };
 pub use native::collected_facts::ingest_collected_facts;
-pub use native::bgp_sessions::{
-    create_bgp_session, delete_bgp_session, get_bgp_session, list_bgp_sessions, update_bgp_session,
-};
 pub use native::custom_links::{
     create_custom_link, delete_custom_link, list_custom_links, preview_custom_link,
     update_custom_link,
@@ -336,9 +336,9 @@ pub use virtualization::virtual_machine_types::{
     update_virtual_machine_type,
 };
 pub use virtualization::virtual_machines::{
-    bulk_create_virtual_machines, create_virtual_machine, delete_virtual_machine,
-    get_virtual_machine, get_virtual_machine_config_context, list_virtual_machines,
-    update_virtual_machine,
+    append_virtual_machine_comments, bulk_create_virtual_machines, create_virtual_machine,
+    delete_virtual_machine, get_virtual_machine, get_virtual_machine_config_context,
+    list_virtual_machines, update_virtual_machine,
 };
 pub use virtualization::vm_interfaces::{
     bulk_create_vm_interfaces, create_vm_interface, delete_vm_interface, get_vm_interface,
@@ -421,6 +421,22 @@ fn resolve_primary_ip(
         .or_else(|| primary_ip6_id.and_then(|id| ip_map.get(&id).cloned()))
 }
 
+/// A detail response may name only the primary-IP ids the caller can read. The
+/// stored hidden link stays structural in the database and is preserved by an
+/// omitted update, but it is not disclosed as a selectable id.
+fn retain_visible_primary_ip_ids(
+    primary_ip4_id: &mut Option<Uuid>,
+    primary_ip6_id: &mut Option<Uuid>,
+    ip_map: &HashMap<Uuid, String>,
+) {
+    if primary_ip4_id.is_some_and(|id| !ip_map.contains_key(&id)) {
+        *primary_ip4_id = None;
+    }
+    if primary_ip6_id.is_some_and(|id| !ip_map.contains_key(&id)) {
+        *primary_ip6_id = None;
+    }
+}
+
 fn map_device_response(
     device: Device,
     primary_ip: Option<String>,
@@ -450,6 +466,7 @@ fn map_device_response(
         airflow: device.airflow,
         description: device.description,
         comments: device.comments,
+        tags: device.tags,
         custom_fields,
         local_context_data: device.local_context_data,
     }
@@ -479,6 +496,7 @@ fn map_virtual_machine_response(
         disk: vm.disk,
         description: vm.description,
         comments: vm.comments,
+        tags: vm.tags,
         custom_fields,
         local_context_data: vm.local_context_data,
     }
@@ -684,7 +702,7 @@ async fn validate_and_split_custom_fields(
     .map(Some)
 }
 
-async fn custom_field_instance_context(
+pub(crate) async fn custom_field_instance_context(
     state: &AppState,
     site_id: Option<Uuid>,
     device_role_id: Option<Uuid>,

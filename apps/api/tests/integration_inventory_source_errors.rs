@@ -12,7 +12,7 @@ fn opaque_inventory_json_numbers_round_trip_without_precision_loss() {
 }
 
 use axum::{Router, http::StatusCode, routing::get};
-use piping_backend::integrations::netbox::NetboxClient;
+use piping_sync::infrastructure::netbox::NetboxClient;
 
 #[tokio::test]
 async fn source_errors_expose_status_without_untrusted_body()

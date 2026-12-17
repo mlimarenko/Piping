@@ -44,7 +44,7 @@ impl InventoryMutationAuthorizer for PermitAuthorizer {
 async fn optional_descriptions_preserve_nested_contact_creation_and_updates()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let groups = SqlxContactGroupRepository::new(pool.clone());
     let roles = SqlxContactRoleRepository::new(pool.clone());
     let contacts = SqlxContactRepository::new(pool.clone());

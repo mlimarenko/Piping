@@ -1,6 +1,6 @@
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { Label } from "@/shared/ui-primitives/label";
+import { Label, RequiredMark } from "@/shared/ui-primitives/label";
 import { cn } from "@/shared/lib/utils";
 
 export interface FieldLabelProps extends ComponentPropsWithoutRef<typeof Label> {
@@ -33,9 +33,7 @@ function FieldLabel({
       {children}
       {required && (
         <>
-          <span aria-hidden="true" className="ml-0.5 text-destructive">
-            *
-          </span>
+          <RequiredMark />
           <span className="sr-only"> ({t("required")})</span>
         </>
       )}

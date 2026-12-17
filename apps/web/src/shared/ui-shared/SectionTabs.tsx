@@ -1,6 +1,6 @@
-import { useEffect, useRef, type ComponentPropsWithoutRef, type ComponentType } from "react";
+import type { ComponentPropsWithoutRef, ComponentType } from "react";
 import { TabsList, TabsTrigger } from "@/shared/ui-primitives/tabs";
-import { cn } from "@/shared/lib/utils";
+import TabStrip from "./TabStrip";
 
 export interface SectionTabItem<TValue extends string = string> {
   value: TValue;
@@ -21,30 +21,15 @@ type SectionTabsListProps = Omit<
 interface SectionTabsProps<TValue extends string = string> extends SectionTabsListProps {
   items: readonly SectionTabItem<TValue>[];
   wrapperClassName?: string;
-  /**
-   * When the tab strip overflows, keep the selected tab visible. Radix does
-   * not scroll an active trigger into view on mount or when the value changes.
-   */
-  activeValue?: TValue;
 }
 
 const SectionTabs = <TValue extends string = string>({
   items,
   wrapperClassName,
-  activeValue,
   ...listProps
 }: SectionTabsProps<TValue>) => {
-  const wrapper = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!activeValue) return;
-    wrapper.current
-      ?.querySelector<HTMLElement>('[data-state="active"]')
-      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [activeValue]);
-
   return (
-    <div ref={wrapper} className={cn("min-w-0 max-w-full shrink-0", wrapperClassName)}>
+    <TabStrip className={wrapperClassName}>
       <TabsList {...listProps}>
         {items.map((item) => {
           const Icon = item.icon;
@@ -52,14 +37,16 @@ const SectionTabs = <TValue extends string = string>({
             <TabsTrigger
               key={item.value}
               value={item.value}
+              data-tab-label={item.label}
+              className="inline-flex items-center gap-2"
             >
               {Icon && <Icon className="size-4 shrink-0" aria-hidden />}
-              {item.label}
+              <span className="min-w-0">{item.label}</span>
             </TabsTrigger>
           );
         })}
       </TabsList>
-    </div>
+    </TabStrip>
   );
 };
 

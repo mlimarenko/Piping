@@ -21,16 +21,18 @@ use axum::{
     routing::get,
 };
 use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
-use piping_backend::contexts::sync::domain::{
+use piping_inventory_domain::access_control::domain::{Action, Policy, PolicyEffect, ResourceType};
+use piping_inventory_domain::access_control::infrastructure::{
+    PolicyRepository, SqlxPolicyRepository,
+};
+use piping_sync::domain::{
     ConflictMode, EntityMapping, FieldMapping, InventoryBinding, InventoryEntity,
     InventoryIdentity, MappingConfiguration, MappingConfigurationStatus, MappingDirection,
     MappingRef, MappingTarget, OutboundEvent, OutboundEventStatus,
 };
-use piping_backend::contexts::sync::infrastructure::OutboundEventRepository;
-use piping_backend::contexts::sync::infrastructure::persistence::MappingConfigurationRepository;
-use piping_inventory_domain::access_control::domain::{Action, Policy, PolicyEffect, ResourceType};
-use piping_inventory_domain::access_control::infrastructure::{
-    PolicyRepository, SqlxPolicyRepository,
+use piping_sync::infrastructure::OutboundEventRepository;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase,
 };
 use serde_json::{Value, json};
 use sqlx::{Connection, Row};
@@ -1204,7 +1206,7 @@ async fn provider_lease_contention_does_not_poison_webhook_deduplication()
 #[ignore] // Requires isolated PostgreSQL and Redis.
 async fn accepted_webhook_receipt_without_application_is_retryable()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    use piping_backend::contexts::sync::infrastructure::persistence::repositories::repository::WebhookEventRepository;
+    use piping_sync::infrastructure::persistence::repositories::repository::WebhookEventRepository;
 
     let app = build_authed_app().await?;
     let secret = Uuid::now_v7().to_string();
@@ -1842,6 +1844,15 @@ async fn outbound_update_site_disjoint_webhook_first_sends_name_once()
     let netbox = spawn_mock_netbox().await?;
     let site = DisjointSite::edit(&app, &netbox).await?;
     let pool = &app.state.db_pool;
+    // This is the post-upgrade shape of an attempted v75 create. Native
+    // edits still belong to the sole active binding; only a new POST is held.
+    sqlx::query(
+        "INSERT INTO sync_inventory_create_claim (target_entity, local_id, owner_kind)
+         VALUES ('piping.inventory.site', $1, 'legacy_uncertain')",
+    )
+    .bind(site.local)
+    .execute(pool)
+    .await?;
     let baseline = live_generations(pool, site.domain, site.local).await?;
     assert_eq!(baseline.0, baseline.1);
     site.assert_baselines(pool, &site.original_name, SITE_DISJOINT_DESCRIPTION_BEFORE)
@@ -1910,6 +1921,15 @@ async fn outbound_update_site_disjoint_webhook_first_sends_name_once()
     .fetch_all(pool)
     .await?;
     assert_eq!(outcomes, [Some("confirmed".into()), None]);
+    assert_eq!(netbox.state.post_count.load(Ordering::SeqCst), 0);
+    let held: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sync_inventory_create_claim
+         WHERE target_entity='piping.inventory.site' AND local_id=$1 AND owner_kind='legacy_uncertain')",
+    )
+    .bind(site.local)
+    .fetch_one(pool)
+    .await?;
+    assert!(held, "a confirmed PATCH does not resolve an earlier POST");
     assert_eq!(
         live_generations(pool, site.domain, site.local).await?,
         (generation, generation)
@@ -2208,11 +2228,7 @@ async fn outbound_update_site_noop_cannot_finish_a_reclaimed_signal()
             .ok_or("the signal must pin its mapping")?,
     )?;
     let binding = InventoryBinding {
-        identity: InventoryIdentity {
-            domain_id: site.domain,
-            entity: InventoryEntity::Site,
-            external_id: "1".into(),
-        },
+        identity: InventoryIdentity::for_entity(site.domain, InventoryEntity::Site, "1".into()),
         local_id: site.local,
     };
     let mut transaction = pool.begin().await?;
@@ -3847,6 +3863,332 @@ async fn uncertain_remote_create_cannot_repeat_post_after_replay_or_duplicate_pr
 
 #[tokio::test]
 #[ignore] // Requires isolated PostgreSQL and Redis.
+async fn two_domains_cannot_both_post_create_for_one_native_row()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let app = build_authed_app().await?;
+    let netbox = spawn_mock_netbox().await?;
+    let left = create_provider(
+        &app.router,
+        &app.cookie,
+        &netbox.base_url,
+        "bidirectional",
+        &Uuid::now_v7().to_string(),
+    )
+    .await?;
+    let right = create_provider(
+        &app.router,
+        &app.cookie,
+        &netbox.base_url,
+        "bidirectional",
+        &Uuid::now_v7().to_string(),
+    )
+    .await?;
+    let domains: Vec<Uuid> =
+        sqlx::query_scalar("SELECT domain_id FROM sync_provider WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![left, right])
+            .fetch_all(&app.state.db_pool)
+            .await?;
+    assert_eq!(domains.len(), 2);
+    assert_ne!(
+        domains[0], domains[1],
+        "the two transports own distinct domains"
+    );
+    // The production preset scopes a source principal to rows already bound to
+    // its domain. This synthetic create race needs the ordinary create
+    // capability on an unbound row, so grant each test principal that capability
+    // without the domain condition. The barrier under test is the claim, not
+    // this grant.
+    let principals: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM service_principal WHERE owner_domain_id = ANY($1)")
+            .bind(domains.clone())
+            .fetch_all(&app.state.db_pool)
+            .await?;
+    assert_eq!(principals.len(), 2);
+    for principal in principals {
+        let policy = json!({
+            "name": format!("test create capability {principal}"),
+            "effect": "allow",
+            "actions": ["read", "create", "update", "delete"],
+            "resource_types": ["inventory"],
+            "resources": ["inventory:*"],
+            "subjects": [format!("service_principal:{principal}")],
+            "enabled": true,
+        });
+        let (status, _) = request(
+            &app.router,
+            "POST",
+            "/api/v1/admin/access-control/policies",
+            Some(&policy.to_string()),
+            Some(&app.cookie),
+        )
+        .await?;
+        assert!(status.is_success(), "policy creation: {status}");
+    }
+
+    // An uncertain first POST keeps the durable claim; a fresh dispatcher call,
+    // standing in for a restart, still cannot send the second domain's POST.
+    let uncertain_site = create_site(
+        &app.router,
+        &app.cookie,
+        &format!("one-post-uncertain-{}", unique_suffix()),
+    )
+    .await?;
+    queue_site_event(
+        &app,
+        left,
+        "create",
+        uncertain_site,
+        json!({"name":"one-post-uncertain","slug":"one-post-uncertain"}),
+    )
+    .await?;
+    netbox
+        .state
+        .fail_after_create_remaining
+        .store(1, Ordering::SeqCst);
+    assert_eq!(process_outbox(&app, 10).await?, 1);
+    assert_eq!(
+        netbox.state.post_count.load(Ordering::SeqCst),
+        1,
+        "the first domain sent the only POST before its outcome became uncertain"
+    );
+    queue_site_event(
+        &app,
+        right,
+        "create",
+        uncertain_site,
+        json!({"name":"one-post-uncertain","slug":"one-post-uncertain"}),
+    )
+    .await?;
+    let _ = process_outbox(&app, 10).await?;
+    assert_eq!(
+        netbox.state.post_count.load(Ordering::SeqCst),
+        1,
+        "a restarted dispatcher cannot send a second POST after an uncertain create"
+    );
+    assert_eq!(site_binding_count(&app.state.db_pool, left).await?, 0);
+    assert_eq!(site_binding_count(&app.state.db_pool, right).await?, 0);
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sync_inventory_create_claim WHERE local_id=$1")
+            .bind(uncertain_site)
+            .fetch_one(&app.state.db_pool)
+            .await?;
+    assert_eq!(
+        claims, 1,
+        "the uncertain claim stays durable across the restart"
+    );
+
+    // A confirmed first POST binds one row; the second domain cannot POST and
+    // cannot write a second binding.
+    let confirmed_site = create_site(
+        &app.router,
+        &app.cookie,
+        &format!("one-post-confirmed-{}", unique_suffix()),
+    )
+    .await?;
+    queue_site_event(
+        &app,
+        left,
+        "create",
+        confirmed_site,
+        json!({"name":"one-post-confirmed","slug":"one-post-confirmed"}),
+    )
+    .await?;
+    queue_site_event(
+        &app,
+        right,
+        "create",
+        confirmed_site,
+        json!({"name":"one-post-confirmed","slug":"one-post-confirmed"}),
+    )
+    .await?;
+    // Two dispatcher passes are two independent workers over the same durable
+    // queue; the claim still permits exactly one POST.
+    let _ = process_outbox(&app, 10).await?;
+    let _ = process_outbox(&app, 10).await?;
+    assert_eq!(
+        netbox.state.post_count.load(Ordering::SeqCst),
+        2,
+        "exactly one POST was sent for the confirmed native row"
+    );
+    assert_eq!(
+        site_binding_count(&app.state.db_pool, left).await?
+            + site_binding_count(&app.state.db_pool, right).await?,
+        1,
+        "two domains cannot both bind the same native row"
+    );
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sync_inventory_create_claim WHERE local_id=$1")
+            .bind(confirmed_site)
+            .fetch_one(&app.state.db_pool)
+            .await?;
+    assert_eq!(claims, 0, "a committed create releases its claim");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires isolated PostgreSQL and Redis.
+async fn restored_binding_does_not_confirm_uncertain_create()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let app = build_authed_app().await?;
+    let netbox = spawn_mock_netbox().await?;
+    let left = create_provider(
+        &app.router,
+        &app.cookie,
+        &netbox.base_url,
+        "bidirectional",
+        &Uuid::now_v7().to_string(),
+    )
+    .await?;
+    let right = create_provider(
+        &app.router,
+        &app.cookie,
+        &netbox.base_url,
+        "bidirectional",
+        &Uuid::now_v7().to_string(),
+    )
+    .await?;
+    let domains: Vec<Uuid> =
+        sqlx::query_scalar("SELECT domain_id FROM sync_provider WHERE id = ANY($1) ORDER BY id")
+            .bind(vec![left, right])
+            .fetch_all(&app.state.db_pool)
+            .await?;
+    assert_eq!(domains.len(), 2);
+    let left_domain: Uuid = sqlx::query_scalar("SELECT domain_id FROM sync_provider WHERE id=$1")
+        .bind(left)
+        .fetch_one(&app.state.db_pool)
+        .await?;
+    let principals: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM service_principal WHERE owner_domain_id = ANY($1)")
+            .bind(domains.clone())
+            .fetch_all(&app.state.db_pool)
+            .await?;
+    for principal in principals {
+        let policy = json!({
+            "name": format!("test create capability {principal}"),
+            "effect": "allow",
+            "actions": ["read", "create", "update", "delete"],
+            "resource_types": ["inventory"],
+            "resources": ["inventory:*"],
+            "subjects": [format!("service_principal:{principal}")],
+            "enabled": true,
+        });
+        let (status, _) = request(
+            &app.router,
+            "POST",
+            "/api/v1/admin/access-control/policies",
+            Some(&policy.to_string()),
+            Some(&app.cookie),
+        )
+        .await?;
+        assert!(status.is_success(), "policy creation: {status}");
+    }
+
+    let site = create_site(
+        &app.router,
+        &app.cookie,
+        &format!("uncertain-x-{}", unique_suffix()),
+    )
+    .await?;
+    queue_site_event(
+        &app,
+        left,
+        "create",
+        site,
+        json!({"name":"uncertain-x","slug":"uncertain-x"}),
+    )
+    .await?;
+    netbox
+        .state
+        .fail_after_create_remaining
+        .store(1, Ordering::SeqCst);
+    assert_eq!(process_outbox(&app, 10).await?, 1);
+    assert_eq!(netbox.state.post_count.load(Ordering::SeqCst), 1);
+
+    // A′ binds the same native row to a different remote object Y. That binding
+    // proves nothing about the uncertain POST X.
+    sqlx::query(
+        "INSERT INTO sync_inventory_binding \
+         (domain_id, source_entity, external_id, target_entity, local_id) \
+         VALUES ($1, 'dcim.sites', 'Y', 'piping.inventory.site', $2)",
+    )
+    .bind(left_domain)
+    .bind(site)
+    .execute(&app.state.db_pool)
+    .await?;
+
+    // Replaying X through the standard dispatcher must not declare success or
+    // clear the claim while Y is merely present.
+    let (status, _) = request(
+        &app.router,
+        "POST",
+        &format!("/api/v1/providers/{left}/outbox/replay"),
+        Some(&json!({"limit": 10}).to_string()),
+        Some(&app.cookie),
+    )
+    .await?;
+    assert_eq!(status, axum::http::StatusCode::ACCEPTED);
+    let _ = process_outbox(&app, 10).await?;
+    assert_eq!(
+        netbox.state.post_count.load(Ordering::SeqCst),
+        1,
+        "the unproven replay must not send another POST"
+    );
+    let claims: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM sync_inventory_create_claim WHERE local_id=$1")
+            .bind(site)
+            .fetch_one(&app.state.db_pool)
+            .await?;
+    assert_eq!(claims, 1, "the uncertain claim stays after the replay");
+    let succeeded: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sync_outbound_event \
+         WHERE source_id=$1 AND lower(operation)='create' \
+           AND payload->>'local_id'=$2 AND status='succeeded')",
+    )
+    .bind(left)
+    .bind(site.to_string())
+    .fetch_one(&app.state.db_pool)
+    .await?;
+    assert!(
+        !succeeded,
+        "the uncertain create is not reported as succeeded"
+    );
+
+    // After the standard unlink of Y, the second domain still must not POST.
+    sqlx::query(
+        "DELETE FROM sync_inventory_binding \
+         WHERE domain_id=$1 AND source_entity='dcim.sites' AND local_id=$2",
+    )
+    .bind(left_domain)
+    .bind(site)
+    .execute(&app.state.db_pool)
+    .await?;
+    queue_site_event(
+        &app,
+        right,
+        "create",
+        site,
+        json!({"name":"uncertain-x","slug":"uncertain-x"}),
+    )
+    .await?;
+    let _ = process_outbox(&app, 10).await?;
+    assert_eq!(
+        netbox.state.post_count.load(Ordering::SeqCst),
+        1,
+        "after the unlink the uncertain claim still blocks the second domain"
+    );
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sync_inventory_binding \
+         WHERE target_entity='piping.inventory.site' AND local_id=$1",
+    )
+    .bind(site)
+    .fetch_one(&app.state.db_pool)
+    .await?;
+    assert_eq!(bindings, 0);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore] // Requires isolated PostgreSQL and Redis.
 async fn lost_provider_lease_prevents_outbound_binding_finalization()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let app = build_authed_app().await?;
@@ -4273,7 +4615,7 @@ async fn seed_site_mapping(
     app.state
         .repositories
         .sync_mapping_configurations
-        .insert_new_version(&config, &mappings, &fields)
+        .insert_new_version(&config, &mappings, &fields, MappingVersionBase::NewRule)
         .await?;
     Ok(())
 }

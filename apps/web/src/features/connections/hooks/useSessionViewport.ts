@@ -1,5 +1,12 @@
 import { useCallback, useEffect, useState, type RefCallback } from "react";
 
+/** A viewer can finish loading after the operator has moved on to the next host. */
+export function canAutoFocusViewer() {
+  const focused = document.activeElement;
+  return !focused || focused === document.body ||
+    (focused.matches('[role="tab"]:not(:focus-visible)') && !!focused.closest("[data-session-controls]"));
+}
+
 /** Keep touch sessions fullscreen in landscape, not just below the CSS breakpoint. */
 export function useSessionTouchLayout(): boolean {
   const detect = () => typeof window !== "undefined" && typeof window.matchMedia === "function" &&

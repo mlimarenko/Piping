@@ -2,12 +2,14 @@ import { startTransition, useCallback, useEffect, useMemo, useRef, useState, typ
 import { useTranslation, Trans } from "react-i18next";
 import type { TFunction } from "i18next";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { RequireCapability } from "@/shared/auth/permissions";
 import IdentitySelection from "@/features/access-control/components/access/IdentitySelection";
 import InventoryRelatedValues from "./components/inventory/InventoryRelatedValues";
+import ResourceExplorer from "./components/inventory/ResourceExplorer";
+import { useInventoryResourceCounts } from "./useInventoryResourceCounts";
 import EntityOptionLabel from "@/shared/ui-shared/EntityOptionLabel";
 import { CONNECTION_TARGETS_QUERY_KEY } from "@/features/connections/api";
 import { useTablePageSize } from "@/shared/hooks/useTablePageSize";
@@ -19,9 +21,15 @@ import { InventoryOrderingEditor } from "@/shared/ui-shared/InventoryOrderingEdi
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
 import RowActions from "@/shared/ui-shared/RowActions";
+import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
+import { useCollectionPreviewFocus } from "@/shared/ui-shared/useCollectionPreviewFocus";
+import { useWorkspaceWidth } from "@/shared/ui-shared/useWorkspaceWidth";
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import { useInventoryRowActionFocus } from "./useInventoryRowActionFocus";
 import { isUuid } from "@/shared/lib/ids";
 import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/shared/ui-primitives/dialog";
 import DataTable, { type DataTableSortState, type DataTableFilterOption } from "@/shared/ui-shared/DataTable";
 import {
   sanitizeDataTableColumnFilters,
@@ -30,7 +38,6 @@ import {
 } from "@/shared/ui-shared/tableState";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import EmptyState from "@/shared/ui-shared/EmptyState";
-import { Button } from "@/shared/ui-primitives/button";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import SectionLinks from "@/shared/ui-shared/SectionLinks";
 import {
@@ -39,7 +46,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -94,13 +100,16 @@ import {
   writeInventoryListUrlState,
 } from "@/features/inventory/inventoryListUrlState";
 import SavedFiltersBar from "@/features/inventory/components/inventory/SavedFiltersBar";
-import BookmarksMenu from "@/features/inventory/components/inventory/BookmarksMenu";
+import BookmarkList from "@/features/inventory/components/inventory/BookmarkList";
 import InventoryExportDialog from "@/features/inventory/components/inventory/InventoryExportDialog";
 import { inventoryResourceStatusLabel, inventoryResourceStatusTone } from "@/features/inventory/resourceStatus";
 import { useHostLabels } from "@/features/observability/useHostLabels";
 import { inventoryFilterTargetSelector, parseInventoryTargetSetSnapshot, type InventoryTargetSetSnapshot } from "./inventoryTargetSetFlow";
-import { readTargetSetReturnFlow, consumeTargetSetReturnFlow, startTargetSetReturnFlow, TARGET_SET_RETURN_LABELS } from "@/features/playbooks/targetSetReturnFlow";
+import { useTargetSetReturnFlow, TARGET_SET_RETURN_LABELS } from "@/features/playbooks/targetSetReturnFlow";
 import { targetSetEditorNewHref } from "@/features/playbooks/playbookEditorRoutes";
+import { ManagedLaunchDialog } from "@/features/playbooks/ManagedLaunchPreparation";
+import { canPrepareManagedPlaybook } from "@/features/playbooks/managedLaunch";
+import type { SelectedHost } from "@/features/playbooks/hostSelection";
 import { HostObservabilityCluster } from "@/features/observability/HostObservabilityHoverCard";
 import BulkEditDialog, {
   type BulkEditPatch,
@@ -115,7 +124,7 @@ import {
   listResourcesForTable,
   prefixOccupancy,
 } from "@/features/inventory/api";
-import { inventoryResourceDisplayName, inventoryResourceOptions, inventoryResourceOptionsQuery } from "@/features/inventory/resourceOptions";
+import { inventoryOptionSubtitleFor, inventoryResourceDisplayName, inventoryResourceOptions, inventoryResourceOptionsQuery } from "@/features/inventory/resourceOptions";
 import {
   EMPTY_CONFIG,
   customFieldContentTypeTokenFor,
@@ -380,20 +389,16 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const { triggerProps, restoreFocus } = useInventoryRowActionFocus();
   // View-but-not-edit: a READ-only inventory role sees the list/filters but no
   // create/edit/delete/bulk-mutate affordances — hidden, not 403-on-click.
-  const { can } = usePermissions();
+  const permissions = usePermissions();
+  const { can } = permissions;
   const canCreate = can("CREATE", "INVENTORY");
   const canRead = can("READ", "INVENTORY");
   const canUpdate = can("UPDATE", "INVENTORY");
   const canDelete = can("DELETE", "INVENTORY");
   const navigate = useNavigate();
   const location = useLocation();
-  const [returnedInventory] = useState(() => {
-    const returned = readTargetSetReturnFlow(location.state, parseInventoryTargetSetSnapshot);
-    return returned?.draft.entity === activeTab ? returned.draft : null;
-  });
-  useEffect(() => {
-    if (returnedInventory) consumeTargetSetReturnFlow(location.state);
-  }, [returnedInventory, location.state]);
+  const { returnFlow, openTargetSets } = useTargetSetReturnFlow(parseInventoryTargetSetSnapshot);
+  const returnedInventory = returnFlow?.draft.entity === activeTab ? returnFlow.draft : null;
   const [searchParams, setSearchParams] = useSearchParams();
   const contactScopeToken = activeTab === "Contact Assignments" ? searchParams.get("content_type") : null;
   const contactObjectId = activeTab === "Contact Assignments" ? searchParams.get("object_id") : null;
@@ -411,7 +416,11 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const activeEntity: InventoryEntityKey | null = isPseudoInventoryRailKey(activeTab)
     ? null
     : activeTab;
-  const [exportOpen, setExportOpen] = useState(false);
+  const [listDialog, setListDialog] = useState<
+    { kind: "bookmarks" | "order" } | { kind: "export"; queryHash: string } | null
+  >(null);
+  const listActions = useRef<HTMLButtonElement>(null);
+  const { onCloseAutoFocus: returnToListActions } = useCollectionPreviewFocus(listActions);
   const orderingContext = inventoryOrderingContext(activeEntity);
   const orderingMetadataQuery = useQuery({
     queryKey: ["inventory", "list-fields", orderingContext],
@@ -438,8 +447,24 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const urlListState = useMemo(() => parseInventoryListUrlState(searchParams), [searchParams]);
   const [search, setSearch] = useState(() => urlListState.search || (returnedInventory?.search ?? ""));
   const searchInput = useRef<HTMLInputElement>(null);
+  const previewFocus = useCollectionPreviewFocus(searchInput);
+  const { workspace, workspaceWidth } = useWorkspaceWidth();
+  const inspectorStacked = workspaceWidth !== null && workspaceWidth < 1100;
+  // The inspected row lives in the URL so reload and Back restore it without
+  // unmounting the registry, its filters or the current selection.
+  const previewParam = searchParams.get("resource");
+  const previewId = previewParam && isUuid(previewParam) ? previewParam : null;
+  const focusSavedFilter = useRef(!!returnedInventory);
+  const listActionsRef = (button: HTMLButtonElement | null) => {
+    listActions.current = button;
+    if (!button || !focusSavedFilter.current) return;
+    focusSavedFilter.current = false;
+    if (document.activeElement === document.body) button.focus();
+  };
   const resetFocusPending = useRef(false);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [launchSelection, setLaunchSelection] = useState<{ scope: string; targets: SelectedHost[] } | null>(null);
+  const launchButtonRef = useRef<HTMLButtonElement>(null);
 
   // Server-pagination state for the active tab, synchronized with URL search params.
   const [page, setPage] = useState(() => urlListState.page || (returnedInventory?.page ?? 0));
@@ -507,6 +532,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const [lastCollectionScope, setLastCollectionScope] = useState(collectionScope);
   if (lastCollectionScope !== collectionScope) {
     setLastCollectionScope(collectionScope);
+    setListDialog(null);
     setSearch("");
     setDebouncedSearch("");
     setPage(0);
@@ -754,10 +780,9 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     }
     const draft: InventoryTargetSetSnapshot = { entity: activeTab, search, columnFilters: sanitizedColumnFilters, page, sort: sanitizedSortState };
     try {
-      const state = startTargetSetReturnFlow(location.pathname + location.search, draft, {
+      openTargetSets(targetSetEditorNewHref(), draft, {
         initialSelector: targetSelector, labelKey: TARGET_SET_RETURN_LABELS.inventory,
       });
-      void navigate(targetSetEditorNewHref(), { state });
     } catch { notify("error", t("unknownError")); }
   };
   const resetActiveQuery = () => {
@@ -783,23 +808,25 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   // Separate server-paginated query for the active tab's visible rows.
   // Keyed on entity + page + pageSize + debouncedSearch + sort + filters so it
   // refetches only when those dimensions actually change.
-  const sortParam = sanitizedSortState
-    ? { key: sanitizedSortState.key, dir: sanitizedSortState.dir }
-    : null;
+  const listParams = {
+    search: debouncedSearch || undefined,
+    ...(orderingContext
+      ? { ordering: urlOrdering === undefined ? undefined : ordering }
+      : { sort: sanitizedSortState?.key, order: sanitizedSortState?.dir }),
+    filters: activeFilterParams,
+  };
+  const activePageKey = [
+    "inventory", "resources", activeTab,
+    { page, pageSize, ...listParams, ordering: orderingContext ? ordering : undefined },
+    permissions.scopeKey,
+  ];
   const activePageQuery = useQuery({
-    queryKey: [
-      "inventory",
-      "resources",
-      activeTab,
-      { page, pageSize, search: debouncedSearch, sort: orderingContext ? undefined : sortParam, ordering: orderingContext ? ordering : undefined, filters: activeFilterParams },
-    ],
+    queryKey: activePageKey,
     queryFn: ({ signal }) =>
       listResourcesForTable(activeEntity as InventoryEntityKey, {
+        ...listParams,
         limit: pageSize,
         offset: page * pageSize,
-        search: debouncedSearch || undefined,
-        ...(orderingContext ? { ordering: urlOrdering === undefined ? undefined : ordering } : { sort: sanitizedSortState?.key, order: sanitizedSortState?.dir }),
-        filters: activeFilterParams,
         signal,
       }),
     // The config-layers pseudo-entity has no `listResources` row source.
@@ -812,6 +839,11 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   const activePageData = contactScopeReady && !activePageQuery.isError ? activePageQuery.data : undefined;
   const activeData = useMemo(() => activePageData?.items ?? [], [activePageData]);
   const activeTotal = activePageData?.total ?? 0;
+  const canExport = canRead && search === debouncedSearch && activePageQuery.isSuccess
+    && (!orderingContext || !!orderingMetadata) && activeData.length > 0;
+  if (listDialog?.kind === "export" && (!canExport || listDialog.queryHash !== hashKey(activePageKey))) {
+    setListDialog(null);
+  }
   const activeDataById = useMemo(
     () => new Map(activeData.map((resource) => [resource.id, resource])),
     [activeData],
@@ -851,76 +883,30 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   // idle: the total is unknown, not still loading.
   const activePageOrderingMetadataFailed =
     Boolean(orderingContext) && orderingMetadataQuery.isError;
-  const activeCollectionCount: number | "loading" | "error" | undefined =
+  const activeCollectionCount =
     activeEntity === null || hasContactScope || hasActiveQuery || activePageQuery.isPlaceholderData
       ? undefined
       : activePageOrderingMetadataFailed || activePageQuery.isError
         ? "error"
-        : activePageQuery.data === undefined
-          ? "loading"
-          : activePageQuery.isFetching
-            ? "loading"
-            : activePageQuery.data.total;
-  // The active entity's own page request owns the unfiltered total: it answers
-  // on load, error and refetch alike. A limit-1 count for it would duplicate
-  // that request and could report a divergent snapshot, so only a filtered or
-  // contact-scoped page leaves its collection total to an explicit count.
-  const activePageOwnsCollectionCount =
-    activeEntity !== null && !hasContactScope && !hasActiveQuery;
-
-  // Counting the other entities of a category is an explicit demand: opening
-  // Inventory or switching category issues no count request at all. Only the
-  // last requested category is remembered; other categories stay unrequested.
-  const [countedCategory, setCountedCategory] = useState<string | null>(null);
-  const activeCategoryCountsRequested = countedCategory === activeCategory;
-  const countedEntities: InventoryEntityKey[] = !activeCategoryCountsRequested ? [] : currentCategory.entities.filter(
-    (entity): entity is InventoryEntityKey =>
-      !isPseudoInventoryRailKey(entity) &&
-      // The page envelope already carries this exact count.
-      !(entity === activeEntity && activePageOwnsCollectionCount),
+        : activePageQuery.data?.total;
+  const railCounts = useInventoryResourceCounts(
+    currentCategory,
+    permissions.scopeKey,
+    hasContactScope || hasActiveQuery ? null : activeEntity,
+    activeCollectionCount,
+    activePageQuery.dataUpdatedAt,
+    canRead && search === debouncedSearch && (activeEntity === null || activePageQuery.isSuccess),
   );
-  const countQueries = useQueries({
-    queries: countedEntities.map((entity) => ({
-      // Same `["inventory", "resources", entity]` family as the page query, so
-      // every create/delete/refresh invalidation reaches a visible count.
-      queryKey: ["inventory", "resources", entity, "count"] as const,
-      queryFn: () => listResourcesForTable(entity, { limit: 1, offset: 0 }),
-    })),
-  });
-  const countStateByEntity = new Map<InventoryEntityKey, number | "loading" | "error">();
-  countedEntities.forEach((entity, idx) => {
-    const query = countQueries[idx];
-    if (!query) return;
-    // A refetch keeps its previous number in cache; showing it while the count
-    // is being recomputed would present a superseded snapshot as current.
-    if (query.isError) countStateByEntity.set(entity, "error");
-    else if (query.isFetching || !query.data) countStateByEntity.set(entity, "loading");
-    else countStateByEntity.set(entity, query.data.total);
-  });
-
-  /** One rail count. `undefined` keeps the badge hidden: an unloaded count is never a number. */
-  const railCount = (entity: InventoryEntityKey): number | "loading" | "error" | undefined => {
-    if (entity === activeEntity && activeCollectionCount !== undefined) return activeCollectionCount;
-    if (!activeCategoryCountsRequested) return undefined;
-    return countStateByEntity.get(entity);
-  };
   const countBadge = (entities: readonly RailEntity[]): ReactNode => {
-    const members = entities.filter((entity): entity is InventoryEntityKey => !isPseudoInventoryRailKey(entity));
-    if (members.length === 0) return undefined;
-    const counts = members.map(railCount);
-    // A partial sum would understate the category, so unknown members hide the total.
-    if (counts.some((count) => count === undefined)) return undefined;
-    const resolved = counts as Array<number | "loading" | "error">;
-    const failed = resolved.includes("error");
-    const loading = resolved.includes("loading");
-    if (failed || loading) {
-      const label = failed ? t("unknownError") : t("loading");
-      return <Hint passive content={label}><span tabIndex={0} aria-label={label}>{failed ? "—" : "…"}</span></Hint>;
+    const counts = entities.filter((entity): entity is InventoryEntityKey => !isPseudoInventoryRailKey(entity))
+      .map(entity => railCounts.get(entity));
+    if (!counts.length) return undefined;
+    if (counts.includes("error")) {
+      const label = t("inventory.resources.countUnavailable");
+      return <Hint passive content={label}><span aria-label={label}>—</span></Hint>;
     }
-    return String(resolved.reduce<number>((total, count) => total + (count as number), 0));
-  };
-  const toggleCategoryCounts = () => {
-    setCountedCategory(activeCategoryCountsRequested ? null : activeCategory);
+    if (!counts.every(count => typeof count === "number")) return null;
+    return counts.reduce((total, count) => total + count, 0);
   };
   const currentCategoryHint = t(`inventory.resources.hints.categories.${currentCategory.key}`, {
     defaultValue: t("inventory.resources.description"),
@@ -1055,6 +1041,24 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     const href = inventoryResourceDetailHref(activeEntity, r.id, `${location.pathname}${location.search}${location.hash}`);
     if (href) void navigate(href);
   };
+  const openInspector = (r: Resource, opener: HTMLElement) => {
+    previewFocus.capture(opener);
+    const next = new URLSearchParams(searchParams);
+    next.set("resource", r.id);
+    void navigate(
+      { pathname: location.pathname, search: `?${next.toString()}`, hash: location.hash },
+      { preventScrollReset: true },
+    );
+  };
+  const closeInspector = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete("resource");
+    const search = next.toString();
+    void navigate(
+      { pathname: location.pathname, search: search ? `?${search}` : "", hash: location.hash },
+      { replace: true, preventScrollReset: true },
+    );
+  };
 
   // Selectable options for a related entity in the bulk-edit pickers.
   const loadOptions = (entity: InventoryEntityKey): EntityPickerOption[] =>
@@ -1185,6 +1189,22 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
   // cleared on page/page-size changes, so the active page is the selected-row
   // source of truth without requiring a full active-entity list query.
   const selectedRows = activeData.filter((r) => selectedKeys.has(r.id));
+  const canLaunchSelection = isHostEntity && selectedKeys.size > 0
+    && selectedRows.length === selectedKeys.size
+    && activePageQuery.isSuccess && !activePageQuery.isFetching && !activePageQuery.isPlaceholderData
+    && search === debouncedSearch && (!orderingContext || Boolean(orderingMetadata));
+
+  const openManagedLaunch = () => {
+    if (!canLaunchSelection || !canPrepareManagedPlaybook(permissions)
+      || (activeEntity !== "Devices" && activeEntity !== "Virtual Machines")) return;
+    setLaunchSelection({ scope: permissions.scopeKey, targets: selectedRows.map((row) => ({
+      id: row.id,
+      name: inventoryResourceDisplayName(row),
+      subtitle: inventoryOptionSubtitleFor(activeEntity, row) ?? "",
+      sourceKind: activeEntity === "Devices" ? "device" : "virtual_machine",
+      sourceId: row.id,
+    })) });
+  };
 
   const handleBulkEdit = async (patch: BulkEditPatch) => {
     setBulkEditOpen(false);
@@ -1277,30 +1297,26 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
     {
       key: nameColKey,
       label: nameColumnLabel,
+      className: "min-w-[min(11rem,220px)]",
       ...columnMeta(nameColKey),
       render: (r: Resource) => (
-        <div className="flex items-center gap-2">
-          <EntityIcon
-            fallback={inventoryEntityIconFor(activeEntity ?? "Sites")}
-            iconName={r.iconName}
-            customDataUrl={r.iconDataUrl}
-            className="size-9 rounded-md bg-accent/20 text-primary"
-            iconClassName="h-3.5 w-3.5"
-          />
-          {r.status && (
-            <div
-              className={`w-1.5 h-1.5 rounded-full ${
-                r.status === "active"
-                  ? "bg-status-positive"
-                  : r.status === "planned"
-                  ? "bg-status-info"
-                  : r.status === "decommissioning"
-                  ? "bg-status-negative"
-                  : "bg-status-warning"
-              }`}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          {(r.iconName || r.iconDataUrl) && (
+            <EntityIcon
+              fallback={inventoryEntityIconFor(activeEntity ?? "Sites")}
+              iconName={r.iconName}
+              customDataUrl={r.iconDataUrl}
+              className="size-4 text-muted-foreground"
+              iconClassName="size-full"
             />
           )}
-          <span className="font-medium text-foreground">{inventoryResourceDisplayName(r)}</span>
+          <CatalogNameButton
+            aria-label={t("dataflows.inspectRecord", { name: inventoryResourceDisplayName(r) })}
+            aria-expanded={previewId === r.id}
+            onClick={(event) => openInspector(r, event.currentTarget)}
+          >
+            {inventoryResourceDisplayName(r)}
+          </CatalogNameButton>
           <CollectedPresenceIndicator presence={r.collectedPresence} />
         </div>
       ),
@@ -1461,7 +1477,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             <DropdownMenuItem onSelect={() => openEdit(r)}><Pencil className="size-4" />{t("edit")}</DropdownMenuItem>
           )}
           {canDelete && canWriteActiveEntity && (
-            <DropdownMenuItem variant="destructive" onSelect={() => openDeleteDialog(r)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>
+            <DropdownMenuItem data-variant="destructive" onSelect={() => openDeleteDialog(r)}><Trash2 className="size-4" />{t("delete")}</DropdownMenuItem>
           )}
         </RowActions> : null
       ),
@@ -1474,45 +1490,13 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
         title={isConfigContextsTab ? t("configContexts.title") : isIpamWorkspaceTab ? t("inventory.ipamWorkspace.navLabel") : isCablingWorkstationTab ? t("inventory.cablingWorkstation.navLabel") : activeEntity ? t(`inventory.resources.entities.${activeEntity}.other`, { defaultValue: activeEntity }) : t("inventory.resources.title")}
         icon={Database}
         description={contextHint}
-        badge={activeEntity ? `${activeTotal} ${t("items")}` : undefined}
+        badge={activeEntity ? activePageData?.total ?? null : undefined}
         actions={
-          activeEntity ? <div className="flex gap-2">
-            {(activeTab === "Devices" || activeTab === "Virtual Machines") && can("CREATE", "PLAYBOOK_TARGET_SET") && can("READ", "PLAYBOOK_TARGET_SET") && <Button variant="outline" size="sm" onClick={saveFilterAsTargetSet}>{t("playbooks.targetOverrides.saveInventoryFilter")}</Button>}
-            {canUpdate && canWriteActiveEntity && selectedKeys.size > 0 && (
-              <Button
-                variant="outline"
-                size="sm"
+          activeEntity ? <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="outline"
                 className="gap-2"
-                onClick={() => setBulkEditOpen(true)}
-              >
-                <Pencil className="h-3 w-3" /> {t("inventory.resources.bulkEdit", { count: selectedKeys.size })}
-              </Button>
-            )}
-            {canDelete && canWriteActiveEntity && selectedKeys.size > 0 && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="gap-2 text-destructive border-destructive/30"
-                onClick={() => setBulkDeleteOpen(true)}
-              >
-                <Trash2 className="h-3 w-3" /> {t("inventory.resources.bulkDelete", { count: selectedKeys.size })}
-              </Button>
-            )}
-            <Button
-              variant="outline"
-              size="sm"
-              aria-pressed={activeCategoryCountsRequested}
-              onClick={toggleCategoryCounts}
-            >
-              {activeCategoryCountsRequested
-                ? t("inventory.resources.counts.hide", { category: currentCategoryLabel })
-                : t("inventory.resources.counts.show", { category: currentCategoryLabel })}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              className="gap-2"
-              onClick={handleRefresh}
+                onClick={handleRefresh}
             >
               <RefreshCw className="h-3 w-3" /> {t("refresh")}
             </Button>
@@ -1525,7 +1509,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
         }
       />
 
-      <div className="flex min-w-0 flex-col gap-4">
+      <div ref={workspace} className="flex min-w-0 flex-col gap-4">
         <TooltipProvider delayDuration={200}>
         <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-4">
           <div role="group" aria-label={t("inventory.resources.title")} className="flex min-w-0 flex-col gap-2">
@@ -1538,7 +1522,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               label: t(category.labelKey),
               to: { search: `?${inventoryEntityParams(firstEntityOf(category.key))}` },
               icon: category.icon,
-              badge: countBadge(category.entities),
+              badge: category.key === activeCategory ? countBadge(category.entities) : undefined,
             }))}
           />
           <SectionLinks<RailEntity>
@@ -1557,7 +1541,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
           />
           </div>
 
-          <div className="m-0 flex min-h-0 flex-1 flex-col">
+          <div className="m-0 flex min-h-0 flex-1 flex-col gap-3">
           {isConfigContextsTab ? (
               <ConfigContexts />
           ) : isIpamWorkspaceTab ? (
@@ -1570,28 +1554,66 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             <span>{contentTypesQuery.isPending ? t("loading") : contactScopeReady ? t("inventory.resources.contactScope") : t("inventory.resources.contactScopeUnknown")}</span>
             <Button type="button" variant="outline" size="sm" onClick={clearContactScope}>{t("inventory.resources.clearContactScope")}</Button>
           </div>}
+          {selectedKeys.size > 0 && (
+            <SurfaceCard role="region" aria-label={t("multiSelect.selectedCount", { count: selectedKeys.size })} className="flex flex-wrap items-center gap-2 p-3">
+              <span className="text-sm font-medium">{t("multiSelect.selectedCount", { count: selectedKeys.size })}</span>
+              {isHostEntity && canPrepareManagedPlaybook(permissions) && (
+                <Button ref={launchButtonRef} variant="outline" size="sm" disabled={!canLaunchSelection} onClick={openManagedLaunch}>
+                  {t("playbooks.catalog.prepare")}
+                </Button>
+              )}
+              {canUpdate && canWriteActiveEntity && (
+                <Button variant="outline" size="sm" className="gap-2" onClick={() => setBulkEditOpen(true)}>
+                  <Pencil className="h-3 w-3" /> {t("inventory.resources.bulkEdit", { count: selectedKeys.size })}
+                </Button>
+              )}
+              {canDelete && canWriteActiveEntity && (
+                <Button variant="outline" size="sm" className="gap-2 text-destructive border-destructive/30" onClick={() => setBulkDeleteOpen(true)}>
+                  <Trash2 className="h-3 w-3" /> {t("inventory.resources.bulkDelete", { count: selectedKeys.size })}
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" onClick={() => setSelectedKeys(new Set())}>{t("clear")}</Button>
+            </SurfaceCard>
+          )}
+          <div className={`flex min-w-0 ${inspectorStacked ? "flex-col gap-3" : "flex-row items-stretch gap-3"}`}>
+          <div className="min-w-0 flex-1">
           <DataTable
             className="min-h-0"
-            toolbar={<div className="flex flex-wrap items-start gap-2"><SearchInput
-              ref={searchInput}
-              value={search}
-              onValueChange={(value) => { setSearch(value); setPage(0); setSelectedKeys(new Set()); }}
-              placeholder={t("inventory.resources.searchPlaceholder", { entity: t(`inventory.resources.entities.${activeTab}.other`, { defaultValue: activeTab }) })}
-            />{orderingContext && <SavedFiltersBar
-              objectType={orderingContext}
-              urlState={urlListState}
-              onApplyUrlState={(patch) => {
-                setSearchParams(writeInventoryListUrlState(searchParams, patch));
-                setSelectedKeys(new Set());
-              }}
-            />}<BookmarksMenu /><Button type="button" size="sm" variant="outline" onClick={() => setExportOpen(true)}>{t("inventory.export.button")}</Button>{orderingContext && <details><summary>{t("inventoryOrdering.title", { defaultValue: "Ordering" })}</summary><InventoryOrderingEditor value={ordering} availableFields={orderingFields.map((field) => {
-              const entity = tabConfig.find((item) => item.key === field.category_entity)?.key;
-              return { key: field.field, label: t(field.label_key, { defaultValue: field.label || field.field }), kind: entity ? "category" as const : "scalar" as const, categoryOptions: entity ? (fkRowsByEntity.get(entity) ?? []).map((resource) => ({ id: resource.id, label: inventoryResourceDisplayName(resource) })) : [] };
-            })} disabled={!orderingMetadata} onChange={setOrderingOverride} /></details>}</div>}
+            toolbar={
+              <SearchInput
+                ref={searchInput}
+                value={search}
+                onValueChange={(value) => { setSearch(value); setPage(0); setSelectedKeys(new Set()); }}
+                placeholder={t("inventory.resources.searchPlaceholder", { entity: t(`inventory.resources.entities.${activeTab}.other`, { defaultValue: activeTab }) })}
+                containerClassName="min-w-0 flex-1 basis-[min(100%,12rem,240px)] sm:max-w-96"
+              />
+            }
+            toolbarEnd={orderingContext && <SavedFiltersBar
+                objectType={orderingContext}
+                urlState={urlListState}
+                onApplyUrlState={(patch) => {
+                  setSearchParams(writeInventoryListUrlState(searchParams, patch));
+                  setSelectedKeys(new Set());
+                }}
+              />}
+            toolbarActions={
+              <RowActions
+                label={t("dataTable.listActions")}
+                ref={listActionsRef}
+                contentProps={{ onCloseAutoFocus: event => { if (listDialog) event.preventDefault(); } }}
+              >
+                {orderingContext && <DropdownMenuItem onSelect={() => setListDialog({ kind: "order" })}>{t("inventoryOrdering.title")}</DropdownMenuItem>}
+                {canRead && <DropdownMenuItem onSelect={() => setListDialog({ kind: "bookmarks" })}>{t("inventory.bookmarks.title")}</DropdownMenuItem>}
+                {isHostEntity && can("CREATE", "PLAYBOOK_TARGET_SET") && can("READ", "PLAYBOOK_TARGET_SET") && (
+                  <DropdownMenuItem onSelect={saveFilterAsTargetSet}>{t("playbooks.targetOverrides.saveInventoryFilter")}</DropdownMenuItem>
+                )}
+                <DropdownMenuItem disabled={!canExport} onSelect={() => setListDialog({ kind: "export", queryHash: hashKey(activePageKey) })}>{t("inventory.export.button")}</DropdownMenuItem>
+              </RowActions>
+            }
             columns={columns}
             data={filtered}
             getRowKey={(r) => r.id}
-            selectable
+            getSelectionLabel={inventoryResourceDisplayName}
             selectedKeys={selectedKeys}
             onSelectionChange={setSelectedKeys}
             loading={contactScopeReady ? activePageQuery.isPending && !activePageOrderingMetadataFailed : contentTypesQuery.isPending}
@@ -1670,12 +1692,34 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               )
             }
           />
+          </div>
+          {activeEntity && <ResourceExplorer
+            entity={activeEntity}
+            resourceId={previewId}
+            returnTo={`${location.pathname}${location.search}${location.hash}`}
+            canEdit={canUpdate && canWriteActiveEntity}
+            stacked={inspectorStacked}
+            outsideFilter={previewId !== null && !activePageQuery.isPending && !activePageQuery.isError && !activeData.some(row => row.id === previewId)}
+            onClose={closeInspector}
+            previewFocus={previewFocus}
+          />}
+          </div>
           </>
           )}
           </div>
         </div>
         </TooltipProvider>
       </div>
+
+      {launchSelection?.scope === permissions.scopeKey && (
+        <ManagedLaunchDialog
+          initialTargets={launchSelection.targets}
+          onClose={() => {
+            setLaunchSelection(null);
+            requestAnimationFrame(() => launchButtonRef.current?.focus());
+          }}
+        />
+      )}
 
       {activeEntity !== null && (
         <BulkEditDialog
@@ -1713,7 +1757,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               {t("inventory.resources.bulkDeleteConfirmDescription", { count: selectedKeys.size })}
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={() => void executeBulkDelete()}
@@ -1721,7 +1765,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             >
               {t("inventory.resources.bulkDeleteConfirmAction", { count: selectedKeys.size })}
             </AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
@@ -1754,7 +1798,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               onOpenRelated={openRelatedBlocker}
             />
           )}
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{deleteBlockedDetails ? t("close") : t("cancel")}</AlertDialogCancel>
             {!deleteBlockedDetails && (
               <Button
@@ -1766,7 +1810,7 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
                 {t("delete")}
               </Button>
             )}
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
@@ -1799,9 +1843,9 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               </div>
             ))}
           </div>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("close")}</AlertDialogCancel>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
@@ -1823,19 +1867,54 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
               </div>
             ))}
           </div>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("close")}</AlertDialogCancel>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
 
-      {activeEntity && <InventoryExportDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
+      {activeEntity && listDialog && listDialog.kind !== "export" && (
+        <Dialog open onOpenChange={open => { if (!open) setListDialog(null); }}>
+          <DialogContent
+            onOpenAutoFocus={event => {
+              if (listDialog.kind !== "bookmarks" || !(event.target instanceof HTMLElement)) return;
+              event.preventDefault();
+              event.target.querySelector("h2")?.focus();
+            }}
+            onCloseAutoFocus={returnToListActions}
+          >
+            <DialogHeader>
+              <DialogTitle tabIndex={-1}>{t(listDialog.kind === "order" ? "inventoryOrdering.title" : "inventory.bookmarks.title")}</DialogTitle>
+            </DialogHeader>
+            {listDialog.kind === "bookmarks" ? <BookmarkList /> : (
+              <InventoryOrderingEditor
+                value={ordering}
+                availableFields={orderingFields.map(field => {
+                  const entity = tabConfig.find(item => item.key === field.category_entity)?.key;
+                  return {
+                    key: field.field,
+                    label: t(field.label_key, { defaultValue: field.label || field.field }),
+                    kind: entity ? "category" : "scalar",
+                    categoryOptions: entity ? (fkRowsByEntity.get(entity) ?? []).map(resource => ({
+                      id: resource.id, label: inventoryResourceDisplayName(resource),
+                    })) : [],
+                  };
+                })}
+                disabled={!orderingMetadata}
+                onChange={setOrderingOverride}
+              />
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
+      {activeEntity && listDialog?.kind === "export" && <InventoryExportDialog
+        open
+        onOpenChange={open => { if (!open) setListDialog(null); }}
+        onCloseAutoFocus={returnToListActions}
         entity={activeEntity}
         pageRows={filtered}
         selectedRows={filtered.filter((row) => selectedKeys.has(row.id))}
-        totalMatching={activePageQuery.data?.total ?? filtered.length}
+        totalMatching={activeTotal}
         columns={columns
           .filter((col) => col.key !== "actions")
           .map((col) => ({
@@ -1843,20 +1922,18 @@ const InventoryResourcesBody = ({ activeTab, onFallbackTabChange }: {
             label: col.label,
             accessor: (row) => (row as unknown as Record<string, unknown>)[col.key] ?? null,
           }))}
-        fetchAllFiltered={async (cap) => {
+        fetchAllFiltered={async (cap, signal) => {
           const collected: Resource[] = [];
           const pageBatch = 200;
           let offset = 0;
           let total = 0;
           while (collected.length < cap) {
+            signal.throwIfAborted();
             const pageResp = await listResourcesForTable(activeEntity, {
+              ...listParams,
               limit: Math.min(pageBatch, cap - collected.length),
               offset,
-              search: debouncedSearch || undefined,
-              ...(orderingContext
-                ? { ordering: urlOrdering === undefined ? undefined : ordering }
-                : { sort: sanitizedSortState?.key, order: sanitizedSortState?.dir }),
-              filters: activeFilterParams,
+              signal,
             });
             total = pageResp.total;
             if (pageResp.items.length === 0) break;

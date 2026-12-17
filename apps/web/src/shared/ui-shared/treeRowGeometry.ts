@@ -1,10 +1,12 @@
 import type { CSSProperties } from "react";
 
-const INDENT = 1.5;
-const BASE = 0.5;
-const SLOT_CENTER = 0.75;
+// Rails and row padding share a step that leaves room for names at large text sizes.
+const INDENT = "min(24px, 4cqi)";
+const BASE = 8;
+const SLOT_CENTER = 12;
 
-export const TREE_ROW_CONTENT_STYLE = { columnGap: "0.5rem" } satisfies CSSProperties;
+export const TREE_ROW_CONTENT_STYLE = { columnGap: "8px" } satisfies CSSProperties;
+export const TREE_DISCLOSURE_CLASS = "relative -mx-[8px] inline-flex w-[40px] shrink-0 items-center justify-center self-stretch max-md:w-[44px] pointer-coarse:w-[44px]";
 
 /**
  * Vertical slot a tree host row reserves for its quick-action controls.
@@ -18,15 +20,15 @@ export const TREE_ROW_CONTENT_STYLE = { columnGap: "0.5rem" } satisfies CSSPrope
 export const TREE_ROW_ACTION_SLOT_CLASS = "min-h-11 md:min-h-8 [@media(pointer:coarse)]:min-h-11";
 
 export function treeRowStyle(depth: number): CSSProperties {
-  return { ...TREE_ROW_CONTENT_STYLE, paddingLeft: `${BASE + depth * INDENT}rem` };
+  return { ...TREE_ROW_CONTENT_STYLE, paddingLeft: `calc(${BASE}px + ${depth} * ${INDENT})` };
 }
 
 export function treeGuideLeft(depth: number): string {
-  return `${BASE + SLOT_CENTER + depth * INDENT}rem`;
+  return `calc(${BASE + SLOT_CENTER}px + ${depth} * ${INDENT})`;
 }
 
 export function treeGuideWidth(): string {
-  return `${INDENT}rem`;
+  return INDENT;
 }
 
 // Calculate from the complete visible preorder, before slicing virtual rows.

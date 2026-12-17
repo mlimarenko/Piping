@@ -22,6 +22,7 @@ use crate::api::rest::request_context::{build_request_context, project_inventory
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::Facet;
 use piping_inventory_domain::errors::AppError;
+use piping_inventory_domain::inventory::application::ipam_service::PrimaryIpUpdate;
 use piping_inventory_domain::inventory::domain::{Device, DeviceListView};
 use piping_inventory_domain::inventory::infrastructure::persistence::{
     DEVICE_COLUMNS, DeviceFilter, parse_csv_strings, parse_csv_uuids, parse_id_filter,
@@ -32,11 +33,13 @@ use super::super::list_fields::{effective_ordering_keys, inventory_host_fields};
 use super::super::mutation_access::MutationAccess;
 use super::super::{
     BulkCreateRequest, BulkCreateResponse, DeviceListRowResponse, DevicePayload, DeviceResponse,
-    InventoryListEnvelope, RenderedConfigContextResponse, bump_host_config_cache_generation,
+    HostCommentsAppendPayload, HostCommentsResponse, InventoryListEnvelope,
+    RenderedConfigContextResponse, bump_host_config_cache_generation,
     custom_field_instance_context, map_device_response, map_rendered_config_context_response,
     masked_custom_fields, masked_custom_fields_page, normalize_optional_string,
     parse_optional_uuid, parse_required_string, parse_uuid, push_bulk_error, push_primary_ip_ids,
-    require_bulk_items, resolve_primary_ip, validate_subject_custom_fields,
+    require_bulk_items, resolve_primary_ip, retain_visible_primary_ip_ids,
+    validate_subject_custom_fields,
 };
 use crate::api::rest::routes::custom_fields::CONTENT_TYPE_DEVICE;
 use piping_inventory_domain::custom_fields::application::CustomFieldWriteContext;
@@ -410,6 +413,11 @@ pub async fn get_device(
                 Err(error) => return handle_app_error(error),
             };
             let mut response = map_device_response(device, primary_ip, custom_fields);
+            retain_visible_primary_ip_ids(
+                &mut response.primary_ip4_id,
+                &mut response.primary_ip6_id,
+                &ip_map,
+            );
             response.collected_host_fields = Some(fields);
             (StatusCode::OK, Json(response)).into_response()
         }
@@ -546,7 +554,14 @@ async fn create_device_record(
     let device_type_id = parse_optional_uuid(payload.device_type_id.clone(), "device_type_id")?;
     let platform_id = parse_optional_uuid(payload.platform_id.clone(), "platform_id")?;
     let rack_id = parse_optional_uuid(payload.rack_id.clone(), "rack_id")?;
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
+    if payload.primary_ip4_id.is_some_and(|value| value.is_some())
+        || payload.primary_ip6_id.is_some_and(|value| value.is_some())
+    {
+        return Err(AppError::Validation(
+            "primary_ip4_id and primary_ip6_id are accepted only on update".into(),
+        ));
+    }
+    let primary_ip_input = normalize_optional_string(payload.primary_ip.flatten());
     let device_id = Uuid::now_v7();
     // Validate and split before the atomic native create.
     let custom_field_outcome = Some(
@@ -592,8 +607,9 @@ async fn create_device_record(
         airflow: normalize_optional_string(payload.airflow),
         description: payload.description,
         comments: payload.comments,
+        tags: payload.tags.unwrap_or_default(),
         custom_fields: custom_field_data,
-        local_context_data: payload.local_context_data,
+        local_context_data: payload.local_context_data.flatten(),
         piping_synced_at: None,
         ..Default::default()
     };
@@ -614,15 +630,14 @@ async fn create_device_record(
             authorize,
         )
         .await?;
-    let primary_ip = match primary_ip_id {
+    let ip_map = match primary_ip_id {
         Some(ip_id) => {
             super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
                 .await?
-                .get(&ip_id)
-                .cloned()
         }
-        None => None,
+        None => Default::default(),
     };
+    let primary_ip = primary_ip_id.and_then(|id| ip_map.get(&id).cloned());
     bump_host_config_cache_generation(state).await;
     let device = state
         .services
@@ -637,7 +652,13 @@ async fn create_device_record(
     let custom_fields = Some(
         masked_custom_fields(state, CONTENT_TYPE_DEVICE, device.id, &raw_custom_fields).await?,
     );
-    Ok(map_device_response(device, primary_ip, custom_fields))
+    let mut response = map_device_response(device, primary_ip, custom_fields);
+    retain_visible_primary_ip_ids(
+        &mut response.primary_ip4_id,
+        &mut response.primary_ip6_id,
+        &ip_map,
+    );
+    Ok(response)
 }
 
 /// Validate, persist, secret-bind, and primary-IP-bind one bulk device payload.
@@ -656,7 +677,14 @@ async fn create_device_item(
     let device_type_id = parse_optional_uuid(payload.device_type_id, "device_type_id")?;
     let platform_id = parse_optional_uuid(payload.platform_id, "platform_id")?;
     let rack_id = parse_optional_uuid(payload.rack_id, "rack_id")?;
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
+    if payload.primary_ip4_id.is_some_and(|value| value.is_some())
+        || payload.primary_ip6_id.is_some_and(|value| value.is_some())
+    {
+        return Err(AppError::Validation(
+            "primary_ip4_id and primary_ip6_id are accepted only on update".into(),
+        ));
+    }
+    let primary_ip_input = normalize_optional_string(payload.primary_ip.flatten());
     // Validate + split per item; an invalid bag fails just this item.
     let custom_field_outcome = Some(
         validate_subject_custom_fields(
@@ -701,8 +729,9 @@ async fn create_device_item(
         airflow: normalize_optional_string(payload.airflow),
         description: payload.description,
         comments: payload.comments,
+        tags: payload.tags.unwrap_or_default(),
         custom_fields: custom_field_data,
-        local_context_data: payload.local_context_data,
+        local_context_data: payload.local_context_data.flatten(),
         piping_synced_at: None,
         ..Default::default()
     };
@@ -723,15 +752,14 @@ async fn create_device_item(
             authorize,
         )
         .await?;
-    let primary_ip = match primary_ip_id {
+    let ip_map = match primary_ip_id {
         Some(ip_id) => {
             super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
                 .await?
-                .get(&ip_id)
-                .cloned()
         }
-        None => None,
+        None => Default::default(),
     };
+    let primary_ip = primary_ip_id.and_then(|id| ip_map.get(&id).cloned());
     let device = state
         .services
         .inventory_admin
@@ -744,7 +772,13 @@ async fn create_device_item(
         .unwrap_or(serde_json::Value::Null);
     let custom_fields =
         Some(masked_custom_fields(state, CONTENT_TYPE_DEVICE, device.id, &raw).await?);
-    Ok(map_device_response(device, primary_ip, custom_fields))
+    let mut response = map_device_response(device, primary_ip, custom_fields);
+    retain_visible_primary_ip_ids(
+        &mut response.primary_ip4_id,
+        &mut response.primary_ip6_id,
+        &ip_map,
+    );
+    Ok(response)
 }
 
 /// Bulk-create devices.
@@ -830,6 +864,77 @@ pub async fn update_device(
     }
 }
 
+/// Append one comment segment to a device.
+///
+/// Only the canonical `comments` text is written; primary IP links, tags,
+/// custom fields, local context and relations keep their stored values. The
+/// reply carries the full stored text, so the device must be visible to the
+/// caller and the caller must have both Inventory `Read` and `Update`.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/inventory/devices/{id}",
+    tag = "inventory",
+    params(
+        ("id" = String, Path, description = "Device id"),
+    ),
+    request_body = HostCommentsAppendPayload,
+    responses(
+        (status = 200, description = "Device comments appended", body = HostCommentsResponse),
+        (status = 404, description = "Device not found", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "4XX", description = "Device comment append request was rejected", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = "5XX", description = "Device comment append request failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
+    ),
+)]
+pub async fn append_device_comments(
+    State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    RequireAuthenticated(auth_context): RequireAuthenticated,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    EnvelopeJson(payload): EnvelopeJson<HostCommentsAppendPayload>,
+) -> impl IntoResponse {
+    use piping_inventory_domain::inventory::domain::native::dataflow::{
+        DataflowEndpoint, EndpointType,
+    };
+
+    let request_context = build_request_context(&request_id, Some(auth_context), &headers);
+    let device_id = match parse_uuid(&id, "device_id") {
+        Ok(value) => value,
+        Err(error) => return handle_app_error(error),
+    };
+    match state
+        .repositories
+        .devices
+        .append_comments(
+            device_id,
+            &payload.append_comments,
+            &mut MutationAccess::for_inventory_host(
+                &state,
+                &request_context,
+                DataflowEndpoint {
+                    object_type: EndpointType::Device,
+                    object_id: device_id,
+                },
+            ),
+        )
+        .await
+    {
+        Ok(Some(comments)) => {
+            bump_host_config_cache_generation(&state).await;
+            (
+                StatusCode::OK,
+                Json(HostCommentsResponse {
+                    id: device_id,
+                    comments,
+                }),
+            )
+                .into_response()
+        }
+        Ok(None) => handle_app_error(AppError::NotFound("Device not found".to_string())),
+        Err(error) => handle_app_error(error),
+    }
+}
+
 /// Validate, persist, primary-IP-bind, and mask one device update payload.
 async fn update_device_record(
     state: &AppState,
@@ -846,7 +951,24 @@ async fn update_device_record(
     let device_type_id = parse_optional_uuid(payload.device_type_id.clone(), "device_type_id")?;
     let platform_id = parse_optional_uuid(payload.platform_id.clone(), "platform_id")?;
     let rack_id = parse_optional_uuid(payload.rack_id.clone(), "rack_id")?;
-    let primary_ip_input = normalize_optional_string(payload.primary_ip);
+    let primary_ip_address = payload.primary_ip.as_ref().map(|value| {
+        value.as_deref().and_then(|address| {
+            let trimmed = address.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+    });
+    if primary_ip_address.is_some()
+        && (payload.primary_ip4_id.is_some() || payload.primary_ip6_id.is_some())
+    {
+        return Err(AppError::Validation(
+            "supply either primary_ip or primary_ip4_id/primary_ip6_id, not both".into(),
+        ));
+    }
+    let primary_ip_update = PrimaryIpUpdate {
+        address: primary_ip_address,
+        primary_ip4_id: payload.primary_ip4_id,
+        primary_ip6_id: payload.primary_ip6_id,
+    };
     let (existing_custom_fields, existing_local_context_data, existing_cooling_method) =
         match state.services.inventory_admin.get_device(device_id).await {
             Ok(None) => {
@@ -875,9 +997,13 @@ async fn update_device_record(
     .await?;
     let custom_field_data = Some(custom_field_outcome.custom_field_data);
 
-    // An omitted `local_context_data` preserves the stored value; a present
-    // value replaces it wholesale (arbitrary JSON, no validation).
-    let local_context_data = payload.local_context_data.or(existing_local_context_data);
+    // An omitted `local_context_data` preserves the stored value; explicit
+    // null clears it; a present value replaces it wholesale (arbitrary JSON,
+    // no validation).
+    let local_context_data = match payload.local_context_data {
+        None => existing_local_context_data,
+        Some(value) => value,
+    };
 
     let device = Device {
         id: device_id,
@@ -909,26 +1035,18 @@ async fn update_device_record(
         .services
         .custom_field_values
         .prepare_secret_intents(device_id, custom_field_outcome.secret_intents)?;
-    let primary_ip_id = state
+    state
         .repositories
         .devices
         .update_with_secret_intents(
             &device,
+            payload.tags.as_deref(),
             inputs,
-            primary_ip_input.as_deref(),
+            primary_ip_update,
             &state.services.ipam,
             authorize,
         )
         .await?;
-    let primary_ip = match primary_ip_id {
-        Some(ip_id) => {
-            super::super::association_access::visible_primary_ip_addresses(state, context, &[ip_id])
-                .await?
-                .get(&ip_id)
-                .cloned()
-        }
-        None => None,
-    };
     bump_host_config_cache_generation(state).await;
     let device = state
         .services
@@ -936,6 +1054,15 @@ async fn update_device_record(
         .get_device(device.id)
         .await?
         .ok_or_else(|| AppError::NotFound("Updated device not found".into()))?;
+    let mut ip_ids = Vec::new();
+    push_primary_ip_ids(&mut ip_ids, device.primary_ip4_id, device.primary_ip6_id);
+    let ip_map = if ip_ids.is_empty() {
+        Default::default()
+    } else {
+        super::super::association_access::visible_primary_ip_addresses(state, context, &ip_ids)
+            .await?
+    };
+    let primary_ip = resolve_primary_ip(device.primary_ip4_id, device.primary_ip6_id, &ip_map);
     let raw_custom_fields = device
         .custom_fields
         .clone()
@@ -943,7 +1070,13 @@ async fn update_device_record(
     let custom_fields = Some(
         masked_custom_fields(state, CONTENT_TYPE_DEVICE, device.id, &raw_custom_fields).await?,
     );
-    Ok(map_device_response(device, primary_ip, custom_fields))
+    let mut response = map_device_response(device, primary_ip, custom_fields);
+    retain_visible_primary_ip_ids(
+        &mut response.primary_ip4_id,
+        &mut response.primary_ip6_id,
+        &ip_map,
+    );
+    Ok(response)
 }
 
 /// Delete a device.

@@ -1,7 +1,7 @@
 import { useId, type ReactNode } from "react";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { cn } from "@/shared/lib/utils";
-import { Hint, TooltipText } from "./Hint";
+import { Hint } from "./Hint";
 
 export interface PermissionGroupItem {
   value: string;
@@ -23,18 +23,11 @@ export interface PermissionGroupItem {
 export interface PermissionGroup {
   key: string;
   title: string;
-  subtitle?: string;
   /** Optional domain section this group belongs to (e.g. "Connections"). When
    *  any group carries a section, the grid renders section bands with a
    *  "select the whole section" checkbox; when none do, it stays a flat grid. */
   section?: string;
   items: PermissionGroupItem[];
-}
-
-export interface PermissionGroupState {
-  selectedCount: number;
-  totalCount: number;
-  allSelected: boolean;
 }
 
 interface PermissionGroupGridProps {
@@ -44,7 +37,7 @@ interface PermissionGroupGridProps {
   /** Batch toggle for the section "select all" checkbox. When omitted, the grid
    *  falls back to calling `onToggleValue` per value that needs flipping. */
   onToggleValues?: (values: string[], selected: boolean) => void;
-  renderHeaderActions?: (group: PermissionGroup, state: PermissionGroupState) => ReactNode;
+  renderHeaderActions?: (group: PermissionGroup) => ReactNode;
   emptyLabel: string;
   className?: string;
   groupClassName?: string;
@@ -85,64 +78,40 @@ const PermissionGroupGrid = ({
 
   const renderGroupCard = (group: PermissionGroup) => {
     const selectedCount = group.items.filter((item) => selectedValues.has(item.value)).length;
-    const state: PermissionGroupState = {
-      selectedCount,
-      totalCount: group.items.length,
-      allSelected: selectedCount === group.items.length && group.items.length > 0,
-    };
+    const groupId = `${idPrefix}-${encodeURIComponent(group.key)}`;
+    const reason = group.items[0]?.disabledReason;
+    const sharedReason = reason && group.items.every(item => item.disabled && item.disabledReason === reason);
 
     return (
       <div
         key={group.key}
         className={cn(
-          "rounded-lg border p-2 transition-colors",
-          selectedCount > 0 ? "border-primary/35 bg-primary/5" : "border-border/35 bg-background/25",
+          "min-w-0 rounded-lg bg-muted/40 p-2 [overflow-wrap:anywhere]",
           groupClassName,
         )}
       >
-        <div className="mb-1.5 flex items-start justify-between gap-2">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span
-                className={cn(
-                  "flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-xs font-semibold",
-                  state.allSelected
-                    ? "border-primary bg-primary text-primary-foreground"
-                    : selectedCount > 0
-                      ? "border-primary/60 text-primary"
-                      : "border-border/50 text-muted-foreground",
-                )}
-              >
-                {selectedCount}
-              </span>
-              <p className="truncate text-xs font-semibold text-foreground">{group.title}</p>
-            </div>
-            {group.subtitle && (
-              <p className="mt-0.5 text-xs text-muted-foreground">{group.subtitle}</p>
-            )}
-          </div>
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <p className="min-w-0 text-sm font-semibold text-foreground">
+            {group.title}{" "}
+            {!sharedReason && <span className="text-xs font-normal tabular-nums text-muted-foreground">{selectedCount}/{group.items.length}</span>}
+          </p>
           {renderHeaderActions && (
-            <div className="flex shrink-0 items-center gap-1">{renderHeaderActions(group, state)}</div>
+            <div className="flex min-w-0 flex-wrap items-center gap-1 empty:hidden">{renderHeaderActions(group)}</div>
           )}
         </div>
+        {sharedReason && <p id={groupId} className="mb-2 text-xs text-muted-foreground">{reason}</p>}
         <div className={cn("grid grid-cols-1 gap-1", itemGridClassName)}>
           {group.items.map((item) => {
             const checked = selectedValues.has(item.value);
             const disabled = item.disabled === true;
-            const inactiveClass = disabled
-              ? "border-border/20 bg-muted/20 text-muted-foreground"
-              : "border-input/30 bg-card/25 text-muted-foreground hover:border-input/60 hover:text-foreground";
-            const stateClass =
-              checked && !disabled ? "border-primary/45 bg-primary/10 text-primary" : inactiveClass;
-            const reasonId = `${idPrefix}-${encodeURIComponent(group.key)}-${encodeURIComponent(item.value)}`;
+            const reasonId = sharedReason ? groupId : `${groupId}-${encodeURIComponent(item.value)}`;
             const hint = item.description ?? item.title;
             const control = (
               <label
                 className={cn(
-                  "flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 transition-colors",
-                  disabled && "cursor-not-allowed opacity-55",
-                  !disabled && "cursor-pointer",
-                  stateClass,
+                  "flex min-h-7 items-center gap-[6px] rounded-md px-[6px] py-0.5 pointer-coarse:min-h-[44px]",
+                  disabled ? "cursor-not-allowed text-muted-foreground" : "cursor-pointer hover:bg-accent active:bg-accent-active",
+                  checked && !disabled && "bg-card font-medium",
                 )}
               >
                 <Checkbox
@@ -154,14 +123,14 @@ const PermissionGroupGrid = ({
                 />
                 <span
                   className={cn(
-                    "flex min-w-0 items-baseline gap-1 truncate text-xs",
+                    "flex min-w-0 flex-wrap items-baseline gap-x-1 text-xs",
                     monoItems && item.hint === undefined && "font-mono",
                     itemLabelClassName,
                   )}
                 >
-                  {!disabled && hint ? <span className="truncate">{item.label ?? item.value}</span> : <TooltipText>{item.label ?? item.value}</TooltipText>}
-                  {item.hint !== undefined && item.hint !== (item.label ?? item.value) && (
-                    <span className="shrink-0 font-mono text-xs lowercase text-muted-foreground/60">
+                  <span>{item.label ?? item.value}</span>
+                  {item.hint && item.hint.toLowerCase() !== (item.label ?? item.value).toLowerCase() && (
+                    <span className="font-mono text-xs lowercase text-muted-foreground">
                       {item.hint}
                     </span>
                   )}
@@ -170,8 +139,8 @@ const PermissionGroupGrid = ({
             );
             return (
               <div key={item.value} className="min-w-0">
-                {!disabled && hint ? <Hint content={`${item.label ?? item.value} — ${hint}`}>{control}</Hint> : control}
-                {disabled && item.disabledReason && <p id={reasonId} className="px-1.5 text-xs text-muted-foreground">{item.disabledReason}</p>}
+                {!disabled && hint ? <Hint content={hint}>{control}</Hint> : control}
+                {disabled && item.disabledReason && !sharedReason && <p id={reasonId} className="px-1.5 text-xs text-muted-foreground">{item.disabledReason}</p>}
               </div>
             );
           })}
@@ -226,17 +195,17 @@ const PermissionGroupGrid = ({
         return (
           <div key={section || "_"} className="space-y-2">
             {section && (
-              <label className="flex cursor-pointer items-center gap-2 border-b border-border/25 pb-1.5">
+              <label className="flex cursor-pointer items-center gap-2 border-b border-border/25 pb-1.5 [overflow-wrap:anywhere] pointer-coarse:min-h-[44px]">
                 <Checkbox
                   checked={checkedState}
                   disabled={toggleable.length === 0}
                   onCheckedChange={() => applySection(toggleable, !allSelected)}
                   className="h-3.5 w-3.5 shrink-0"
                 />
-                <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                <span className="text-sm font-semibold">
                   {section}
                 </span>
-                <span className="text-xs tabular-nums text-muted-foreground/70">
+                <span className="text-xs tabular-nums text-muted-foreground">
                   {selectedInSection}/{toggleable.length}
                 </span>
               </label>

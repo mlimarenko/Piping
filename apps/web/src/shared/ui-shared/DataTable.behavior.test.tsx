@@ -8,6 +8,7 @@ import RowActions from "./RowActions";
 import type { UseTableColumnVisibilityResult } from "./useTableColumnVisibility";
 
 const columnVisibilityState: UseTableColumnVisibilityResult = {
+  hasOverride: false,
   hiddenColumns: new Set<string>(),
   setHidden: vi.fn(),
   reset: vi.fn(),
@@ -119,72 +120,114 @@ describe("DataTable uncontrolled client-side sorting", () => {
 describe("DataTable error state", () => {
   const rows: Row[] = [{ id: "row-1", name: "Persistent row" }];
 
-  it("surfaces an Error instance message and triggers retry", () => {
-    const onRetry = vi.fn();
-
-    render(
-      <DataTable
-        columns={columns}
-        data={emptyRows}
-        getRowKey={(row) => row.id}
-        error={new Error("Upstream exploded")}
-        onRetry={onRetry}
-      />,
-    );
-
-    const alert = screen.getByRole("alert");
-    expect(within(alert).getByText("Failed to load data")).toBeInTheDocument();
-    expect(within(alert).getByText("Upstream exploded")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
-  });
-
-  it("renders a plain string error and omits retry when no handler is given", () => {
+  it.each([
+    ["exception", new Error("Untrusted detail")],
+    ["string", "Untrusted detail"],
+    ["response object", { message: "Untrusted detail", details: "Untrusted detail" }],
+  ])("uses the localized fallback for a raw %s", (_kind, error) => {
     render(
       <DataTable
         columns={columns}
         data={rows}
         getRowKey={(row) => row.id}
-        error="Raw string failure"
+        error={error}
       />,
     );
 
     const alert = screen.getByRole("alert");
-    expect(within(alert).getByText("Raw string failure")).toBeInTheDocument();
+    expect(within(alert).getByText("Something went wrong while loading this list.")).toBeInTheDocument();
+    expect(within(alert).queryByText("Failed to load data")).not.toBeInTheDocument();
+    expect(screen.queryByText("Untrusted detail")).not.toBeInTheDocument();
+    expect(screen.queryByText("Persistent row")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /retry/i })).not.toBeInTheDocument();
   });
 
-  it("reads the message from an error-like object", () => {
+  it("uses the caller's localized description without exposing the cause", () => {
     render(
       <DataTable
         columns={columns}
         data={emptyRows}
         getRowKey={(row) => row.id}
-        error={{ message: "Object-shaped failure" }}
+        error={new Error("Untrusted detail")}
+        errorDescription="Could not load connection targets."
       />,
     );
 
-    expect(
-      within(screen.getByRole("alert")).getByText("Object-shaped failure"),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load connection targets.");
+    expect(screen.queryByText("Failed to load data")).not.toBeInTheDocument();
+    expect(screen.queryByText("Untrusted detail")).not.toBeInTheDocument();
   });
 
-  it("falls back to the default description for an unrecognized error", () => {
-    render(
+  it("keeps the caller's single message and returns focus to the table after recovery", () => {
+    const onRetry = vi.fn();
+    const view = render(
       <DataTable
         columns={columns}
-        data={emptyRows}
+        data={rows}
         getRowKey={(row) => row.id}
-        error={{ code: "NO_MESSAGE" }}
+        error={new Error("Unavailable")}
+        errorDescription="Could not load connection targets."
+        onRetry={onRetry}
       />,
     );
 
-    const alert = screen.getByRole("alert");
-    expect(within(alert).getByText("Failed to load data")).toBeInTheDocument();
-    expect(
-      within(alert).getByText("Something went wrong while loading this list."),
-    ).toBeInTheDocument();
+    const retry = screen.getByRole("button", { name: /retry/i });
+    retry.focus();
+    expect(retry).toHaveFocus();
+    fireEvent.click(retry);
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not load connection targets.");
+
+    view.rerender(
+      <DataTable
+        columns={columns}
+        data={rows}
+        getRowKey={(row) => row.id}
+        onRetry={onRetry}
+      />,
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByText("Persistent row")).toBeInTheDocument();
+    expect(view.container.querySelector('[data-table-scroll-viewport="true"]')).toHaveFocus();
+  });
+
+  it("keeps active column filters while the read has failed", () => {
+    const onColumnFilterChange = vi.fn();
+    render(
+      <DataTable
+        columns={[{ key: "status", label: "Status", filterOptions: [{ value: "active", label: "Active" }] }]}
+        data={rows}
+        getRowKey={(row) => row.id}
+        error={new Error("Unavailable")}
+        errorDescription="Could not load connection targets."
+        columnFilters={{ status: ["active"] }}
+        onColumnFilterChange={onColumnFilterChange}
+      />,
+    );
+
+    const filter = screen.getByRole("button", { name: /filter.*status/i });
+    expect(filter).toHaveAttribute("data-column-filter-selected-count", "1");
+    expect(onColumnFilterChange).not.toHaveBeenCalled();
+    expect(screen.queryByText("Persistent row")).not.toBeInTheDocument();
+  });
+
+  it("does not report cached rows or a previous total while the read has failed", () => {
+    const report = vi.fn();
+    const props = {
+      columns, data: rows, getRowKey: (row: Row) => row.id, getSelectionLabel: (row: Row) => row.name,
+      selectedKeys: new Set(["row-1"]), onRenderedRowsChange: report,
+      pagination: { page: 0, pageSize: 50, total: 97, onPageChange: vi.fn(), onPageSizeChange: vi.fn() },
+    };
+    const view = render(<DataTable {...props} />);
+    expect(screen.getByText("1–50 of 97")).toBeVisible();
+    view.rerender(<DataTable {...props} error={new Error("Unavailable")} />);
+    expect(screen.queryByText("1–50 of 97")).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox")).toBeDisabled();
+    expect(report).toHaveBeenLastCalledWith([]);
+    view.rerender(<DataTable {...props} />);
+    expect(screen.getByText("1–50 of 97")).toBeVisible();
+    expect(screen.getByRole("checkbox", { name: /select all/i })).toBeChecked();
+    expect(report).toHaveBeenLastCalledWith(rows);
   });
 });
 
@@ -203,15 +246,17 @@ describe("DataTable empty and loading states", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("shows five skeleton placeholder rows during the initial load", () => {
-    render(
+  it("announces the initial load and keeps five skeleton placeholder rows", () => {
+    const view = render(
       <DataTable columns={columns} data={emptyRows} getRowKey={(row) => row.id} loading />,
     );
 
-    // Header row + 5 skeleton rows, and no error/empty/data content.
-    expect(screen.getAllByRole("row")).toHaveLength(6);
+    // One visible loading row plus five decorative skeleton rows below the header.
+    expect(screen.getByRole("status")).toHaveTextContent("Loading data…");
+    expect(view.container.querySelectorAll('[data-slot="table-skeleton-row"]')).toHaveLength(5);
     expect(screen.getByRole("columnheader", { name: /name/i })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("table")).toHaveAttribute("aria-busy", "true");
   });
 });
 
@@ -355,17 +400,18 @@ describe("DataTable row selection and interaction", () => {
         columns={columns}
         data={selectRows}
         getRowKey={(row) => row.id}
-        selectable
+        getSelectionLabel={row => row.name}
         selectedKeys={new Set(["row-2"])}
         onSelectionChange={onSelectionChange}
         onRowClick={onRowClick}
       />,
     );
 
-    const firstRowCheckbox = screen.getByRole("checkbox", { name: /select row row-1/i });
-    const secondRowCheckbox = screen.getByRole("checkbox", { name: /select row row-2/i });
+    const firstRowCheckbox = screen.getByRole("checkbox", { name: /select row Alpha/i });
+    const secondRowCheckbox = screen.getByRole("checkbox", { name: /select row Bravo/i });
     expect(firstRowCheckbox).not.toBeChecked();
     expect(secondRowCheckbox).toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /select all/i })).toBePartiallyChecked();
 
     // Selecting an unselected row adds it to the set.
     fireEvent.click(firstRowCheckbox);
@@ -376,6 +422,41 @@ describe("DataTable row selection and interaction", () => {
     // Toggling an already-selected row removes it.
     fireEvent.click(secondRowCheckbox);
     expect(onSelectionChange).toHaveBeenLastCalledWith(new Set<string>());
+  });
+
+  it("extends the primary cell control without nesting buttons or intercepting selection and other actions", () => {
+    const open = vi.fn();
+    const other = vi.fn();
+    const select = vi.fn();
+    render(<DataTable data={selectRows.slice(0, 1)} getRowKey={row => row.id}
+      getSelectionLabel={row => row.name} selectedKeys={new Set()} onSelectionChange={select}
+      columns={[
+        { key: "name", label: "Name", render: row => <button data-row-action="" onClick={open}>{row.name}</button> },
+        { key: "id", label: "ID" },
+        { key: "actions", label: "Actions", render: () => <>
+          <button onClick={other}>Edit</button>
+          <a href="#history">History</a>
+          <details><summary>More</summary></details>
+          <label><input type="checkbox" />Pinned</label>
+        </> },
+      ]} />);
+    const opener = screen.getByRole("button", { name: "Alpha" });
+    const row = screen.getByRole("row", { name: /Alpha/ });
+    expect(row).not.toHaveAttribute("tabindex");
+    fireEvent.click(within(row).getByRole("checkbox", { name: /Select/ }));
+    fireEvent.click(within(row).getByRole("button", { name: "Edit" }));
+    fireEvent.click(within(row).getByRole("link"));
+    fireEvent.click(within(row).getByText("More"));
+    fireEvent.click(within(row).getByText("Pinned"));
+    expect(within(row).getByRole("checkbox", { name: "Pinned" })).toBeChecked();
+    expect(select).toHaveBeenCalledOnce();
+    expect(other).toHaveBeenCalledOnce();
+    expect(open).not.toHaveBeenCalled();
+    fireEvent.click(within(row).getByText("row-1"));
+    expect(opener).toHaveFocus();
+    expect(open).toHaveBeenCalledOnce();
+    fireEvent.click(opener);
+    expect(open).toHaveBeenCalledTimes(2);
   });
 
   it("activates a clickable row via Enter and Space but ignores other keys", () => {
@@ -429,6 +510,9 @@ describe("DataTable search-empty states", () => {
     { key: "owner", label: "Owner" },
   ];
   const multiRows = [{ id: "row-1", name: "Alpha", status: "Active", owner: "Sam" }];
+  const filterOptions = ["Active", "Paused", "Queued", "Running", "Completed", "Failed"].map(
+    (label) => ({ value: label.toLowerCase(), label }),
+  );
 
   it("filters the column-settings list and shows an empty note for no matches", () => {
     render(
@@ -442,12 +526,13 @@ describe("DataTable search-empty states", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    const search = within(dialog).getByPlaceholderText(/search values/i);
+    const search = within(dialog).getByRole("textbox", { name: /find a column/i });
+    expect(within(dialog).getByRole("button", { name: /reset/i })).toBeDisabled();
 
     fireEvent.change(search, { target: { value: "own" } });
-    expect(within(dialog).getByRole("menuitemcheckbox", { name: /owner/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole("checkbox", { name: /owner/i })).toBeInTheDocument();
     expect(
-      within(dialog).queryByRole("menuitemcheckbox", { name: /status/i }),
+      within(dialog).queryByRole("checkbox", { name: /status/i }),
     ).not.toBeInTheDocument();
 
     fireEvent.change(search, { target: { value: "zzz-no-match" } });
@@ -471,7 +556,7 @@ describe("DataTable search-empty states", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /columns/i }));
     const dialog = screen.getByRole("dialog");
-    const statusToggle = within(dialog).getByRole("menuitemcheckbox", { name: /status/i });
+    const statusToggle = within(dialog).getByRole("checkbox", { name: /status/i });
     expect(statusToggle).toHaveAttribute("aria-checked", "false");
 
     // Clicking an unchecked, enabled column removes it from the hidden set.
@@ -486,10 +571,7 @@ describe("DataTable search-empty states", () => {
           {
             key: "status",
             label: "Status",
-            filterOptions: [
-              { value: "active", label: "Active", count: 1 },
-              { value: "paused", label: "Paused", count: 2 },
-            ],
+            filterOptions,
           },
         ]}
         data={multiRows}
@@ -501,9 +583,39 @@ describe("DataTable search-empty states", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /filter.*status/i }));
     const dialog = screen.getByRole("dialog");
-    const search = within(dialog).getByPlaceholderText(/search values/i);
+    const search = within(dialog).getByRole("textbox", { name: /search choices/i });
 
     fireEvent.change(search, { target: { value: "no-such-value" } });
     expect(within(dialog).getByText(/no matching values/i)).toBeInTheDocument();
+  });
+
+  it("keeps the selected filter available to remove during a search", () => {
+    const onColumnFilterChange = vi.fn();
+    render(
+      <DataTable
+        columns={[
+          {
+            key: "status",
+            label: "Status",
+            filterOptions,
+          },
+        ]}
+        data={multiRows}
+        getRowKey={(row) => row.id}
+        columnFilters={{ status: ["active"] }}
+        onColumnFilterChange={onColumnFilterChange}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /filter.*status/i }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByRole("textbox", { name: /search choices/i }), {
+      target: { value: "paused" },
+    });
+
+    const active = dialog.getByRole("checkbox", { name: "Active", checked: true });
+    expect(dialog.getByRole("checkbox", { name: "Paused", checked: false })).toBeVisible();
+    fireEvent.click(active);
+    expect(onColumnFilterChange).toHaveBeenCalledWith("status", []);
   });
 });

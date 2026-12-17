@@ -4,8 +4,8 @@
 //! `(host, port, key_type)` is authoritative. A later observation of a
 //! different key must not overwrite the stored line or fingerprint — that
 //! would turn a detected key change into a silent re-trust. Recovery is the
-//! deliberate operator action `delete_pins`, surfaced by
-//! `mismatch_diagnosis`.
+//! authenticated admin host-pin API, surfaced by `mismatch_diagnosis`; this
+//! domain test models its compare-and-remove owner.
 //!
 //! This needs the real `ssh_host_key_pin` table and the real conflict action,
 //! so it runs against a migrated PostgreSQL. The store is the only thing under
@@ -15,12 +15,12 @@ mod common;
 
 use base64::Engine as _;
 use piping_inventory_domain::shared::host_key_pins::{
-    delete_pins, fetch_pins, mismatch_diagnosis, upsert_lines,
+    delete_pins, fetch_pins, mismatch_diagnosis, remove_verified_pin, upsert_lines,
 };
 
 async fn migrated_pool() -> Result<sqlx::PgPool, Box<dyn std::error::Error + Send + Sync>> {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|e| format!("run migrations: {e}"))?;
     Ok(pool)
@@ -91,15 +91,25 @@ async fn tofu_first_contact_pins_then_repeat_matches_and_changed_key_is_rejected
     let endpoint = format!("{host}:{port}");
     assert!(diagnosis.contains(endpoint.as_str()), "{diagnosis}");
     assert!(diagnosis.contains(fingerprint_a.as_str()), "{diagnosis}");
-    assert!(diagnosis.contains("delete_pins"), "{diagnosis}");
+    assert!(
+        diagnosis.contains("/api/v1/admin/ssh-host-key-pins"),
+        "{diagnosis}"
+    );
+    assert!(
+        diagnosis.contains("Verify the host out of band"),
+        "{diagnosis}"
+    );
+    assert!(!diagnosis.contains("DELETE FROM"), "{diagnosis}");
     assert!(diagnosis.contains("reconnect"), "{diagnosis}");
 
-    // Repair is the deliberate delete, and it clears the endpoint.
-    let removed = delete_pins(&pool, host, port).await?;
-    assert_eq!(removed, 1, "the pin must be deleted exactly once");
+    // The supported compare-and-remove path clears only the confirmed pin.
+    let mut tx = pool.begin().await?;
+    let removed = remove_verified_pin(&mut tx, host, port, "ssh-ed25519", &fingerprint_a).await?;
+    tx.commit().await?;
+    assert_eq!(removed.fingerprint, fingerprint_a);
     assert!(
         fetch_pins(&pool, host, port).await?.is_empty(),
-        "delete_pins must leave no pin behind"
+        "the confirmed removal must leave no pin behind"
     );
     Ok(())
 }

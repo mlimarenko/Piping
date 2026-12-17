@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useRef } from "react";
+import { useContext, useId, useLayoutEffect, useRef } from "react";
 import { hashKey, useQuery } from "@tanstack/react-query";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import { dataflowEndpointInput } from "./dataflowEndpoints";
@@ -30,11 +30,14 @@ export function useDataflowEndpointResolution(value: DataflowEndpoint, enabled =
   const selectorReady = value.object_type === "all" || value.object_type === "internet" || !!value.object_id;
   const selectedReady = value.address_mode !== "selected" || !!value.ipaddresses?.length;
   const canResolve = readable && enabled && selectorReady && selectedReady;
-  const queryKey = ["inventory", "dataflow-resolution", scopeKey, endpoint] as const;
+  // An explicit preview must not join an older in-flight request for the same selector.
+  const previewId = useId();
+  const queryKey = ["inventory", "dataflow-resolution", scopeKey, endpoint, fresh ? previewId : null] as const;
   const result = useQuery({
     queryKey,
-    queryFn: () => resolveDataflowEndpoint(endpoint),
+    queryFn: ({ signal }) => resolveDataflowEndpoint(endpoint, signal),
     enabled: canResolve,
+    gcTime: fresh ? 0 : undefined,
     // Key changes on an existing observer use staleness, not refetchOnMount.
     staleTime: fresh ? 0 : 30_000,
     refetchOnMount: fresh ? "always" : undefined,

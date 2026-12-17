@@ -7,9 +7,6 @@ use piping_backend::contexts::connection_config::infrastructure::persistence::{
 };
 use piping_backend::contexts::connections::infrastructure::persistence::repositories::connection_repository;
 use piping_backend::contexts::playbooks::infrastructure::persistence::repositories::playbook_repository;
-use piping_backend::contexts::sync::infrastructure::persistence::repositories::{
-    mapping_configuration_repository, provider_repository, webhook_subscription_repository,
-};
 use piping_inventory_domain::access_control::infrastructure::persistence::repositories::{
     repository as access_repos, user_api_token_repository,
 };
@@ -22,6 +19,9 @@ use piping_inventory_domain::inventory::infrastructure::persistence::repositorie
     native::template_repository,
 };
 use piping_inventory_domain::shared::list_query::{FilterKind, ListColumn, SortSpec};
+use piping_sync::infrastructure::persistence::repositories::{
+    mapping_configuration_repository, provider_repository, webhook_subscription_repository,
+};
 
 use self::registry_collection_operations::{
     NonHttpFilter, RegistryRoute, assert_registry_collection_operations,

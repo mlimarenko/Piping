@@ -1,21 +1,15 @@
 import { useTranslation } from "react-i18next";
-import { Rocket } from "lucide-react";
+import { Plus } from "lucide-react";
 
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import type { PlaybookExecutionEnvironment } from "@/features/playbooks/api";
 
 import { DetailField } from "./PlaybookFormFields";
 import { formatDateTime, jsonObjectSize } from "./playbookPageFormat";
+import { isInstallationEnvironment } from "./managedLaunchEnvironment";
 
 export function ExecutionEnvironmentDetailsDialog({
   environment,
@@ -45,8 +39,13 @@ export function ExecutionEnvironmentDetailsDialog({
               t("playbooks.page.executionEnvironments.noDescription")}
           </DialogDescription>
         </DialogHeader>
+        {isInstallationEnvironment(environment) && (
+          <p className="text-sm text-muted-foreground">
+            {t("playbooks.page.executionEnvironments.installationReadOnly")}
+          </p>
+        )}
         <div className="grid gap-3 py-2 md:grid-cols-2">
-          <DetailField label={t("enabled")}>
+          <DetailField label={t("status")}>
             <Badge
               variant={environment.enabled ? "status-active" : "status-neutral"}
               className="rounded-md"
@@ -66,12 +65,8 @@ export function ExecutionEnvironmentDetailsDialog({
           <DetailField label={t("playbooks.page.fields.runnerGroup")} mono>
             {environment.runner_group}
           </DetailField>
-          <DetailField label={t("playbooks.page.fields.env")}>
-            {t("playbooks.page.objectKeysCount", { count: envCount })}
-          </DetailField>
-          <DetailField label={t("playbooks.page.fields.settings")}>
-            {t("playbooks.page.objectKeysCount", { count: settingsCount })}
-          </DetailField>
+          {envCount > 0 && <DetailField label={t("playbooks.page.fields.env")}>{envCount}</DetailField>}
+          {settingsCount > 0 && <DetailField label={t("playbooks.page.fields.settings")}>{settingsCount}</DetailField>}
           <DetailField label={t("playbooks.page.fields.created")}>
             {formatDateTime(environment.created_at)}
           </DetailField>
@@ -88,7 +83,7 @@ export function ExecutionEnvironmentDetailsDialog({
           </Button>
           {can("CREATE", "PLAYBOOK_JOB_TEMPLATE") && (
             <Button onClick={() => onCreateJobTemplate(environment)}>
-              <Rocket className="h-3.5 w-3.5" />
+              <Plus aria-hidden />
               {t("playbooks.page.actions.newJobTemplate")}
             </Button>
           )}

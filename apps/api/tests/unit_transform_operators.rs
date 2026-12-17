@@ -12,8 +12,8 @@
 
 use serde_json::{Value, json};
 
-use piping_backend::contexts::sync::domain::{Operator, TransformDirection, evaluate_expression};
 use piping_inventory_domain::errors::AppError;
+use piping_sync::domain::{Operator, TransformDirection, evaluate_expression};
 
 fn forward(expr: &Value, sample: &Value) -> Result<Value, AppError> {
     evaluate_expression(expr, sample, TransformDirection::Forward)

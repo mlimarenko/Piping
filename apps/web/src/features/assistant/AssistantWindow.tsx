@@ -31,8 +31,8 @@ import { cn } from "@/shared/lib/utils";
 import { TooltipText } from "@/shared/ui-shared/Hint";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import { ScrollArea } from "@/shared/ui-primitives/scroll-area";
 import { Textarea } from "@/shared/ui-primitives/textarea";
+import { ScrollArea } from "@/shared/ui-primitives/scroll-area";
 import {
   Tooltip,
   TooltipContent,

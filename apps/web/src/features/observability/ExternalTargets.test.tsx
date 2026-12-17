@@ -148,9 +148,57 @@ describe("external target groups", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
 
-    expect((await screen.findAllByText(/Duplicate address/)).length).toBeGreaterThan(0);
+    const error = await screen.findByText(/Duplicate address/);
+    expect(secondAddress).toHaveFocus();
+    expect(secondAddress).toHaveAttribute("aria-describedby", error.id);
     expect(api.updateStaticTargetGroup).not.toHaveBeenCalled();
     expect(screen.getAllByDisplayValue("10.0.0.1:15014")).toHaveLength(2);
+    fireEvent.click(within(screen.getByRole("group", { name: "Target 2" })).getByRole("button", { name: "Remove target" }));
+    expect(screen.getByDisplayValue("10.0.0.1:15014")).toHaveFocus();
+    expect(error).not.toBeInTheDocument();
+  });
+
+  it("identifies the exact label field before preview and when the server rejects a reserved name", async () => {
+    renderEditor();
+    const row = await screen.findByRole("group", { name: "Target 2" });
+    const labels = within(row).getByLabelText("Labels (JSON)");
+    const check = screen.getByRole("button", { name: "Preview" });
+    for (const [input, message] of [
+      ['{"bad-key":"x"}', /bad-key.*underscore/],
+      ['{"component":42}', /double-quoted string.*component/],
+    ] as const) {
+      fireEvent.change(labels, { target: { value: input } });
+      fireEvent.click(check);
+      expect(labels).toHaveFocus();
+      expect(labels).toHaveAccessibleDescription(message);
+    }
+    expect(api.previewStaticTargetGroup).not.toHaveBeenCalled();
+
+    const denied = { status: 400, fields: { "targets.labels": "label `piping_job` is reserved for Piping target identity labels" } };
+    api.previewStaticTargetGroup.mockRejectedValueOnce(denied);
+    api.updateStaticTargetGroup.mockRejectedValueOnce(denied);
+    fireEvent.change(labels, { target: { value: '{"piping_job":"x"}' } });
+    for (const action of [check, screen.getByRole("button", { name: "Save" })]) {
+      fireEvent.click(action);
+      await waitFor(() => expect(labels).toHaveFocus());
+      expect(labels).toHaveAccessibleDescription(/piping_job.*Rename/);
+      expect(screen.queryByText(/targets\.labels|reserved for Piping/)).not.toBeInTheDocument();
+    }
+    fireEvent.change(labels, { target: { value: '{"component":"proxy"}' } });
+    fireEvent.click(check);
+    expect(await screen.findByTestId("external-target-preview")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps a failed save actionable without exposing the server response", async () => {
+    api.updateStaticTargetGroup.mockRejectedValueOnce({ status: 403, message: "private diagnostic" });
+    renderEditor();
+    await screen.findByDisplayValue("Istio metrics endpoints");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    const error = await screen.findByRole("alert");
+    expect(error).toHaveTextContent(/permission to save/);
+    expect(error).toHaveFocus();
+    expect(screen.queryByText(/private diagnostic/)).not.toBeInTheDocument();
   });
 
   it("freezes the draft while saving and keeps it after a failure", async () => {
@@ -191,8 +239,9 @@ describe("external target groups", () => {
 
     expect(await screen.findByText("No external target groups")).toBeInTheDocument();
     expect(
-      screen.getByText(/These endpoints are typed in by hand\. They are not inventory hosts/),
+      screen.getByText(/External targets do not inherit host, site, role or tenant labels from inventory/),
     ).toBeInTheDocument();
+    expect(screen.getAllByRole("link", { name: /new target group/i })).toHaveLength(1);
   });
 
   it("keeps a heading and exit while the group fails to load", async () => {

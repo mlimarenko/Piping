@@ -1,4 +1,3 @@
-//! Database storage: connection pool, migration runner and transaction helper.
-pub mod migrations;
+//! Database storage: connection pool and transaction helper.
 pub mod pool;
 pub mod transaction;

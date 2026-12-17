@@ -45,49 +45,51 @@ use uuid::Uuid;
 
 use piping_backend::app::AppState;
 use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
-use piping_backend::contexts::sync::application::lock::DomainLease;
-use piping_backend::contexts::sync::application::PrincipalCommitAuthorisation;
+use piping_sync::application::lock::DomainLease;
+use piping_sync::application::PrincipalCommitAuthorisation;
 use piping_backend::api::sync_helpers::build_inventory_pull_runner;
 use piping_inventory_domain::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntent, SecretFieldIntentService,
 };
 use piping_inventory_domain::secrets::infrastructure::SqlxSecretRepository;
-use piping_backend::contexts::sync::application::inventory_pull::{
+use piping_sync::application::inventory_pull::{
     InventoryPullRunner, InventoryPullService,
 };
-use piping_backend::contexts::sync::application::pull_schedule::PullOccurrenceLease;
-use piping_backend::contexts::sync::domain::absence::{
+use piping_sync::application::pull_schedule::PullOccurrenceLease;
+use piping_sync::domain::absence::{
     ProviderGenerationBinding, SourceGeneration, SourceGenerationInputs,
 };
-use piping_backend::contexts::sync::domain::SYNC_PROVIDER_CONSUMER_TYPE;
-use piping_backend::contexts::sync::domain::SYNC_PROVIDER_FIELD_KEY_API_TOKEN;
+use piping_sync::domain::SYNC_PROVIDER_CONSUMER_TYPE;
+use piping_sync::domain::SYNC_PROVIDER_FIELD_KEY_API_TOKEN;
 use piping_inventory_domain::secrets::application::consumer_type::SYNC_PROVIDER_OWNER_SCOPE_TYPE;
-use piping_backend::contexts::sync::infrastructure::persistence::repositories::repository::ProviderRepository;
-use piping_backend::contexts::sync::infrastructure::persistence::{
+use piping_sync::infrastructure::persistence::repositories::repository::{
+    ProviderRepository, SyncJobRepository,
+};
+use piping_sync::infrastructure::persistence::{
     PullSchedule, SqlxProviderRepository, SqlxPullScheduleRepository,
 };
-use piping_backend::contexts::sync::domain::inventory_export::digest;
-use piping_backend::contexts::sync::domain::inventory_preflight::{Finding, FindingCode};
-use piping_backend::contexts::sync::domain::inventory_sync::CommitOrigin;
-use piping_backend::contexts::sync::domain::{
+use piping_sync::domain::inventory_export::digest;
+use piping_sync::domain::inventory_preflight::{Finding, FindingCode};
+use piping_sync::domain::inventory_sync::CommitOrigin;
+use piping_sync::domain::{
     AbsencePolicy, CommitPull, ConflictMode, EntityMapping, FieldMapping, InventoryCommitAuthorisation,
     InventoryEntity, LocalInventoryCatalogView, LocalInventoryTarget,
     MappingConfigDocument, MappingConfiguration, MappingConfigurationStatus, MappingDirection,
     MappingRef, MappingTarget, Provider, ProviderType, SourceEntity, SourceIdentity, SourceRecord,
     SourceSnapshot, SyncJob, SyncStatus, TypedInventoryBatch,
 };
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::assess_preparation;
-use piping_backend::contexts::sync::infrastructure::persistence::{
-    MappingConfigurationRepository, SqlxMappingConfigurationRepository,
+use piping_sync::infrastructure::persistence::local_inventory_target::LocalInventoryCatalog;
+use piping_sync::infrastructure::persistence::local_inventory_target::assess_preparation;
+use piping_sync::infrastructure::persistence::{
+    MappingConfigurationRepository, MappingVersionBase, SqlxMappingConfigurationRepository,
 };
-use piping_backend::contexts::sync::infrastructure::providers::NetboxInventorySource;
+use piping_sync::infrastructure::providers::NetboxInventorySource;
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::inventory::domain::{DeviceRole, DeviceType};
 use piping_inventory_domain::inventory::domain::dcim::mac_address::MacAddress;
 use piping_inventory_domain::inventory::infrastructure::persistence::repositories::repository::{DeviceRoleRepository, DeviceTypeReadScope, DeviceTypeRepository};
 use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::mac_address_repository::MacAddressRepository;
-use piping_backend::integrations::netbox::{
+use piping_sync::infrastructure::netbox::{
     NetboxClient, NetboxRepository, NetboxResourceRegistry,
 };
 
@@ -124,6 +126,7 @@ struct MockCounters {
 
 struct MockState {
     counters: Arc<MockCounters>,
+    data_requested: tokio::sync::Notify,
     records: Arc<Mutex<BTreeMap<String, Vec<Value>>>>,
     hidden_records: Mutex<BTreeMap<String, u64>>,
     paths: Mutex<Vec<String>>,
@@ -316,6 +319,7 @@ async fn handle_any(
     match method {
         Method::GET => {
             state.counters.data_get.fetch_add(1, Ordering::SeqCst);
+            state.data_requested.notify_waiters();
             state.paths.lock().await.push(uri.path().to_string());
             let mut records = match source_key_for_path(uri.path()) {
                 Some(key) => {
@@ -436,6 +440,7 @@ async fn spawn_mock_manifest(manifest: &Value, suffix: String) -> Result<MockNet
 
     let state = Arc::new(MockState {
         counters: Arc::new(MockCounters::default()),
+        data_requested: tokio::sync::Notify::new(),
         records: Arc::new(Mutex::new(records)),
         hidden_records: Mutex::new(BTreeMap::new()),
         paths: Mutex::new(Vec::new()),
@@ -614,6 +619,7 @@ async fn persist_mapping_config(
             &configuration,
             &document.entity_mappings,
             &document.field_mappings,
+            MappingVersionBase::NewRule,
         )
         .await?;
     Ok(document.reference)
@@ -1116,6 +1122,35 @@ async fn site_source_dates(
         "SELECT source_created_at, source_updated_at FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = 'dcim.sites' AND external_id = '1'",
     )
     .bind(provider_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn site_binding_last_seen(
+    pool: &sqlx::PgPool,
+    provider_id: Uuid,
+) -> Result<Option<Uuid>, TestError> {
+    Ok(sqlx::query_scalar(
+        "SELECT last_seen_job_id FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = 'dcim.sites' AND external_id = '1'",
+    )
+    .bind(provider_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Binding and native-row presence for one synthetic Site external id/slug.
+async fn site_presence(
+    pool: &sqlx::PgPool,
+    provider_id: Uuid,
+    external_id: &str,
+    slug: &str,
+) -> Result<(bool, bool), TestError> {
+    Ok(sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM sync_inventory_binding WHERE domain_id = $1 AND source_entity = 'dcim.sites' AND external_id = $2), EXISTS(SELECT 1 FROM dcim_site WHERE slug = $3)",
+    )
+    .bind(provider_id)
+    .bind(external_id)
+    .bind(slug)
     .fetch_one(pool)
     .await?)
 }
@@ -2519,7 +2554,879 @@ async fn authenticated_pull_imports_full_graph_read_only() -> TestResult {
         "the unrestricted reader keeps the typed evidence of the same run: {admin_body}"
     );
 
+    // PIP-467: the full-snapshot Site refusal and any other post-execution
+    // pull failure must be indistinguishable to an Execute-only caller denied
+    // the source's read. Store C1 through an ordinary pull, then exercise two
+    // independent failures.
+    const SOURCE_SITE_CREATION_CHANGED: &str = "inventory_identity:source_site_creation_changed";
+    const GENERIC_PULL_FAILED: &str = "sync.pull_failed";
+    let c1_text = "2021-05-04T06:07:08Z";
+    let c2_text = "2022-06-05T07:08:09Z";
+    let c1 = json!(c1_text);
+    let business_envelope = |body: &Value| -> Value {
+        let mut body = body.clone();
+        if let Some(object) = body.as_object_mut() {
+            object.remove("trace_id");
+        }
+        body
+    };
+    let mut sites = mock.records("dcim.sites").await;
+    sites[0]["created"] = c1.clone();
+    mock.replace_records("dcim.sites", sites).await;
+    let (c1_status, c1_body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_sync_job(&router, &cookie, provider_id, &reference),
+    )
+    .await
+    .map_err(|_| "C1 sync job did not finish within 60s")??;
+    assert_eq!(
+        c1_status,
+        StatusCode::OK,
+        "the ordinary pull storing C1 failed: {c1_body}"
+    );
+    assert_eq!(c1_body["status"].as_str(), Some("completed"));
+    let c1_stored: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT source_created_at FROM sync_inventory_binding \
+         WHERE domain_id = $1 AND source_entity = 'dcim.sites' AND external_id = '1'",
+    )
+    .bind(provider_id)
+    .fetch_one(&state.db_pool)
+    .await?;
+    assert_eq!(
+        c1_stored,
+        Some(serde_json::from_value(c1.clone())?),
+        "the ordinary pull stores C1 on the binding"
+    );
+
+    // Failure one: the ambiguous Site creation time.
+    let mut sites = mock.records("dcim.sites").await;
+    sites[0]["created"] = json!(c2_text);
+    mock.replace_records("dcim.sites", sites).await;
+    let (site_denied_status, site_denied_body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_sync_job(&router, &restricted_cookie, provider_id, &reference),
+    )
+    .await
+    .map_err(|_| "denied Site sync job did not finish within 60s")??;
+    let (site_reader_status, site_reader_body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_sync_job(&router, &cookie, provider_id, &reference),
+    )
+    .await
+    .map_err(|_| "reader Site sync job did not finish within 60s")??;
+    assert_eq!(site_denied_status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        site_denied_body["message"].as_str(),
+        Some(GENERIC_PULL_FAILED)
+    );
+    assert_eq!(site_reader_status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        site_reader_body["message"].as_str(),
+        Some(SOURCE_SITE_CREATION_CHANGED),
+        "a readable source receives the specific Site refusal"
+    );
+
+    // Failure two: an unrelated invalid mapped record after C1 is restored.
+    let mut sites = mock.records("dcim.sites").await;
+    sites[0]["created"] = c1.clone();
+    sites[0]["status"] = json!({});
+    mock.replace_records("dcim.sites", sites).await;
+    let (unrelated_denied_status, unrelated_denied_body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_sync_job(&router, &restricted_cookie, provider_id, &reference),
+    )
+    .await
+    .map_err(|_| "denied unrelated sync job did not finish within 60s")??;
+    let (unrelated_reader_status, unrelated_reader_body) = tokio::time::timeout(
+        Duration::from_secs(60),
+        post_sync_job(&router, &cookie, provider_id, &reference),
+    )
+    .await
+    .map_err(|_| "reader unrelated sync job did not finish within 60s")??;
+    assert_eq!(unrelated_denied_status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unrelated_denied_body["message"].as_str(),
+        Some(GENERIC_PULL_FAILED)
+    );
+    assert_eq!(
+        business_envelope(&site_denied_body),
+        business_envelope(&unrelated_denied_body),
+        "both post-execution failures must present the same business envelope to a denied reader"
+    );
+    assert_eq!(unrelated_reader_status, StatusCode::BAD_REQUEST);
+    let unrelated_message = unrelated_reader_body["message"]
+        .as_str()
+        .ok_or("the reader unrelated failure has no message")?;
+    assert_ne!(unrelated_message, GENERIC_PULL_FAILED);
+    assert_ne!(unrelated_message, SOURCE_SITE_CREATION_CHANGED);
+    assert!(
+        unrelated_message.contains("inventory_preflight:preparation_blocked"),
+        "the authorized reader sees the distinct unrelated failure: {unrelated_reader_body}"
+    );
+
+    let provider_text = provider_id.to_string();
+    for body in [&site_denied_body, &unrelated_denied_body] {
+        let rendered = body.to_string();
+        for hidden in [
+            SOURCE_SITE_CREATION_CHANGED,
+            provider_text.as_str(),
+            c1_text,
+            c2_text,
+        ] {
+            assert!(
+                !rendered.contains(hidden),
+                "a denied source read must not disclose {hidden}: {body}"
+            );
+        }
+        for hidden in ["coverage", "census", "stats", "details"] {
+            assert!(
+                body.get(hidden).is_none(),
+                "a denied source read must not carry {hidden}: {body}"
+            );
+        }
+    }
+
+    let c1_retained: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT source_created_at FROM sync_inventory_binding \
+         WHERE domain_id = $1 AND source_entity = 'dcim.sites' AND external_id = '1'",
+    )
+    .bind(provider_id)
+    .fetch_one(&state.db_pool)
+    .await?;
+    assert_eq!(
+        c1_retained,
+        Some(serde_json::from_value(c1)?),
+        "neither failure overwrites the stored C1"
+    );
+    assert_eq!(
+        binding_local_id(&state.db_pool, provider_id, "dcim.sites", "1").await?,
+        site_id
+    );
+    assert_eq!(mock.write_count(), 0);
+
     Ok(())
+}
+
+/// PIP-478: the provider connection check resolves the stored token and dials
+/// the configured source, so it must first authorize the canonical source
+/// target — the persisted provider and its durable domain — for both Read and
+/// Execute. A caller granted the collection but refused either addressed action
+/// is rejected before the source is probed.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis; run with `cargo test --test integration_inventory_pull -- --ignored`"]
+async fn provider_validation_authorizes_the_saved_source_before_probing() -> TestResult {
+    let _guard = inventory_pull_test_lock().clone().lock_owned().await;
+    let state = build_test_app_state().await?;
+    let mock = spawn_mock_netbox().await?;
+
+    let router = piping_backend::app::build_router(state.clone());
+    let cookie = login(&router).await?;
+    let provider_id = create_provider_via_api(&router, &cookie, &mock.base_url).await?;
+    let domain: Uuid = sqlx::query_scalar("SELECT domain_id FROM sync_provider WHERE id = $1")
+        .bind(provider_id)
+        .fetch_one(&state.db_pool)
+        .await?;
+    assert_eq!(
+        mock.data_get_count(),
+        0,
+        "creating a provider with bootstrap=false must not probe the source"
+    );
+
+    // The successful scoped control over this synthetic loopback provider is a
+    // separate phase; here the addressed grant is intentionally incomplete.
+    for denied_action in ["READ", "EXECUTE"] {
+        let (restricted, restricted_name) = seed_restricted_user(
+            &state.db_pool,
+            &format!("pip478-deny-{}", denied_action.to_lowercase()),
+        )
+        .await?;
+        let policy_suffix = unique_suffix();
+        for action in ["READ", "EXECUTE"] {
+            create_policy(
+                &router,
+                &cookie,
+                json!({
+                    "name": format!("pip478 collection {action} {policy_suffix}"),
+                    "effect": "allow",
+                    "actions": [action],
+                    "resource_types": ["inventory"],
+                    "resources": ["*"],
+                    "subjects": [format!("user:{restricted}")],
+                    "enabled": true
+                }),
+            )
+            .await?;
+        }
+        // The domain constraint keeps the object-scoped deny out of the
+        // collection check, where no target attributes are supplied.
+        create_policy(
+            &router,
+            &cookie,
+            json!({
+                "name": format!("pip478 denied source {denied_action} {policy_suffix}"),
+                "effect": "deny",
+                "actions": [denied_action],
+                "resource_types": ["inventory"],
+                "resources": [format!("inventory:source:{provider_id}")],
+                "constraints": {"sync_domain_id": domain.to_string()},
+                "subjects": [format!("user:{restricted}")],
+                "enabled": true
+            }),
+        )
+        .await?;
+        let restricted_cookie =
+            login_and_get_cookie(&router, &restricted_name, TEST_ADMIN_PASSWORD)
+                .await
+                .ok_or("restricted login failed")?;
+
+        let (status, _) = request(
+            &router,
+            "POST",
+            &format!("/api/v1/providers/{provider_id}/validate"),
+            None,
+            Some(&restricted_cookie),
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "a caller denied the addressed {denied_action} must not run the check"
+        );
+        assert_eq!(
+            mock.data_get_count(),
+            0,
+            "a denied {denied_action} must not dial the saved source"
+        );
+        assert_eq!(
+            mock.schema_get_count(),
+            0,
+            "a denied {denied_action} must not read the saved source schema"
+        );
+        assert_eq!(
+            mock.write_count(),
+            0,
+            "a denied {denied_action} must not write the saved source"
+        );
+    }
+
+    // Positive control: the refusals above must come from the addressed gate,
+    // not from a mock that never answers. A caller explicitly permitted the
+    // persisted source for both actions reaches the synthetic saved provider.
+    let (permitted, permitted_name) = seed_restricted_user(&state.db_pool, "pip478-allow").await?;
+    let allow_suffix = unique_suffix();
+    create_policy(
+        &router,
+        &cookie,
+        json!({
+            "name": format!("pip478 collection execute {allow_suffix}"),
+            "effect": "allow",
+            "actions": ["EXECUTE"],
+            "resource_types": ["inventory"],
+            "resources": ["*"],
+            "subjects": [format!("user:{permitted}")],
+            "enabled": true
+        }),
+    )
+    .await?;
+    for action in ["READ", "EXECUTE"] {
+        create_policy(
+            &router,
+            &cookie,
+            json!({
+                "name": format!("pip478 addressed {action} {allow_suffix}"),
+                "effect": "allow",
+                "actions": [action],
+                "resource_types": ["inventory"],
+                "resources": [format!("inventory:source:{provider_id}")],
+                "constraints": {"sync_domain_id": domain.to_string()},
+                "subjects": [format!("user:{permitted}")],
+                "enabled": true
+            }),
+        )
+        .await?;
+    }
+    let permitted_cookie = login_and_get_cookie(&router, &permitted_name, TEST_ADMIN_PASSWORD)
+        .await
+        .ok_or("permitted login failed")?;
+
+    let probes_before = mock.data_get_count();
+    let (status, bytes) = request(
+        &router,
+        "POST",
+        &format!("/api/v1/providers/{provider_id}/validate"),
+        None,
+        Some(&permitted_cookie),
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the addressed grant must reach the synthetic saved provider"
+    );
+    let body: Value = serde_json::from_slice(&bytes)?;
+    let expected_id = provider_id.to_string();
+    assert_eq!(body["id"].as_str(), Some(expected_id.as_str()));
+    assert_eq!(body["provider_type"].as_str(), Some("netbox"));
+    assert_eq!(body["valid"].as_bool(), Some(true));
+    assert_eq!(
+        body.as_object().map(|object| object.len()),
+        Some(3),
+        "the typed response carries only id, provider_type and valid: {body}"
+    );
+    let rendered = body.to_string();
+    for hidden in ["api_token", "Authorization", "PVEAPIToken"] {
+        assert!(
+            !rendered.contains(hidden),
+            "the typed response must not disclose {hidden}: {body}"
+        );
+    }
+    // `SourceService::validate_source_connection` probes a NetBox source with
+    // exactly one canonical `GET /api/status/`: one data read, no schema fetch
+    // and no write. The permitted call succeeding therefore proves the mock was
+    // reachable and answered, so the refusals above did not come from it.
+    assert_eq!(
+        mock.data_get_count(),
+        probes_before + 1,
+        "the validation must issue exactly one canonical data probe"
+    );
+    assert_eq!(mock.requested("/api/status/").await, 1);
+    assert_eq!(mock.schema_get_count(), 0);
+    assert_eq!(mock.write_count(), 0);
+
+    Ok(())
+}
+
+/// PIP-478 defensive: a provider's config and its stored token commit in one
+/// transaction, and the PVE preflight reads both from one snapshot. A rejected
+/// write never leaves one half without the other, and a failed create rolls the
+/// whole provider transaction back.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis; run with `cargo test --test integration_inventory_pull -- --ignored`"]
+async fn provider_secret_and_config_commit_together_for_coherent_preflight() -> TestResult {
+    let _guard = inventory_pull_test_lock().clone().lock_owned().await;
+    let state = build_test_app_state().await?;
+    let repository = SqlxProviderRepository::new(state.db_pool.clone());
+    let service = state.services.source_service.clone();
+
+    let provider_id = Uuid::now_v7();
+    let token = format!("synthetic-token-{}", unique_suffix());
+    let created = service
+        .create_source(Provider {
+            id: provider_id,
+            domain_id: provider_id,
+            name: format!("pip478-coherent-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": "https://pve.example:8006",
+                "token_identity": "root@pam!piping",
+                "api_token": token.clone(),
+            }),
+            is_enabled: false,
+        })
+        .await?;
+    assert_eq!(created.id, provider_id);
+
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("created provider missing from the coherent snapshot")?;
+    assert_eq!(snapshot.id, provider_id);
+    let created_token_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == token.as_str());
+    assert!(
+        created_token_visible,
+        "the coherent snapshot did not return the created token"
+    );
+
+    // A rejected update (plain HTTP base URL) must not change either half.
+    let rejected = service
+        .update_source(
+            created.clone(),
+            Provider {
+                id: provider_id,
+                domain_id: provider_id,
+                name: created.name.clone(),
+                provider_type: ProviderType::Proxmox,
+                config: json!({
+                    "base_url": "http://pve.example:8006",
+                    "token_identity": "root@pam!piping",
+                    "api_token": format!("rotated-{}", unique_suffix()),
+                }),
+                is_enabled: false,
+            },
+        )
+        .await;
+    assert!(rejected.is_err(), "a plain-HTTP base URL must be rejected");
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider disappeared after a rejected update")?;
+    assert_eq!(
+        snapshot.config["base_url"].as_str(),
+        Some("https://pve.example:8006")
+    );
+    let rejected_token_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == token.as_str());
+    assert!(
+        rejected_token_visible,
+        "the coherent snapshot did not keep the token after a rejected update"
+    );
+
+    // A valid update rotates the token; the snapshot returns the new pair.
+    let rotated = format!("rotated-{}", unique_suffix());
+    service
+        .update_source(
+            created.clone(),
+            Provider {
+                id: provider_id,
+                domain_id: provider_id,
+                name: created.name.clone(),
+                provider_type: ProviderType::Proxmox,
+                config: json!({
+                    "base_url": "https://pve.example:8006/pve",
+                    "token_identity": "root@pam!piping",
+                    "api_token": rotated.clone(),
+                }),
+                is_enabled: false,
+            },
+        )
+        .await?;
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("updated provider missing from the coherent snapshot")?;
+    assert_eq!(
+        snapshot.config["base_url"].as_str(),
+        Some("https://pve.example:8006/pve")
+    );
+    let rotated_token_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == rotated.as_str());
+    assert!(
+        rotated_token_visible,
+        "the coherent snapshot did not return the rotated token"
+    );
+
+    // A create that fails after the domain insert rolls the whole transaction
+    // back: the domain and principal it wrote do not survive the rejected
+    // provider row.
+    let attached_domain = Uuid::now_v7();
+    service
+        .create_source(Provider {
+            id: attached_domain,
+            domain_id: attached_domain,
+            name: format!("pip478-domain-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": "https://pve.example:8006",
+                "token_identity": "root@pam!piping",
+                "api_token": format!("domain-{}", unique_suffix()),
+            }),
+            is_enabled: false,
+        })
+        .await?;
+    let attached_provider = Uuid::now_v7();
+    service
+        .create_source(Provider {
+            id: attached_provider,
+            domain_id: attached_domain,
+            name: format!("pip478-attached-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": "https://pve.example:8006",
+                "token_identity": "root@pam!piping",
+                "api_token": format!("attached-{}", unique_suffix()),
+            }),
+            is_enabled: false,
+        })
+        .await?;
+    // Reusing the attached provider id with a fresh own domain inserts the
+    // domain first and then fails the provider primary key, so the rollback
+    // covers writes made before the failure.
+    let failed = service
+        .create_source(Provider {
+            id: attached_provider,
+            domain_id: attached_provider,
+            name: format!("pip478-rejected-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": "https://pve.example:8006",
+                "token_identity": "root@pam!piping",
+                "api_token": format!("rejected-{}", unique_suffix()),
+            }),
+            is_enabled: false,
+        })
+        .await;
+    assert!(failed.is_err(), "a duplicate provider id must be rejected");
+    let domains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sync_domain WHERE id = $1")
+        .bind(attached_provider)
+        .fetch_one(&state.db_pool)
+        .await?;
+    assert_eq!(domains, 0, "the failed create left a domain row");
+    assert!(
+        repository.get_by_id(attached_provider).await?.is_some(),
+        "the failed create disturbed the existing attached provider"
+    );
+
+    Ok(())
+}
+
+/// PIP-478 concurrency receipt: while the update holds the provider row and its
+/// SecretStore write is blocked in PostgreSQL, a coherent reader still sees the
+/// committed old pair; after release it sees the committed new pair. The same
+/// test proves that delete refuses promptly with Conflict while the owner
+/// advisory is held, instead of waiting on a connection.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis; run with `cargo test --test integration_inventory_pull -- --ignored`"]
+async fn provider_update_secret_blocked_keeps_the_coherent_old_pair() -> TestResult {
+    let _guard = inventory_pull_test_lock().clone().lock_owned().await;
+    let state = build_test_app_state().await?;
+    let repository = SqlxProviderRepository::new(state.db_pool.clone());
+    let service = state.services.source_service.clone();
+    let locker_pool = sqlx::PgPool::connect(&common::database_url()).await?;
+
+    let provider_id = Uuid::now_v7();
+    let old_token = format!("old-{}", unique_suffix());
+    let old_base = "https://pve-old.example:8006";
+    let created = service
+        .create_source(Provider {
+            id: provider_id,
+            domain_id: provider_id,
+            name: format!("pip478-concurrent-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": old_base,
+                "token_identity": "root@pam!piping",
+                "api_token": old_token.clone(),
+            }),
+            is_enabled: false,
+        })
+        .await?;
+
+    // Delete must not wait for a busy canonical owner advisory: the same key is
+    // held by another session, so the prefix is admitted nonwaiting (Conflict)
+    // and the transport-only outcome is unchanged.
+    let mut owner_blocker = locker_pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "secret-owner/{SYNC_PROVIDER_OWNER_SCOPE_TYPE}/{provider_id}"
+        ))
+        .execute(&mut *owner_blocker)
+        .await?;
+    let delete_outcome =
+        tokio::time::timeout(Duration::from_secs(5), repository.delete(provider_id)).await;
+    let delete_conflict = matches!(delete_outcome, Ok(Err(AppError::Conflict(_))));
+    assert!(
+        delete_conflict,
+        "delete must fail promptly with Conflict while the owner advisory is held"
+    );
+    assert!(
+        repository.get_by_id(provider_id).await?.is_some(),
+        "the prompt Conflict must preserve the transport"
+    );
+    owner_blocker.rollback().await?;
+
+    // Block the actual SecretStore write inside the update transaction on the
+    // disposable database, then read the coherent pair from another connection.
+    let secret_id: Uuid = sqlx::query_scalar(
+        "SELECT secret_id FROM secret_usage_binding \
+         WHERE consumer_type = $1 AND consumer_id = $2 AND field_key = $3",
+    )
+    .bind(SYNC_PROVIDER_CONSUMER_TYPE)
+    .bind(provider_id)
+    .bind(SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+    .fetch_one(&state.db_pool)
+    .await?;
+    let mut secret_blocker = locker_pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *secret_blocker)
+        .await?;
+    sqlx::query("SELECT secret_id FROM secrets_store WHERE secret_id = $1 FOR UPDATE")
+        .bind(secret_id)
+        .fetch_optional(&mut *secret_blocker)
+        .await?;
+
+    let new_token = format!("new-{}", unique_suffix());
+    let new_base = "https://pve-new.example:8006";
+    let updater = tokio::spawn({
+        let service = service.clone();
+        let expected = created.clone();
+        let new_token = new_token.clone();
+        async move {
+            service
+                .update_source(
+                    expected,
+                    Provider {
+                        id: provider_id,
+                        domain_id: provider_id,
+                        name: format!("pip478-concurrent-{}", unique_suffix()),
+                        provider_type: ProviderType::Proxmox,
+                        config: json!({
+                            "base_url": new_base,
+                            "token_identity": "root@pam!piping",
+                            "api_token": new_token,
+                        }),
+                        is_enabled: false,
+                    },
+                )
+                .await
+        }
+    });
+    wait_for_provider_secret_lock(&state.db_pool, blocker_pid).await?;
+
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider missing from the coherent snapshot")?;
+    assert_eq!(snapshot.config["base_url"].as_str(), Some(old_base));
+    let old_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == old_token.as_str());
+    assert!(
+        old_visible,
+        "the coherent reader must return the committed old token while the write is blocked"
+    );
+
+    secret_blocker.rollback().await?;
+    updater.await??;
+
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider missing from the coherent snapshot after commit")?;
+    assert_eq!(snapshot.config["base_url"].as_str(), Some(new_base));
+    let new_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == new_token.as_str());
+    assert!(
+        new_visible,
+        "the coherent reader must return the committed new token after the write commits"
+    );
+
+    locker_pool.close().await;
+    Ok(())
+}
+
+/// Wait until PostgreSQL reports a backend blocked by `blocker_pid`.
+///
+/// The native `pg_blocking_pids` control orders the fixture without a wall-time
+/// sleep; the timeout only bounds a broken fixture.
+async fn wait_for_provider_secret_lock(pool: &sqlx::PgPool, blocker_pid: i32) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(blocker_pid)
+            .fetch_one(pool)
+            .await?;
+            if waiting {
+                return Ok::<(), sqlx::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(())
+}
+
+/// PIP-478 concurrency receipt over real REST PATCH: a rotation blocked at the
+/// actual credential row write lets a metadata rename read the old provider and
+/// wait; the rotation commits, the stale rename is refused with 409 and cannot
+/// restore the old config, and the new address+secret stay together. A single
+/// compatible rename still succeeds, and an endpoint-only PVE change without a
+/// fresh token is refused before any write.
+#[tokio::test]
+#[ignore = "requires PostgreSQL and Redis; run with `cargo test --test integration_inventory_pull -- --ignored`"]
+async fn provider_patch_rename_cannot_restore_stale_config_after_rotation() -> TestResult {
+    let _guard = inventory_pull_test_lock().clone().lock_owned().await;
+    let state = build_test_app_state().await?;
+    let router = piping_backend::app::build_router(state.clone());
+    let cookie = login(&router).await?;
+    let repository = SqlxProviderRepository::new(state.db_pool.clone());
+    let service = state.services.source_service.clone();
+    let locker_pool = sqlx::PgPool::connect(&common::database_url()).await?;
+
+    let provider_id = Uuid::now_v7();
+    let old_token = format!("old-{}", unique_suffix());
+    let old_base = "https://pve-old.example:8006";
+    service
+        .create_source(Provider {
+            id: provider_id,
+            domain_id: provider_id,
+            name: format!("pip478-patch-{}", unique_suffix()),
+            provider_type: ProviderType::Proxmox,
+            config: json!({
+                "base_url": old_base,
+                "token_identity": "root@pam!piping",
+                "api_token": old_token.clone(),
+            }),
+            is_enabled: false,
+        })
+        .await?;
+
+    let secret_id: Uuid = sqlx::query_scalar(
+        "SELECT secret_id FROM secret_usage_binding \
+         WHERE consumer_type = $1 AND consumer_id = $2 AND field_key = $3",
+    )
+    .bind(SYNC_PROVIDER_CONSUMER_TYPE)
+    .bind(provider_id)
+    .bind(SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+    .fetch_one(&state.db_pool)
+    .await?;
+    let mut secret_blocker = locker_pool.begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *secret_blocker)
+        .await?;
+    sqlx::query("SELECT secret_id FROM secrets_store WHERE secret_id = $1 FOR UPDATE")
+        .bind(secret_id)
+        .fetch_optional(&mut *secret_blocker)
+        .await?;
+
+    let new_token = format!("new-{}", unique_suffix());
+    let new_base = "https://pve-new.example:8006";
+    let patch_path = format!("/api/v1/providers/{provider_id}");
+    let rotation_body = json!({
+        "config": {
+            "base_url": new_base,
+            "token_identity": "root@pam!piping",
+            "api_token": new_token.clone(),
+        }
+    })
+    .to_string();
+    let rotation = tokio::spawn({
+        let router = router.clone();
+        let cookie = cookie.clone();
+        let path = patch_path.clone();
+        async move { request(&router, "PATCH", &path, Some(&rotation_body), Some(&cookie)).await }
+    });
+    let rotation_pid = wait_for_lock_waiter(&locker_pool, blocker_pid).await?;
+
+    let rename_body = json!({"name": format!("renamed-{}", unique_suffix())}).to_string();
+    let rename = tokio::spawn({
+        let router = router.clone();
+        let cookie = cookie.clone();
+        let path = patch_path.clone();
+        async move { request(&router, "PATCH", &path, Some(&rename_body), Some(&cookie)).await }
+    });
+    wait_for_lock_waiter(&locker_pool, rotation_pid).await?;
+
+    secret_blocker.rollback().await?;
+    let (rotation_status, _) = rotation.await??;
+    let (rename_status, _) = rename.await??;
+    assert_eq!(rotation_status, StatusCode::OK, "the rotation must commit");
+    assert_eq!(
+        rename_status,
+        StatusCode::CONFLICT,
+        "the stale rename must not restore the old config"
+    );
+
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider missing after the rotation")?;
+    assert_eq!(snapshot.config["base_url"].as_str(), Some(new_base));
+    let new_visible = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == new_token.as_str());
+    assert!(
+        new_visible,
+        "the committed new token must stay with the new endpoint"
+    );
+
+    let endpoint_only_body = json!({
+        "config": {"base_url": "https://pve-other.example:8006"}
+    })
+    .to_string();
+    let (endpoint_status, _) = request(
+        &router,
+        "PATCH",
+        &patch_path,
+        Some(&endpoint_only_body),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        endpoint_status,
+        StatusCode::CONFLICT,
+        "an endpoint change without a fresh token must refuse"
+    );
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider missing after the refused endpoint change")?;
+    assert_eq!(snapshot.config["base_url"].as_str(), Some(new_base));
+    let unchanged = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == new_token.as_str());
+    assert!(
+        unchanged,
+        "the refused endpoint change must not disturb the new pair"
+    );
+
+    let compatible_name = format!("renamed-ok-{}", unique_suffix());
+    let compatible_body = json!({"name": compatible_name.clone()}).to_string();
+    let (ok_status, _) = request(
+        &router,
+        "PATCH",
+        &patch_path,
+        Some(&compatible_body),
+        Some(&cookie),
+    )
+    .await?;
+    assert_eq!(
+        ok_status,
+        StatusCode::OK,
+        "a compatible rename must succeed"
+    );
+    let stored_name: String = sqlx::query_scalar("SELECT name FROM sync_provider WHERE id=$1")
+        .bind(provider_id)
+        .fetch_one(&state.db_pool)
+        .await?;
+    assert_eq!(stored_name, compatible_name);
+    let (snapshot, credential) = repository
+        .read_provider_with_credential(provider_id, SYNC_PROVIDER_FIELD_KEY_API_TOKEN)
+        .await?
+        .ok_or("provider missing after the compatible rename")?;
+    assert_eq!(snapshot.config["base_url"].as_str(), Some(new_base));
+    let still_new = credential
+        .as_ref()
+        .is_some_and(|credential| credential.expose_value() == new_token.as_str());
+    assert!(still_new, "the compatible rename must keep the new pair");
+
+    locker_pool.close().await;
+    Ok(())
+}
+
+/// Wait until PostgreSQL reports a backend blocked by `blocker_pid` and return
+/// that waiter's pid. `pg_blocking_pids` orders the fixture without a wall-time
+/// sleep; the timeout only bounds a broken fixture.
+async fn wait_for_lock_waiter(pool: &sqlx::PgPool, blocker_pid: i32) -> Result<i32, TestError> {
+    let waiter = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND wait_event_type = 'Lock' \
+                   AND $1 = ANY(pg_blocking_pids(pid)) \
+                 ORDER BY pid LIMIT 1",
+            )
+            .bind(blocker_pid)
+            .fetch_optional(pool)
+            .await?;
+            if let Some(pid) = waiter {
+                return Ok::<i32, sqlx::Error>(pid);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    Ok(waiter)
 }
 
 /// Re-running the same immutable reference keeps the scoped identity, and a
@@ -2598,8 +3505,9 @@ async fn repeat_pull_is_idempotent_and_updates_the_same_row() -> TestResult {
 async fn source_timestamps_round_trip_without_overwriting_local_dates() -> TestResult {
     let _guard = inventory_pull_test_lock().clone().lock_owned().await;
     let state = build_test_app_state().await?;
-    let mock = spawn_mock_netbox().await?;
-    let manifest: Value = serde_json::from_str(MANIFEST)?;
+    let suffix = unique_suffix();
+    let manifest = generation_manifest(&state, &suffix)?;
+    let mock = spawn_mock_manifest(&manifest, suffix).await?;
     let provider_id = seed_provider_row(&state.db_pool).await?;
     let reference = seed_mapping_config(
         &state.repositories.sync_mapping_configurations,
@@ -2624,11 +3532,18 @@ async fn source_timestamps_round_trip_without_overwriting_local_dates() -> TestR
     let site_id = binding_local_id(&state.db_pool, provider_id, "dcim.sites", "1").await?;
     let local_synced: Option<DateTime<Utc>> =
         Some(serde_json::from_value(json!("2025-01-01T00:00:00Z"))?);
+    // A direct local write must declare its native origin: the capture trigger
+    // rejects an UPDATE without valid inventory mutation provenance.
+    let mut local_write = state.db_pool.begin().await?;
+    sqlx::query("SET LOCAL piping.inventory_origin = 'native'")
+        .execute(&mut *local_write)
+        .await?;
     sqlx::query("UPDATE dcim_site SET piping_synced_at = $2 WHERE id = $1")
         .bind(site_id)
         .bind(local_synced)
-        .execute(&state.db_pool)
+        .execute(&mut *local_write)
         .await?;
+    local_write.commit().await?;
 
     let mut sites = mock.records("dcim.sites").await;
     sites[0]["created"] = json!("2020-02-29T01:02:03.123456000000000+03:00");
@@ -2674,6 +3589,147 @@ async fn source_timestamps_round_trip_without_overwriting_local_dates() -> TestR
         site_source_dates(&state.db_pool, provider_id).await?,
         expected
     );
+
+    // A changed creation time on the same binding leaves the provider identity
+    // ambiguous. The pull consumes the snapshot as one transaction, so it
+    // withholds the whole observation before native writes instead of skipping
+    // the one Site row or deciding the identity.
+    let stable_name: String = sqlx::query_scalar("SELECT name FROM dcim_site WHERE id = $1")
+        .bind(site_id)
+        .fetch_one(&state.db_pool)
+        .await?;
+    let stable_binding_count = binding_count(&state.db_pool, provider_id).await?;
+    let stable_last_seen = site_binding_last_seen(&state.db_pool, provider_id).await?;
+    let stable_dates = site_source_dates(&state.db_pool, provider_id).await?;
+
+    // Serve the ambiguous Site change together with one independent, ordinary
+    // Site create in the same snapshot. The delta must not commit while the
+    // snapshot is withheld, and must commit once the creation time is restored.
+    let delta_name = format!("Delta Site-{}", mock.suffix);
+    let delta_slug = format!("delta-site-{}", mock.suffix);
+    let mut sites = mock.records("dcim.sites").await;
+    sites[0]["created"] = json!("2021-05-04T06:07:08Z");
+    sites[0]["name"] = json!(format!("must-not-commit-{}", mock.suffix));
+    sites[0]
+        .as_object_mut()
+        .ok_or("site object missing")?
+        .remove("last_updated");
+    let mut delta = sites[0].clone();
+    delta["id"] = json!(2);
+    delta["created"] = json!("2022-02-02T03:04:05Z");
+    delta["name"] = json!(delta_name.clone());
+    delta["slug"] = json!(delta_slug.clone());
+    delta["tags"] = json!([]);
+    sites.push(delta);
+    mock.replace_records("dcim.sites", sites).await;
+
+    let refusal = "inventory_identity:source_site_creation_changed";
+    for attempt in 0..2 {
+        match run_pull_direct(&state, &mock, provider_id, &reference).await {
+            Err(AppError::Validation(reason)) => assert_eq!(
+                reason, refusal,
+                "attempt {attempt} must carry the distinct stable sanitized reason"
+            ),
+            other => panic!("attempt {attempt}: expected a source creation refusal, got {other:?}"),
+        }
+        assert_eq!(
+            site_source_dates(&state.db_pool, provider_id).await?,
+            stable_dates,
+            "attempt {attempt}: prior source timestamps must survive"
+        );
+        assert_eq!(
+            binding_local_id(&state.db_pool, provider_id, "dcim.sites", "1").await?,
+            site_id,
+            "attempt {attempt}: the prior binding identity must survive"
+        );
+        assert_eq!(
+            binding_count(&state.db_pool, provider_id).await?,
+            stable_binding_count,
+            "attempt {attempt}: a refusal must not add or remove bindings"
+        );
+        assert_eq!(
+            site_binding_last_seen(&state.db_pool, provider_id).await?,
+            stable_last_seen,
+            "attempt {attempt}: a refused snapshot must not advance last-seen"
+        );
+        assert_eq!(
+            site_presence(&state.db_pool, provider_id, "2", &delta_slug).await?,
+            (false, false),
+            "attempt {attempt}: the admissible delta must not commit"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("SELECT name FROM dcim_site WHERE id = $1")
+                .bind(site_id)
+                .fetch_one(&state.db_pool)
+                .await?,
+            stable_name,
+            "attempt {attempt}: an attempted rename must not apply"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                "SELECT piping_synced_at FROM dcim_site WHERE id = $1",
+            )
+            .bind(site_id)
+            .fetch_one(&state.db_pool)
+            .await?,
+            local_synced,
+            "attempt {attempt}: local dates must not be overwritten"
+        );
+        assert_eq!(mock.write_count(), 0);
+    }
+
+    // Restoring the unchanged creation time makes an ordinary rename commit:
+    // identity stays bound, the source timestamps advance, last-seen moves and
+    // the independent delta in the same snapshot commits too.
+    let renamed = format!("Renamed Site-{}", mock.suffix);
+    let renamed_slug = format!("renamed-site-{}", mock.suffix);
+    let mut sites = mock.records("dcim.sites").await;
+    assert_eq!(sites.len(), 2, "the delta stays in the same snapshot");
+    sites[0]["created"] = json!("2020-02-28T22:02:03.123456000+00:00");
+    sites[0]["name"] = json!(renamed.clone());
+    sites[0]["slug"] = json!(renamed_slug.clone());
+    sites[0]["last_updated"] = json!("2020-05-01T00:00:00Z");
+    mock.replace_records("dcim.sites", sites).await;
+    let renamed_job = run_pull_direct(&state, &mock, provider_id, &reference).await?;
+    expected.1 = Some(serde_json::from_value(json!("2020-05-01T00:00:00Z"))?);
+    assert_eq!(
+        site_source_dates(&state.db_pool, provider_id).await?,
+        expected,
+        "an unchanged creation time keeps the prior binding timestamp"
+    );
+    assert_eq!(
+        binding_local_id(&state.db_pool, provider_id, "dcim.sites", "1").await?,
+        site_id,
+        "an ordinary rename with an unchanged creation time keeps the binding"
+    );
+    assert_eq!(
+        binding_count(&state.db_pool, provider_id).await?,
+        stable_binding_count + 1,
+        "the independent delta commits when the Site change is allowed"
+    );
+    let (actual_name, actual_slug): (String, String) =
+        sqlx::query_as("SELECT name, slug FROM dcim_site WHERE id = $1")
+            .bind(site_id)
+            .fetch_one(&state.db_pool)
+            .await?;
+    assert_eq!((actual_name, actual_slug), (renamed.clone(), renamed_slug));
+    assert_eq!(
+        site_binding_last_seen(&state.db_pool, provider_id).await?,
+        Some(renamed_job.id),
+        "a committed observation advances last-seen"
+    );
+    assert_eq!(
+        site_presence(&state.db_pool, provider_id, "2", &delta_slug).await?,
+        (true, true),
+        "the independent delta is bound and written by the allowed snapshot"
+    );
+    let delta_id = binding_local_id(&state.db_pool, provider_id, "dcim.sites", "2").await?;
+    let delta_row: (String, String) =
+        sqlx::query_as("SELECT name, slug FROM dcim_site WHERE id = $1")
+            .bind(delta_id)
+            .fetch_one(&state.db_pool)
+            .await?;
+    assert_eq!(delta_row, (delta_name, delta_slug));
 
     let mut sites = mock.records("dcim.sites").await;
     sites[0]["created"] = Value::Null;
@@ -3230,7 +4286,7 @@ async fn two_providers_share_external_id_without_binding_collision() -> TestResu
 /// Unsupported job shapes are rejected before the source is read or cached.
 #[tokio::test]
 async fn pagination_uses_unique_identity_order_instead_of_equal_names() -> TestResult {
-    use piping_backend::contexts::sync::application::inventory_pull::collect_snapshot;
+    use piping_sync::application::inventory_pull::collect_snapshot;
     let mock = spawn_mock_netbox().await?;
     let records = (1..=205)
         .rev()
@@ -3266,7 +4322,7 @@ async fn pagination_uses_unique_identity_order_instead_of_equal_names() -> TestR
 
 #[tokio::test]
 async fn collector_rejects_count_drift_from_real_source_pages() -> TestResult {
-    use piping_backend::contexts::sync::application::inventory_pull::collect_snapshot;
+    use piping_sync::application::inventory_pull::collect_snapshot;
     let mock = spawn_mock_netbox().await?;
     mock.replace_records("dcim.sites", vec![json!({"id": 1}), json!({"id": 2})])
         .await;
@@ -3519,7 +4575,7 @@ async fn interrupted_second_page_fails_the_run_and_keeps_the_confirmed_census() 
 
 #[tokio::test]
 async fn collector_uses_parent_counts_for_observed_port_mappings() -> TestResult {
-    use piping_backend::contexts::sync::application::inventory_pull::collect_snapshot;
+    use piping_sync::application::inventory_pull::collect_snapshot;
     let suffix = unique_suffix();
     let mut manifest = synthetic_manifest(&suffix)?;
     manifest["resources"]["dcim.front-port-templates"] = json!({
@@ -3896,11 +4952,11 @@ async fn vlan_group_import_does_not_adopt_native_group() -> TestResult {
         ConflictMode::SourceWins,
     )
     .await?;
-    let group = piping_backend::contexts::sync::domain::inventory_sync::InventoryIdentity {
-        domain_id: provider,
-        entity: InventoryEntity::VlanGroup,
-        external_id: "101".into(),
-    }
+    let group = piping_sync::domain::inventory_sync::InventoryIdentity::for_entity(
+        provider,
+        InventoryEntity::VlanGroup,
+        "101".into(),
+    )
     .local_id();
     sqlx::query("INSERT INTO ipam_vlangroup (id,name,slug,description,comments,custom_field_data,vid_ranges,_total_vlan_ids) VALUES ($1,$2,$3,'','','{}'::jsonb,ARRAY[]::int4range[],0)")
         .bind(group).bind(format!("native-{suffix}")).bind(format!("native-{suffix}"))
@@ -4030,13 +5086,12 @@ async fn vlan_group_import_admission_and_scope_authority() -> TestResult {
     source[1]["scope"] = json!({"id": 2});
     mock.replace_records("ipam.vlan-groups", source.clone())
         .await;
-    let second_site_id =
-        piping_backend::contexts::sync::domain::inventory_sync::InventoryIdentity {
-            domain_id: provider,
-            entity: InventoryEntity::Site,
-            external_id: "2".into(),
-        }
-        .local_id();
+    let second_site_id = piping_sync::domain::inventory_sync::InventoryIdentity::for_entity(
+        provider,
+        InventoryEntity::Site,
+        "2".into(),
+    )
+    .local_id();
     let (_, role, scoped_context) =
         restricted_import_context(&state, &broad_import_grants()).await?;
     insert_import_policy(
@@ -6177,7 +7232,7 @@ fn set_plugin_schema(mock: &MockNetbox, present: bool) {
 async fn invalidate_mock_schema(state: &AppState, mock: &MockNetbox) -> Result<(), TestError> {
     let mut config = piping_inventory_domain::config::NetboxConfig::default();
     config.base_url = mock.base_url.clone();
-    piping_backend::integrations::netbox::NetboxSchemaProvider::new_with_cache(
+    piping_sync::infrastructure::netbox::NetboxSchemaProvider::new_with_cache(
         config,
         Arc::new(Mutex::new(state.redis.clone())),
     )
@@ -6417,7 +7472,20 @@ async fn objectalias_withdrawal_and_return_preserve_unproven_members() -> TestRe
             json!({"state": "partial", "reasons": ["optional_namespace_withheld"]}),
             "{path}"
         );
-        assert_eq!(&view["census"], confirmed, "{path}");
+        // The optional namespace's disappearance is an App-known change of the
+        // observed area: the plugin-present census describes a different
+        // generation and must not be lent to the plugin-absent area. Its counts
+        // stay available as the historical observation of what was read then;
+        // the current area's census is unknown, not "never existed".
+        assert_eq!(view["census"]["state"], json!("unavailable"), "{path}");
+        assert!(
+            view["census"].get("observation").is_none(),
+            "{path}: the withdrawn area has no current census"
+        );
+        assert_eq!(
+            view["census"]["historical"], confirmed["observation"],
+            "{path}"
+        );
         assert!(
             view["stats"]["origin"]["receipt"].get("counts").is_none(),
             "the partial run must not publish raw resource counts: {path}"
@@ -6751,6 +7819,90 @@ async fn actual_target_generation_gate_rejects_changes_after_preparation() -> Te
             "{change}: the refused pull must leave one failed job"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires owned PostgreSQL and Redis; root runs the complete native fixture"]
+async fn publishing_a_full_rule_during_collection_refuses_the_old_commit() -> TestResult {
+    let _guard = inventory_pull_test_lock().clone().lock_owned().await;
+    let state = build_test_app_state().await?;
+    let router = piping_backend::app::build_router(state.clone());
+    let cookie = login(&router).await?;
+    let suffix = unique_suffix();
+    let manifest = generation_site_manifest(&state, &suffix)?;
+    let mock = spawn_mock_manifest(&manifest, suffix.clone()).await?;
+    let provider = create_provider_via_api(&router, &cookie, &mock.base_url).await?;
+    let reference = seed_mapping_config(
+        &state.repositories.sync_mapping_configurations,
+        &manifest,
+        provider,
+        MappingDirection::Pull,
+        MappingTarget::LocalInventory,
+        ConflictMode::SourceWins,
+    )
+    .await?;
+    assert_eq!(
+        generation_pull(&state, provider, &reference).await?.status,
+        SyncStatus::Completed
+    );
+    let before = generation_state(&state.db_pool, provider, &suffix).await?;
+    assert_eq!(before["sites"].as_array().map(Vec::len), Some(1));
+
+    let key = InventoryEntity::Site.source_key();
+    let mut records = mock.records(key).await;
+    records.first_mut().ok_or("missing source Site")?["description"] =
+        json!("not authorized by the old pin");
+    mock.replace_records(key, records).await;
+    let source = state
+        .repositories
+        .sync_providers
+        .get_by_id(provider)
+        .await?
+        .ok_or("missing provider")?;
+    let runner = build_inventory_pull_runner(&state, &source).await?;
+    let request = generation_request(&state).await?;
+    // The GET signals before locking records. Hold its response
+    // until the public PATCH has committed the replacement under the domain lock.
+    let response_gate = mock.state.records.lock().await;
+    let started = mock.state.data_requested.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    let wire = reference.to_wire();
+    let old_run = tokio::spawn(async move { runner.run_pull(provider, &wire, request).await });
+    tokio::time::timeout(Duration::from_secs(8), started).await?;
+    let (status, body) = common::request_with_auth(
+        &router,
+        "PATCH",
+        &format!("/api/v1/sync/mapping-configurations/{reference}"),
+        Some(r#"{"name":"Replacement full rule"}"#),
+        Some(cookie.as_str()),
+        None,
+    )
+    .await?;
+    drop(response_gate);
+    assert_eq!(status, StatusCode::CREATED);
+    let published: Value = serde_json::from_slice(&body)?;
+    assert_eq!(
+        published["id"],
+        json!(MappingRef::new(reference.logical_id, 2).to_wire())
+    );
+    let error = tokio::time::timeout(Duration::from_secs(30), old_run)
+        .await??
+        .expect_err("superseded run committed");
+    assert!(
+        error
+            .to_string()
+            .contains("sync.source_generation_mapping_changed"),
+        "{error}"
+    );
+    assert_eq!(
+        generation_state(&state.db_pool, provider, &suffix).await?,
+        before
+    );
+    assert_eq!(completed_jobs(&state.db_pool, provider).await?, 1);
+    assert_eq!(failed_jobs(&state.db_pool, provider).await?, 1);
+    assert_eq!(mock.write_count(), 0);
     Ok(())
 }
 
@@ -7531,6 +8683,516 @@ async fn acl_hidden_vm_is_retained_and_updates_when_visible_again() -> TestResul
     assert_eq!(restored.stats["reconciliation"]["applied"], 0);
     assert_eq!(mock.requested(&format!("{COLLECTION}1/")).await, 0);
     assert_eq!(mock.write_count(), 0);
+    Ok(())
+}
+
+/// A completed collection that stops returning a previously bound record cannot
+/// confirm the area's census, even when the served total is unchanged
+/// (PIP-471).
+///
+/// The second run reads the same collection to exhaustion and withholds no
+/// optional namespace, but one previously managed Site is no longer returned and
+/// a different Site takes its place. Reconciliation retains the unobserved unit
+/// as `source_record_not_observed`; the run must therefore report a partial read
+/// and must not advance the confirmed census. The test says nothing about why the
+/// record disappeared and asserts no access-control change.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, Redis and a loopback NetBox fixture"]
+async fn unobserved_bound_record_is_partial_and_keeps_the_confirmed_census() -> TestResult {
+    let harness = isolated_app::harness_with("pip471_known_unobserved", 47, |settings| {
+        settings.server.bind = "127.0.0.1:0".into();
+    })
+    .await?;
+    let state = &harness.state;
+    let router = &harness.app;
+    let cookie = &harness.cookie;
+    let suffix = unique_suffix();
+
+    // Two Site rows and an observed optional data-flow namespace, so a completed
+    // run holds nothing back and can prove the area's census.
+    let mut manifest = generation_site_manifest(state, &suffix)?;
+    for collection in [
+        "application-roles",
+        "applications",
+        "dataflow-groups",
+        "dataflows",
+        "objectalias",
+    ] {
+        manifest["resources"][format!("data-flows.{collection}")] = json!({ "records": [] });
+    }
+    let sites = InventoryEntity::Site.source_key();
+    let first_site = manifest["resources"][sites]["records"][0].clone();
+    let first_name = first_site["name"].as_str().ok_or("Site name")?.to_string();
+    let first_slug = first_site["slug"].as_str().ok_or("Site slug")?.to_string();
+    let mut second_site = first_site.clone();
+    second_site["id"] = json!(2);
+    second_site["name"] = json!(format!("{first_name}-second"));
+    second_site["slug"] = json!(format!("{first_slug}-second"));
+    manifest["resources"][sites]["records"] = json!([first_site.clone(), second_site]);
+    let mock = spawn_mock_manifest(&manifest, suffix).await?;
+    set_plugin_schema(&mock, true);
+    let provider = create_provider_via_api(router, cookie, &mock.base_url).await?;
+    let reference = seed_mapping_config(
+        &state.repositories.sync_mapping_configurations,
+        &manifest,
+        provider,
+        MappingDirection::Pull,
+        MappingTarget::LocalInventory,
+        ConflictMode::SourceWins,
+    )
+    .await?;
+
+    // Run one: a complete live read of both Sites proves the area's census.
+    let (first_status, first) = post_sync_job(router, cookie, provider, &reference).await?;
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], json!("completed"), "{first}");
+    assert_eq!(
+        first["coverage"]["state"],
+        json!("complete"),
+        "a fully traversed area that withheld nothing is complete: {first}"
+    );
+    assert_eq!(first["census"]["state"], json!("confirmed"), "{first}");
+    let first_run = first["id"].as_str().ok_or("first run id")?.to_string();
+    assert_eq!(first["census"]["observation"]["run_id"], json!(first_run));
+    let first_site_count = first["census"]["observation"]["resources"]
+        .as_array()
+        .ok_or("census resources")?
+        .iter()
+        .find(|count| count["entity"] == json!(sites))
+        .cloned()
+        .ok_or("census has no Site count")?;
+    assert_eq!(first_site_count["records"], json!(2));
+
+    // The completed collection now returns a different set with the same total:
+    // the bound Site 1 is no longer served and a new Site 3 takes its place.
+    let mut third_site = first_site;
+    third_site["id"] = json!(3);
+    third_site["name"] = json!(format!("{first_name}-third"));
+    third_site["slug"] = json!(format!("{first_slug}-third"));
+    let mut replacement: Vec<Value> = mock
+        .records(sites)
+        .await
+        .into_iter()
+        .filter(|record| record["id"] != json!(1))
+        .collect();
+    replacement.push(third_site);
+    mock.replace_records(sites, replacement).await;
+
+    // Run two: the read completes and withholds nothing, but it did not observe
+    // the previously bound record.
+    let (second_status, second) = post_sync_job(router, cookie, provider, &reference).await?;
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(second["status"], json!("completed"), "{second}");
+    let second_run = second["id"].as_str().ok_or("second run id")?.to_string();
+    assert_ne!(second_run, first_run);
+    assert_eq!(
+        second["stats"]["origin"]["receipt"]["withheld"],
+        json!([]),
+        "the traversal withheld no optional namespace: {second}"
+    );
+    let not_observed =
+        second["stats"]["reconciliation"]["reason_codes"]["source_record_not_observed"]
+            .as_u64()
+            .unwrap_or(0);
+    assert!(
+        not_observed >= 1,
+        "the completed list did not return a previously bound record: {second}"
+    );
+    assert_eq!(
+        second["stats"]["reconciliation"]["confirmed"],
+        json!(0),
+        "an unobserved record is retained, not confirmed absent: {second}"
+    );
+
+    let partial = json!({"state": "partial", "reasons": ["source_record_not_observed"]});
+    assert_eq!(
+        second["coverage"], partial,
+        "a record that was not observed cannot be reported as a complete read: {second}"
+    );
+    assert_eq!(
+        second["census"]["state"],
+        json!("confirmed"),
+        "the earlier census stays confirmed: {second}"
+    );
+    assert_eq!(
+        second["census"]["observation"]["run_id"],
+        json!(first_run),
+        "the run that did not observe a bound record does not replace the census: {second}"
+    );
+
+    // Native API readback of the same run answers the same evidence.
+    for path in [
+        format!("/api/v1/sync/jobs/{second_run}"),
+        format!("/api/v1/sync/jobs/latest?provider_id={provider}"),
+    ] {
+        let (status, body) = request(router, "GET", &path, None, Some(cookie)).await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let view: Value = serde_json::from_slice(&body)?;
+        assert_eq!(view["id"], json!(second_run), "{path}");
+        assert_eq!(view["status"], json!("completed"), "{path}");
+        assert_eq!(view["coverage"], partial, "{path}");
+        assert_eq!(
+            view["census"], first["census"],
+            "readback keeps the previous confirmed census: {path}"
+        );
+    }
+
+    // The visible replacement is still committed; only the evidence projection
+    // changed.
+    let third_binding = binding_local_id(&state.db_pool, provider, sites, "3").await?;
+    let third_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dcim_site WHERE id = $1)")
+            .bind(third_binding)
+            .fetch_one(&state.db_pool)
+            .await?;
+    assert!(third_exists, "the visible replacement Site is committed");
+    assert_eq!(binding_count(&state.db_pool, provider).await?, 3);
+    assert_eq!(mock.write_count(), 0);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+/// A census recorded under one applied source generation is not lent to the
+/// same mapping after the worker would resolve a different credential (PIP-471).
+///
+/// The first run reads the whole area under the first credential revision and
+/// proves its census. The credential is then re-issued, and the next completed
+/// traversal no longer observes a previously bound Site: the run is partial, so
+/// it cannot replace the census. Because the applied source generation changed,
+/// the earlier observation must not be published as the current area's census
+/// either; it stays available as historical evidence with its own bounds.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, Redis and a loopback NetBox fixture"]
+async fn a_reissued_credential_does_not_lend_the_previous_census_to_the_new_area() -> TestResult {
+    let harness = isolated_app::harness_with("pip471_census_scope", 48, |settings| {
+        settings.server.bind = "127.0.0.1:0".into();
+    })
+    .await?;
+    let state = &harness.state;
+    let router = &harness.app;
+    let cookie = &harness.cookie;
+    let suffix = unique_suffix();
+
+    let mut manifest = generation_site_manifest(state, &suffix)?;
+    for collection in [
+        "application-roles",
+        "applications",
+        "dataflow-groups",
+        "dataflows",
+        "objectalias",
+    ] {
+        manifest["resources"][format!("data-flows.{collection}")] = json!({ "records": [] });
+    }
+    let sites = InventoryEntity::Site.source_key();
+    let first_site = manifest["resources"][sites]["records"][0].clone();
+    let first_name = first_site["name"].as_str().ok_or("Site name")?.to_string();
+    let first_slug = first_site["slug"].as_str().ok_or("Site slug")?.to_string();
+    let mut second_site = first_site.clone();
+    second_site["id"] = json!(2);
+    second_site["name"] = json!(format!("{first_name}-second"));
+    second_site["slug"] = json!(format!("{first_slug}-second"));
+    manifest["resources"][sites]["records"] = json!([first_site.clone(), second_site]);
+    let mock = spawn_mock_manifest(&manifest, suffix.clone()).await?;
+    set_plugin_schema(&mock, true);
+    let provider = create_provider_via_api(router, cookie, &mock.base_url).await?;
+    let reference = seed_mapping_config(
+        &state.repositories.sync_mapping_configurations,
+        &manifest,
+        provider,
+        MappingDirection::Pull,
+        MappingTarget::LocalInventory,
+        ConflictMode::SourceWins,
+    )
+    .await?;
+
+    let (first_status, first) = post_sync_job(router, cookie, provider, &reference).await?;
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+    assert_eq!(first["status"], json!("completed"), "{first}");
+    assert_eq!(first["coverage"]["state"], json!("complete"), "{first}");
+    assert_eq!(first["census"]["state"], json!("confirmed"), "{first}");
+    let first_run = first["id"].as_str().ok_or("first run id")?.to_string();
+    assert_eq!(first["census"]["observation"]["run_id"], json!(first_run));
+    assert_eq!(
+        first["census"]["observation"]["source_capability"],
+        json!("present"),
+        "{first}"
+    );
+    assert!(
+        first["stats"].get("source_generation").is_none(),
+        "the applied-generation digest stays server-side: {first}"
+    );
+
+    // The same mapping resolves a different credential revision. The next
+    // completed traversal also loses a previously bound Site, so it proves no
+    // census of its own area.
+    let rotated = format!("synthetic-rotated-{suffix}");
+    generation_intent(
+        &state.db_pool,
+        provider,
+        SecretFieldIntent::Set,
+        Some(&rotated),
+    )
+    .await?;
+    let mut third_site = first_site;
+    third_site["id"] = json!(3);
+    third_site["name"] = json!(format!("{first_name}-third"));
+    third_site["slug"] = json!(format!("{first_slug}-third"));
+    let mut replacement: Vec<Value> = mock
+        .records(sites)
+        .await
+        .into_iter()
+        .filter(|record| record["id"] != json!(1))
+        .collect();
+    replacement.push(third_site);
+    mock.replace_records(sites, replacement).await;
+
+    let (second_status, second) = post_sync_job(router, cookie, provider, &reference).await?;
+    assert_eq!(second_status, StatusCode::OK, "{second}");
+    assert_eq!(second["status"], json!("completed"), "{second}");
+    assert_eq!(
+        second["coverage"],
+        json!({"state": "partial", "reasons": ["source_record_not_observed"]}),
+        "{second}"
+    );
+    let second_run = second["id"].as_str().ok_or("second run id")?.to_string();
+    assert_ne!(second_run, first_run);
+    assert_eq!(
+        second["census"]["state"],
+        json!("unavailable"),
+        "the new area has no established census; unknown is not none and not the old one: {second}"
+    );
+    assert!(
+        second["census"].get("observation").is_none(),
+        "an observation under other bounds is never published as current: {second}"
+    );
+    let historical = &second["census"]["historical"];
+    assert_eq!(historical["run_id"], json!(first_run), "{second}");
+    assert_eq!(
+        historical["source_capability"],
+        json!("present"),
+        "{second}"
+    );
+    assert!(
+        historical.get("source_generation").is_none(),
+        "the historical observation carries no raw generation digest: {second}"
+    );
+
+    for path in [
+        format!("/api/v1/sync/jobs/{second_run}"),
+        format!("/api/v1/sync/jobs/latest?provider_id={provider}"),
+    ] {
+        let (status, body) = request(router, "GET", &path, None, Some(cookie)).await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let view: Value = serde_json::from_slice(&body)?;
+        assert_eq!(view["census"]["state"], json!("unavailable"), "{path}");
+        assert!(
+            view["census"].get("observation").is_none(),
+            "{path}: a current observation is not asserted after the credential changed"
+        );
+        assert_eq!(&view["census"]["historical"], historical, "{path}");
+    }
+
+    // The refused replacement changed nothing about retention: the old Site and
+    // its binding are still the historical observation's subject.
+    let first_binding = binding_local_id(&state.db_pool, provider, sites, "1").await?;
+    let first_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM dcim_site WHERE id = $1)")
+            .bind(first_binding)
+            .fetch_one(&state.db_pool)
+            .await?;
+    assert!(first_exists, "the unobserved Site is retained");
+    let binding_count = binding_count(&state.db_pool, provider).await?;
+    assert_eq!(binding_count, 3);
+    assert_eq!(mock.write_count(), 0);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+/// A newest completed live observation whose receipt this build cannot decode
+/// makes the current bounds unknown; the older confirmed census must not be
+/// served as the current one (PIP-471).
+///
+/// The fail-open would be to filter the malformed newest row out of the applied
+/// traversal query and fall back to the previous capability, which would then
+/// match the older census and publish it as confirmed again.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL, Redis and a loopback NetBox fixture"]
+async fn a_malformed_newer_traversal_makes_current_bounds_unknown_not_the_older_census()
+-> TestResult {
+    let harness = isolated_app::harness_with("pip471_malformed_bounds", 49, |settings| {
+        settings.server.bind = "127.0.0.1:0".into();
+    })
+    .await?;
+    let state = &harness.state;
+    let router = &harness.app;
+    let cookie = &harness.cookie;
+    let suffix = unique_suffix();
+
+    let mut manifest = generation_site_manifest(state, &suffix)?;
+    for collection in [
+        "application-roles",
+        "applications",
+        "dataflow-groups",
+        "dataflows",
+        "objectalias",
+    ] {
+        manifest["resources"][format!("data-flows.{collection}")] = json!({ "records": [] });
+    }
+    let sites = InventoryEntity::Site.source_key();
+    let first_site = manifest["resources"][sites]["records"][0].clone();
+    let first_name = first_site["name"].as_str().ok_or("Site name")?.to_string();
+    let first_slug = first_site["slug"].as_str().ok_or("Site slug")?.to_string();
+    let mut second_site = first_site.clone();
+    second_site["id"] = json!(2);
+    second_site["name"] = json!(format!("{first_name}-second"));
+    second_site["slug"] = json!(format!("{first_slug}-second"));
+    manifest["resources"][sites]["records"] = json!([first_site, second_site]);
+    let mock = spawn_mock_manifest(&manifest, suffix).await?;
+    set_plugin_schema(&mock, true);
+    let provider = create_provider_via_api(router, cookie, &mock.base_url).await?;
+    let reference = seed_mapping_config(
+        &state.repositories.sync_mapping_configurations,
+        &manifest,
+        provider,
+        MappingDirection::Pull,
+        MappingTarget::LocalInventory,
+        ConflictMode::SourceWins,
+    )
+    .await?;
+
+    let (first_status, first) = post_sync_job(router, cookie, provider, &reference).await?;
+    assert_eq!(first_status, StatusCode::OK, "{first}");
+    assert_eq!(first["census"]["state"], json!("confirmed"), "{first}");
+    let first_run = first["id"].as_str().ok_or("first run id")?.to_string();
+
+    // A newer completed live traversal writes a receipt shape this build cannot
+    // decode. It is still the newest applied observation, so the current bounds
+    // are unknown rather than the previous capability.
+    let malformed = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sync_job \
+         (id, provider_id, mapping_version, status, started_at, finished_at, stats) \
+         VALUES ($1,$2,$3,'completed',now(),now()+interval '2 minutes',$4)",
+    )
+    .bind(malformed)
+    .bind(provider)
+    .bind(reference.to_wire())
+    .bind(json!({
+        "origin": {
+            "kind": "live_traversal",
+            "receipt": {
+                "traversed": ["dcim.sites"],
+                "withheld": "not-an-array"
+            }
+        }
+    }))
+    .execute(&state.db_pool)
+    .await?;
+
+    for path in [
+        format!("/api/v1/sync/jobs/latest?provider_id={provider}"),
+        format!("/api/v1/sync/jobs/{first_run}"),
+    ] {
+        let (status, body) = request(router, "GET", &path, None, Some(cookie)).await?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        let view: Value = serde_json::from_slice(&body)?;
+        assert_eq!(
+            view["census"]["state"],
+            json!("unavailable"),
+            "{path}: an unreadable newest receipt cannot leave the older bounds current"
+        );
+        assert!(
+            view["census"].get("observation").is_none(),
+            "{path}: the older confirmed census must not be served as current"
+        );
+        assert_eq!(
+            view["census"]["historical"]["run_id"],
+            json!(first_run),
+            "{path}: the older census remains historical, not current"
+        );
+    }
+    assert_eq!(binding_count(&state.db_pool, provider).await?, 2);
+    assert_eq!(mock.write_count(), 0);
+    isolated_app::shutdown(harness).await?;
+    Ok(())
+}
+
+/// The census candidate window drops a run that missed a known record before it
+/// applies its bounded limit, so repeated such runs cannot hide the last real
+/// census (PIP-471).
+///
+/// Two synthetic receipts sit in the same area: an older one that observed every
+/// record and a newer one that did not. With a limit of one, the newer run must
+/// be filtered in SQL, not merely rejected by the typed projection after the
+/// window was already consumed.
+#[tokio::test]
+#[ignore = "requires isolated PostgreSQL and Redis"]
+async fn census_candidate_window_skips_unobserved_record_runs_before_the_limit() -> TestResult {
+    let harness = isolated_app::harness("pip471_census_window", 48).await?;
+    let state = &harness.state;
+    let suffix = unique_suffix();
+    let manifest = generation_site_manifest(state, &suffix)?;
+    let mock = spawn_mock_manifest(&manifest, suffix).await?;
+    let provider = create_provider_via_api(&harness.app, &harness.cookie, &mock.base_url).await?;
+    let mapping = "00000000-0000-0000-0000-000000000001:1";
+    let receipt = json!({
+        "traversed": ["dcim.sites"],
+        "counts": [{"entity": "dcim.sites", "pages": 1, "records": 1}],
+        "withheld": []
+    });
+    let older: Uuid = sqlx::query_scalar(
+        "INSERT INTO sync_job \
+         (provider_id,mapping_version,status,started_at,finished_at,stats) \
+         VALUES ($1,$2,'completed',now()-interval '20 minutes',now()-interval '10 minutes',$3) \
+         RETURNING id",
+    )
+    .bind(provider)
+    .bind(mapping)
+    .bind(json!({
+        "origin": {"kind": "live_traversal", "receipt": receipt},
+        "reconciliation": {"policy": "retain_and_report", "reason_codes": {"present": 1}}
+    }))
+    .fetch_one(&state.db_pool)
+    .await?;
+    let newer: Uuid = sqlx::query_scalar(
+        "INSERT INTO sync_job \
+         (provider_id,mapping_version,status,started_at,finished_at,stats) \
+         VALUES ($1,$2,'completed',now()-interval '5 minutes',now()-interval '1 minute',$3) \
+         RETURNING id",
+    )
+    .bind(provider)
+    .bind(mapping)
+    .bind(json!({
+        "origin": {"kind": "live_traversal", "receipt": receipt},
+        "reconciliation": {
+            "policy": "retain_and_report",
+            "reason_codes": {"source_record_not_observed": 1}
+        }
+    }))
+    .fetch_one(&state.db_pool)
+    .await?;
+
+    let batch = state
+        .repositories
+        .sync_jobs
+        .confirmed_census_candidates(
+            provider,
+            mapping,
+            None,
+            piping_sync::infrastructure::persistence::CensusGenerationScope::Other,
+            1,
+        )
+        .await?;
+    assert_eq!(
+        batch.scanned, 1,
+        "the unobserved-record run is filtered before LIMIT, so the window still returns a candidate"
+    );
+    assert_eq!(batch.jobs.len(), 1);
+    assert_eq!(
+        batch.jobs[0].id, older,
+        "the older full census is the only candidate, not the newer unobserved-record run {newer}"
+    );
+    isolated_app::shutdown(harness).await?;
     Ok(())
 }
 
@@ -8619,8 +10281,8 @@ async fn import_final_replay_rejects_update_revoked_during_apply() -> TestResult
 #[tokio::test]
 #[ignore = "requires PostgreSQL, Redis and a loopback NetBox fixture"]
 async fn source_site_pull_refuses_open_policy_write_without_completion_receipt() -> TestResult {
-    use piping_backend::contexts::sync::application::CommitPrincipal;
-    use piping_backend::contexts::sync::application::inventory_pull::InventoryPullError;
+    use piping_sync::application::CommitPrincipal;
+    use piping_sync::application::inventory_pull::InventoryPullError;
 
     let _guard = inventory_pull_test_lock().clone().lock_owned().await;
     let state = build_test_app_state().await?;

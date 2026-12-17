@@ -60,6 +60,53 @@ for (const viewport of [
   { width: 1440, height: 1000, language: "en" },
   { width: 390, height: 844, language: "ru" },
 ] as const) {
+  test(`policy list errors and keyboard retry ${viewport.language} ${viewport.width}`, async ({ page }, info) => {
+    const strings = viewport.language === "en" ? en : ru;
+    await page.setViewportSize({ width: viewport.width, height: viewport.height });
+    let response: "unavailable" | "ready" | "denied" = "unavailable";
+    await page.exposeFunction("policyListStatus", (paged: boolean) => {
+      if (response === "denied") return 403;
+      return paged && response === "unavailable" ? 503 : 200;
+    });
+    await page.addInitScript(() => {
+      const send = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+        if (url.origin === location.origin && url.pathname === "/api/v1/admin/access-control/policies") {
+          const status = await (window as unknown as { policyListStatus: (paged: boolean) => Promise<number> }).policyListStatus(url.searchParams.has("limit"));
+          if (status !== 200) return Response.json({ message: "private-fixture-detail" }, { status });
+        }
+        return send(input, init);
+      };
+    });
+
+    await page.goto(`/access-control?tab=access&lang=${viewport.language}`);
+    const alert = page.getByRole("alert").filter({ hasText: strings.dataTable.errorDescription });
+    await expect(alert).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("private-fixture-detail")).toHaveCount(0);
+    const nextPage = page.getByRole("button", { name: strings.pagination.next, exact: true });
+    await expect(nextPage).toHaveCount(0);
+    const retry = page.getByRole("button", { name: strings.retry, exact: true });
+    await retry.focus();
+    await expect(retry).toBeFocused();
+    await page.screenshot({ path: info.outputPath("retry.png"), animations: "disabled" });
+
+    response = "ready";
+    await page.keyboard.press("Enter");
+    const policy = page.getByRole("cell", { name: "Allow All Inventory", exact: true });
+    await expect(policy).toBeVisible();
+    await expect(page.getByRole("combobox", { name: strings.pagination.perPageLabel })).toBeVisible();
+    await expect(nextPage).toHaveCount(0);
+    await expect(alert).toHaveCount(0);
+
+    response = "denied";
+    await page.reload();
+    await expect(page.getByText(strings.accessDenied.body)).toBeVisible();
+    await expect(page.getByText("private-fixture-detail")).toHaveCount(0);
+    await expect(policy).toHaveCount(0);
+    await page.screenshot({ path: info.outputPath("denied.png"), animations: "disabled" });
+  });
+
   for (const persona of personas) {
     test(`${persona.name} ${viewport.language} ${viewport.width}`, async ({ page }, info) => {
       const strings = viewport.language === "en" ? en : ru;
@@ -153,11 +200,16 @@ for (const viewport of [
       }
       const sidebar = page.locator('[data-slot="app-sidebar"]');
       await expect(sidebar).toBeVisible();
-      await expect(sidebar.getByRole("button", { name: strings.nav.integrations, exact: true })).toBeVisible();
-      const shouldSeeAdministration = persona.section === "administration";
-      await expect(sidebar.getByRole("button", { name: strings.nav.administration, exact: true })).toHaveCount(shouldSeeAdministration ? 1 : 0);
+      if (persona.name === "inventory-reader") {
+        await expect(sidebar.getByRole("button", { name: strings.nav.integrations, exact: true })).toBeVisible();
+      } else {
+        await expect(sidebar.getByRole("link", { name: strings.navItems.mcp, exact: true })).toHaveAttribute("href", "/mcp");
+        await expect(sidebar.getByRole("button", { name: strings.nav.integrations, exact: true })).toHaveCount(0);
+      }
+      await expect(sidebar.getByRole("button", { name: strings.nav.administration, exact: true })).toHaveCount(0);
+      await expect(sidebar.getByRole("button", { name: strings.nav.account, exact: true })).toHaveCount(0);
+      await expect(sidebar.locator('a[href="/user/settings"]')).toHaveCount(0);
       if (persona.section) {
-        await expect(sidebar.getByRole("button", { name: strings.nav[persona.section], exact: true })).toBeVisible();
         await expect(sidebar.locator(`a[href="${persona.landing}"]`)).toHaveAttribute("aria-current", "page");
       }
       await sidebar.getByRole("button", { name: strings.topBar.toggleSidebar }).focus();
@@ -168,6 +220,16 @@ for (const viewport of [
         await page.keyboard.press("Escape");
         await expect(sidebar).toHaveCount(0);
         await expect(page.locator("#mobile-navigation-toggle")).toBeFocused();
+      }
+      if (persona.name === "account") {
+        const userMenu = page.getByRole("button", { name: strings.topBar.userMenu });
+        await userMenu.press("ArrowDown");
+        const settings = page.getByRole("menuitem", { name: strings.navItems.settings });
+        await expect(settings).toBeFocused();
+        await expect(settings).toHaveAttribute("href", "/user/settings");
+        await page.screenshot({ path: info.outputPath("personal-menu.png"), animations: "disabled" });
+        await page.keyboard.press("Escape");
+        await expect(userMenu).toBeFocused();
       }
 
       if (["inventory-reader", "monitoring-reader", "backup-unadmitted", "proxy-unadmitted"].includes(persona.name)) {

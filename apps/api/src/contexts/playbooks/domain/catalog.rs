@@ -27,6 +27,7 @@ pub const CATALOG_PROJECT_NAME: &str = "https://piping.space/playbook-catalog/v1
 /// Prefix for the deterministic job-template identity of one catalog slug.
 pub const CATALOG_JOB_NAME_PREFIX: &str = "https://piping.space/playbook-catalog/v1/job/";
 pub const INVENTORY_SLUG: &str = "system-auto-update-inventory";
+pub const EXPORTER_DISCOVERY_SLUG: &str = "system-exporter-discovery";
 /// Prefix for the deterministic immutable revision identity of a catalog tree.
 pub const CATALOG_REVISION_NAME_PREFIX: &str = "https://piping.space/playbook-catalog/v1/revision/";
 /// Display name of the single builtin catalog project row.
@@ -60,6 +61,17 @@ pub fn project_id() -> Uuid {
     )
 }
 
+pub fn packaged_environment_id() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
+        b"https://piping.space/playbook-catalog/v1/execution-environment",
+    )
+}
+
+pub fn default_environment_id(configured: Option<Uuid>) -> Uuid {
+    configured.unwrap_or_else(packaged_environment_id)
+}
+
 /// Stable job-template id for one catalog slug.
 pub fn job_id(slug: &str) -> Uuid {
     Uuid::new_v5(
@@ -73,6 +85,13 @@ pub fn inventory_target_set_id() -> Uuid {
     Uuid::new_v5(
         &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
         format!("{CATALOG_JOB_NAME_PREFIX}{INVENTORY_SLUG}/target-set").as_bytes(),
+    )
+}
+
+pub fn exporter_target_set_id() -> Uuid {
+    Uuid::new_v5(
+        &Uuid::from_bytes(CATALOG_NAMESPACE_BYTES),
+        format!("{CATALOG_JOB_NAME_PREFIX}{EXPORTER_DISCOVERY_SLUG}/target-set").as_bytes(),
     )
 }
 
@@ -456,10 +475,14 @@ fn validate_token_policy(value: &Value, slug: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// One builtin entry as resolved by the startup loader.
+/// Display metadata from the validated manifest, including unprovisioned examples.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LoadedSystemTemplate {
+pub struct LoadedCatalogEntry {
+    pub id: Uuid,
     pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub system: bool,
     /// Persisted job-template id; absent while no execution environment is
     /// configured, because the canonical job model requires one.
     pub template_id: Option<Uuid>,
@@ -471,12 +494,14 @@ pub struct LoadedSystemCatalog {
     pub project_id: Uuid,
     pub revision_id: Uuid,
     pub tree_sha256: String,
-    pub templates: Vec<LoadedSystemTemplate>,
+    pub entries: Vec<LoadedCatalogEntry>,
 }
 
 impl LoadedSystemCatalog {
-    pub fn template(&self, slug: &str) -> Option<&LoadedSystemTemplate> {
-        self.templates.iter().find(|template| template.slug == slug)
+    pub fn template(&self, slug: &str) -> Option<&LoadedCatalogEntry> {
+        self.entries
+            .iter()
+            .find(|entry| entry.system && entry.slug == slug)
     }
 }
 
@@ -526,10 +551,74 @@ pub struct BuiltinJobLookup {
     pub unavailable_reason: Option<BuiltinUnavailableReason>,
 }
 
+#[derive(Debug, Default, Clone, Copy, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSubset {
+    #[default]
+    Builtin,
+    Own,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogItemSource {
+    System,
+    Example,
+    Git,
+    Editable,
+}
+
+/// Configuration only; reaching a runner or a target is not part of this read.
+#[derive(Debug, Clone, Copy, Serialize, utoipa::ToSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CatalogConfiguration {
+    Configured,
+    RequiresSetup,
+    Disabled,
+    ReadAccessRequired,
+    Unavailable { reason: BuiltinUnavailableReason },
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct CatalogItemRevision {
+    pub id: Uuid,
+    pub source_commit_oid: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct PlaybookCatalogItem {
+    pub id: Uuid,
+    pub slug: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub source: CatalogItemSource,
+    pub project_id: Uuid,
+    pub template_id: Option<Uuid>,
+    pub revision: Option<CatalogItemRevision>,
+    pub configuration: CatalogConfiguration,
+}
+
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct PlaybookCatalogPage {
+    pub items: Vec<PlaybookCatalogItem>,
+    pub total: u64,
+    pub limit: u32,
+    pub offset: u32,
+    /// A failed builtin load is not an empty catalogue. Own jobs are independent.
+    pub builtin_unavailable: Option<BuiltinUnavailableReason>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn default_environment_id_selects_only_configured_or_packaged() {
+        let configured = Uuid::new_v4();
+        assert_eq!(default_environment_id(Some(configured)), configured);
+        assert_eq!(default_environment_id(None), packaged_environment_id());
+    }
 
     #[test]
     fn child_scan_capability_binds_system_content_and_parameter_provenance() {

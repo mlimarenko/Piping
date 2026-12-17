@@ -25,8 +25,7 @@ use uuid::Uuid;
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::observability::{EventFields, LogLevel, log_error_event, log_event};
 use piping_inventory_domain::shared::host_key_pins::{
-    delete_pin_statement, known_hosts_lines_from_payload, mismatch_diagnosis,
-    parse_known_hosts_line, write_seed_file,
+    known_hosts_lines_from_payload, mismatch_diagnosis, parse_known_hosts_line, write_seed_file,
 };
 
 use super::metrics::{
@@ -4195,24 +4194,31 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("10.10.1.230:22"), "{message}");
         assert!(
-            message.contains(
-                "DELETE FROM public.ssh_host_key_pin WHERE host = '10.10.1.230' AND port = 22;"
-            ),
-            "the refusal must name the executable repair SQL: {message}"
+            message.contains("/api/v1/admin/ssh-host-key-pins"),
+            "the refusal must name the authenticated admin repair: {message}"
+        );
+        assert!(message.contains("Verify the host out of band"), "{message}");
+        assert!(
+            !message.contains("DELETE FROM"),
+            "the refusal must not direct SQL: {message}"
         );
         assert!(message.contains("reconnect"), "{message}");
 
         let failed = "Host key verification failed.";
         let error = classify_ssh_host_key_failure(failed, "10.10.1.230", 22, &[])
             .expect("a verification failure must be refused");
-        assert!(error.to_string().contains("10.10.1.230:22"), "{error}");
+        let bare = error.to_string();
+        assert!(bare.contains("10.10.1.230:22"), "{bare}");
         assert!(
-            error.to_string().contains(
-                "DELETE FROM public.ssh_host_key_pin WHERE host = '10.10.1.230' AND port = 22;"
-            ),
-            "{error}"
+            bare.contains("/api/v1/admin/ssh-host-key-pins"),
+            "the refusal must name the authenticated admin repair: {bare}"
         );
-        assert!(error.to_string().contains("reconnect"), "{error}");
+        assert!(bare.contains("Verify the host out of band"), "{bare}");
+        assert!(
+            !bare.contains("DELETE FROM"),
+            "the refusal must not direct SQL: {bare}"
+        );
+        assert!(bare.contains("reconnect"), "{bare}");
 
         assert!(
             classify_ssh_host_key_failure("Permission denied (publickey).", "10.10.1.230", 22, &[])

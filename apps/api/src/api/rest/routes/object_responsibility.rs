@@ -20,13 +20,22 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::{EnvelopeJson, Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::inventory::mutation_access::MutationAccess;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::errors::{AppError, classify_sqlx_error_owned};
+use piping_inventory_domain::inventory::application::{
+    InventoryMutationAuthorizer, mutation_authorization::closed_reference_projection,
+};
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::dcim::hardware_graph::lock_hardware_graph;
+use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+use piping_inventory_domain::inventory::infrastructure::persistence::{
+    ContactAssignmentRepository, NewContactAssignment, SqlxContactAssignmentRepository,
+};
 
 const CONTACT_PRIORITIES: &[&str] = &["", "primary", "secondary", "tertiary", "inactive"];
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct OwnerSummary {
     pub id: Uuid,
     pub name: String,
@@ -35,14 +44,14 @@ pub struct OwnerSummary {
     pub group_name: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct ContactAssignmentSummary {
     pub id: Uuid,
     pub contact_id: Uuid,
     pub contact_name: String,
     pub contact_email: String,
-    pub role_id: Option<Uuid>,
-    pub role_name: Option<String>,
+    pub role_id: Uuid,
+    pub role_name: String,
     pub priority: String,
 }
 
@@ -74,8 +83,7 @@ pub struct AddObjectContactPayload {
     pub object_type: String,
     pub object_id: Uuid,
     pub contact_id: Uuid,
-    #[serde(default)]
-    pub role_id: Option<Uuid>,
+    pub role_id: Uuid,
     #[serde(default)]
     pub priority: Option<String>,
 }
@@ -122,9 +130,7 @@ async fn resolve_subject_table(
     .await
     .map_err(classify_sqlx_error_owned)?
     .ok_or_else(|| {
-        AppError::Validation(format!(
-            "unsupported inventory object_type `{trimmed}`"
-        ))
+        AppError::Validation(format!("unsupported inventory object_type `{trimmed}`"))
     })?;
 
     Ok(ResolvedSubjectTable {
@@ -132,6 +138,33 @@ async fn resolve_subject_table(
         table_name: row.try_get("table_name")?,
         has_owner_id: row.try_get("has_owner_id")?,
     })
+}
+
+/// Lock one supplied owner `FOR SHARE` and decide `Read` on its persisted
+/// identity before the reference reaches the target row or the response.
+async fn lock_readable_owner(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    access: &mut MutationAccess<'_>,
+    owner_id: Uuid,
+) -> Result<OwnerSummary, AppError> {
+    let row: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT to_jsonb(o) || jsonb_build_object('group_name', g.name) \
+           FROM users_owner o \
+           LEFT JOIN users_ownergroup g ON g.id = o.group_id \
+          WHERE o.id = $1 \
+          FOR SHARE OF o",
+    )
+    .bind(owner_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    let row =
+        row.ok_or_else(|| AppError::Validation(format!("owner_id {owner_id} does not exist")))?;
+    let projection = closed_reference_projection("users.owner", &row)?;
+    access
+        .authorize(transaction.as_mut(), Action::Read, owner_id, projection)
+        .await?;
+    serde_json::from_value(row).map_err(|error| AppError::Internal(error.to_string()))
 }
 
 /// Get owner/owner-group and contact assignments for one inventory object.
@@ -152,8 +185,13 @@ pub async fn get_object_responsibility(
     Query(query): Query<ObjectResponsibilityQuery>,
 ) -> impl IntoResponse {
     let request_context = build_request_context(&request_id, auth_context, &headers);
-    if let Err(error) =
-        ensure_access(&state, &request_context, Action::Read, ResourceType::Inventory).await
+    if let Err(error) = ensure_access(
+        &state,
+        &request_context,
+        Action::Read,
+        ResourceType::Inventory,
+    )
+    .await
     {
         return handle_app_error(error);
     }
@@ -163,8 +201,7 @@ pub async fn get_object_responsibility(
         Err(error) => return handle_app_error(error),
     };
 
-    let mut owner: Option<OwnerSummary> = None;
-    if subject.has_owner_id {
+    let owner = if subject.has_owner_id {
         let quoted = format!("\"{}\"", subject.table_name.replace('"', "\"\""));
         let sql = format!(
             "SELECT o.id, o.name, o.description, o.group_id, g.name AS group_name \
@@ -173,35 +210,25 @@ pub async fn get_object_responsibility(
                LEFT JOIN users_ownergroup g ON g.id = o.group_id \
               WHERE t.id = $1"
         );
-        let row = match sqlx::query(sqlx::AssertSqlSafe(sql))
+        match sqlx::query_as::<_, OwnerSummary>(sqlx::AssertSqlSafe(sql))
             .bind(query.object_id)
             .fetch_optional(&state.db_pool)
             .await
             .map_err(classify_sqlx_error_owned)
         {
-            Ok(r) => r,
+            Ok(owner) => owner,
             Err(error) => return handle_app_error(error),
-        };
-        if let Some(row) = row {
-            owner = Some(OwnerSummary {
-                id: match row.try_get("id") {
-                    Ok(v) => v,
-                    Err(e) => return handle_app_error(AppError::Database(e.to_string())),
-                },
-                name: row.try_get("name").unwrap_or_default(),
-                description: row.try_get("description").unwrap_or_default(),
-                group_id: row.try_get("group_id").unwrap_or(None),
-                group_name: row.try_get("group_name").unwrap_or(None),
-            });
         }
-    }
+    } else {
+        None
+    };
 
-    let contact_rows = match sqlx::query(
+    let contacts = match sqlx::query_as::<_, ContactAssignmentSummary>(
         "SELECT a.id, a.contact_id, c.name AS contact_name, c.email AS contact_email, \
-                a.role_id, r.name AS role_name, a.priority \
+                a.role_id, r.name AS role_name, COALESCE(a.priority, '') AS priority \
            FROM tenancy_contactassignment a \
            JOIN tenancy_contact c ON c.id = a.contact_id \
-           LEFT JOIN tenancy_contactrole r ON r.id = a.role_id \
+           JOIN tenancy_contactrole r ON r.id = a.role_id \
           WHERE a.object_type_id = $1 AND a.object_id = $2 \
           ORDER BY a.priority ASC, c.name ASC, a.id ASC",
     )
@@ -214,27 +241,6 @@ pub async fn get_object_responsibility(
         Ok(rows) => rows,
         Err(error) => return handle_app_error(error),
     };
-
-    let mut contacts = Vec::with_capacity(contact_rows.len());
-    for row in &contact_rows {
-        let id: Uuid = match row.try_get("id") {
-            Ok(v) => v,
-            Err(e) => return handle_app_error(AppError::Database(e.to_string())),
-        };
-        let contact_id: Uuid = match row.try_get("contact_id") {
-            Ok(v) => v,
-            Err(e) => return handle_app_error(AppError::Database(e.to_string())),
-        };
-        contacts.push(ContactAssignmentSummary {
-            id,
-            contact_id,
-            contact_name: row.try_get("contact_name").unwrap_or_default(),
-            contact_email: row.try_get("contact_email").unwrap_or_default(),
-            role_id: row.try_get("role_id").unwrap_or(None),
-            role_name: row.try_get("role_name").unwrap_or(None),
-            priority: row.try_get("priority").unwrap_or_default(),
-        });
-    }
 
     (
         StatusCode::OK,
@@ -288,30 +294,31 @@ pub async fn set_object_owner(
             payload.object_type
         )));
     }
-    if let Some(owner_id) = payload.owner_id {
-        let exists: Option<Uuid> =
-            match sqlx::query_scalar("SELECT id FROM users_owner WHERE id = $1")
-                .bind(owner_id)
-                .fetch_optional(&state.db_pool)
-                .await
-                .map_err(classify_sqlx_error_owned)
-            {
-                Ok(v) => v,
-                Err(error) => return handle_app_error(error),
-            };
-        if exists.is_none() {
-            return handle_app_error(AppError::Validation(format!(
-                "owner_id {owner_id} does not exist"
-            )));
-        }
+
+    let mut transaction = match write_transaction::begin(&state.db_pool).await {
+        Ok(transaction) => transaction,
+        Err(error) => return handle_app_error(error),
+    };
+    if let Err(error) = lock_hardware_graph(&mut transaction).await {
+        return handle_app_error(error);
     }
+    let mut access = MutationAccess::new(&state, &request_context);
+    let owner = match payload.owner_id {
+        Some(owner_id) => {
+            match lock_readable_owner(&mut transaction, &mut access, owner_id).await {
+                Ok(owner) => Some(owner),
+                Err(error) => return handle_app_error(error),
+            }
+        }
+        None => None,
+    };
 
     let quoted = format!("\"{}\"", subject.table_name.replace('"', "\"\""));
     let update_sql = format!("UPDATE {quoted} SET owner_id = $2 WHERE id = $1");
     let res = match sqlx::query(sqlx::AssertSqlSafe(update_sql))
         .bind(payload.object_id)
         .bind(payload.owner_id)
-        .execute(&state.db_pool)
+        .execute(&mut *transaction)
         .await
         .map_err(classify_sqlx_error_owned)
     {
@@ -319,30 +326,13 @@ pub async fn set_object_owner(
         Err(error) => return handle_app_error(error),
     };
     if res.rows_affected() == 0 {
-        return handle_app_error(AppError::NotFound("Target inventory object not found".to_string()));
+        return handle_app_error(AppError::NotFound(
+            "Target inventory object not found".to_string(),
+        ));
     }
-
-    let owner = if let Some(owner_id) = payload.owner_id {
-        sqlx::query(
-            "SELECT o.id, o.name, o.description, o.group_id, g.name AS group_name \
-               FROM users_owner o LEFT JOIN users_ownergroup g ON g.id = o.group_id \
-              WHERE o.id = $1",
-        )
-        .bind(owner_id)
-        .fetch_optional(&state.db_pool)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| OwnerSummary {
-            id: owner_id,
-            name: row.try_get("name").unwrap_or_default(),
-            description: row.try_get("description").unwrap_or_default(),
-            group_id: row.try_get("group_id").unwrap_or(None),
-            group_name: row.try_get("group_name").unwrap_or(None),
-        })
-    } else {
-        None
-    };
+    if let Err(error) = transaction.commit().await {
+        return handle_app_error(classify_sqlx_error_owned(error));
+    }
 
     (
         StatusCode::OK,
@@ -403,72 +393,59 @@ pub async fn add_object_contact(
         )));
     }
 
-    let dup: i64 = match sqlx::query_scalar(
-        "SELECT COUNT(*) FROM tenancy_contactassignment \
-          WHERE object_type_id = $1 AND object_id = $2 AND contact_id = $3 \
-            AND role_id IS NOT DISTINCT FROM $4",
-    )
-    .bind(subject.content_type_id)
-    .bind(payload.object_id)
-    .bind(payload.contact_id)
-    .bind(payload.role_id)
-    .fetch_one(&state.db_pool)
-    .await
-    .map_err(classify_sqlx_error_owned)
+    let new_assignment = NewContactAssignment {
+        id: Uuid::now_v7(),
+        content_type: subject.content_type_id,
+        object_id: payload.object_id,
+        contact_id: payload.contact_id,
+        role_id: payload.role_id,
+        priority: Some(priority.clone()),
+    };
+    let mut transaction = match state
+        .repositories
+        .contact_assignments
+        .begin_mutation()
+        .await
     {
-        Ok(c) => c,
+        Ok(transaction) => transaction,
         Err(error) => return handle_app_error(error),
     };
-    if dup > 0 {
-        return handle_app_error(AppError::Conflict(
-            "contact is already assigned with the same role on this object".to_string(),
-        ));
-    }
-
-    let new_id = Uuid::now_v7();
-    if let Err(error) = sqlx::query(
-        "INSERT INTO tenancy_contactassignment ( \
-             id, object_type_id, object_id, contact_id, role_id, priority, custom_field_data, tags \
-         ) VALUES ($1, $2, $3, $4, $5, $6, '{}'::jsonb, '{}'::text[])",
+    if let Err(error) = SqlxContactAssignmentRepository::create_in_transaction(
+        &mut transaction,
+        &new_assignment,
+        &mut MutationAccess::new(&state, &request_context),
     )
-    .bind(new_id)
-    .bind(subject.content_type_id)
-    .bind(payload.object_id)
-    .bind(payload.contact_id)
-    .bind(payload.role_id)
-    .bind(&priority)
-    .execute(&state.db_pool)
     .await
-    .map_err(classify_sqlx_error_owned)
     {
         return handle_app_error(error);
     }
 
-    let row = match sqlx::query(
-        "SELECT c.name AS contact_name, c.email AS contact_email, r.name AS role_name \
-           FROM tenancy_contact c \
-           LEFT JOIN tenancy_contactrole r ON r.id = $2 \
-          WHERE c.id = $1",
+    // The writer holds the authorized contact and role until this response is materialized.
+    let (contact_name, contact_email, role_name): (String, String, String) = match sqlx::query_as(
+        "SELECT c.name, c.email, r.name FROM tenancy_contact c \
+         JOIN tenancy_contactrole r ON r.id = $2 WHERE c.id = $1",
     )
     .bind(payload.contact_id)
     .bind(payload.role_id)
-    .fetch_one(&state.db_pool)
+    .fetch_one(&mut *transaction)
     .await
-    .map_err(classify_sqlx_error_owned)
     {
-        Ok(r) => r,
-        Err(error) => return handle_app_error(error),
+        Ok(labels) => labels,
+        Err(error) => return handle_app_error(classify_sqlx_error_owned(error)),
     };
+    if let Err(error) = transaction.commit().await {
+        return handle_app_error(classify_sqlx_error_owned(error));
+    }
 
     (
         StatusCode::CREATED,
         Json(ContactAssignmentSummary {
-            id: new_id,
-            contact_id: payload.contact_id,
-            contact_name: row.try_get("contact_name").unwrap_or_default(),
-            contact_email: row.try_get("contact_email").unwrap_or_default(),
-            role_id: payload.role_id,
-            role_name: row.try_get("role_name").unwrap_or(None),
+            id: new_assignment.id,
+            contact_id: new_assignment.contact_id,
+            contact_name,
+            contact_email,
+            role_id: new_assignment.role_id,
+            role_name,
             priority,
         }),
     )
@@ -503,19 +480,15 @@ pub async fn delete_object_contact(
     {
         return handle_app_error(error);
     }
-    let res = match sqlx::query("DELETE FROM tenancy_contactassignment WHERE id = $1")
-        .bind(id)
-        .execute(&state.db_pool)
+    let mut access = MutationAccess::new(&state, &request_context);
+    match state
+        .repositories
+        .contact_assignments
+        .delete(id, &mut access)
         .await
-        .map_err(classify_sqlx_error_owned)
     {
-        Ok(r) => r,
-        Err(error) => return handle_app_error(error),
-    };
-    if res.rows_affected() == 0 {
-        return handle_app_error(AppError::NotFound(
-            "Contact assignment not found".to_string(),
-        ));
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => handle_app_error(AppError::NotFound("Contact assignment not found".into())),
+        Err(error) => handle_app_error(error),
     }
-    StatusCode::NO_CONTENT.into_response()
 }

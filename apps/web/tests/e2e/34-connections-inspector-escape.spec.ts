@@ -17,18 +17,24 @@ test("mobile inspector dismisses with Escape after focus is ready", async ({ pag
   await expect(dialog).toBeHidden();
 });
 
-test("mobile inspector dismisses a nested tooltip before itself", async ({ page }) => {
+test("Escape closes card settings before the inspector and restores both openers", async ({ page }) => {
   await openTreeHost(page, 390);
   const dialog = page.getByRole("dialog", { name: "web-prod-01", exact: true });
   await expect(dialog).toBeFocused();
-  await dialog.getByRole("button", { name: "web-prod-01", exact: true }).focus();
-  const tooltip = page.locator('[data-slot="tooltip-content"]');
-  await expect(tooltip).toBeVisible();
+  await page.keyboard.press("Tab");
+  const configure = dialog.getByRole("button", { name: "Configure card" });
+  await expect(configure).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveText("Configure card");
+  await configure.press("Enter");
+  const settings = page.getByRole("dialog", { name: "Configure card" });
+  await expect(settings).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(tooltip).toHaveCount(0);
-  await expect(dialog).toBeVisible();
+  await expect(settings).toBeHidden();
+  await expect(configure).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveText("Configure card");
   await page.keyboard.press("Escape");
   await expect(dialog).toBeHidden();
+  await expect(page.getByRole("button", { name: "web-prod-01", exact: true })).toBeFocused();
 });
 
 test("mobile inspector Close remains available", async ({ page }) => {

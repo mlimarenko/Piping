@@ -12,13 +12,13 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::{Path, Query, RequireAuthenticated};
 use crate::api::rest::request_context::build_request_context;
-use crate::api::rest::routes::sync_jobs::{load_readable_job_source, published_stats};
+use crate::api::rest::routes::{sources::load_readable_source, sync_jobs::published_stats};
 use crate::api::sync_helpers::local_inventory_catalog;
 use crate::app::AppState;
-use crate::contexts::sync::domain::{LocalInventoryResource, SourceEntity, SyncJob};
-use crate::contexts::sync::infrastructure::persistence::SyncJobRepository;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::errors::AppError;
+use piping_sync::domain::{LocalInventoryResource, SourceEntity, SyncJob};
+use piping_sync::infrastructure::persistence::SyncJobRepository;
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, utoipa::ToSchema)]
 #[into_params(parameter_in = Query)]
@@ -111,11 +111,10 @@ pub async fn list_local_inventory_resources(
 
     let (latest_job, provider_enabled) = match provider_id {
         Some(provider_id) => {
-            let provider =
-                match load_readable_job_source(&state, &request_context, provider_id).await {
-                    Ok(provider) => provider,
-                    Err(error) => return handle_app_error(error),
-                };
+            let provider = match load_readable_source(&state, &request_context, provider_id).await {
+                Ok(provider) => provider,
+                Err(error) => return handle_app_error(error),
+            };
             let job = match state
                 .repositories
                 .sync_jobs

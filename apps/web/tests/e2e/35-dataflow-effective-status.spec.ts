@@ -1,133 +1,183 @@
-import { mkdir, writeFile } from "node:fs/promises";
 import type { Locator, Page } from "@playwright/test";
 
 import { apiRequest, captureLayoutThemes, expect, test } from "./fixtures";
 
-/**
- * Effective flow status on the Dataflow graph.
- *
- * The demo seed already contains flows whose own `status` is `active` or
- * `draft` while the paused ancestor group makes `effective_status` `disabled`
- * (`Legacy replication`). This spec asserts that the graph, the bucket
- * controls, the matrix and the drilldown all read the effective status, that
- * the single filtered-results legend is the only status legend, and that a real
- * refetch keeps them in agreement. It also measures the compact swatch geometry
- * and its rendered contrast, because a scaled-down 24x12 viewBox turned the
- * dash encoding into dots on the 6px-high counter.
- */
-
 const LEGACY_GROUP = "group-legacy-0000-0000-0000-000000000003";
 const DATABASE = "db-primary-01";
 const DATABASE_ID = "00000000-0000-4000-8001-000000000002";
+const MIN_TEXT_CONTRAST = 4.5;
 
-interface SwatchSample {
+interface ContrastSample {
   label: string;
-  color: string;
-  background: string;
+  text: string;
   ratio: number;
-  labelRatio: number;
-  width: number;
-  height: number;
-  scale: number;
-  dash: string;
-}
-
-async function selectDatabase(page: Page) {
-  const search = page.getByRole("textbox", { name: "Find node…" });
-  await search.fill(DATABASE);
-  const result = page.getByRole("button", { name: `${DATABASE} · ${DATABASE_ID}`, exact: true });
-  await result.focus();
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("button", { name: `Highlight connections for ${DATABASE}` })).toHaveAttribute("aria-pressed", "true");
-}
-
-/** Measurements are proof artefacts next to the screenshots, never repository files. */
-async function recordProof(directory: string | undefined, name: string, value: unknown) {
-  if (!directory) return;
-  await mkdir(directory, { recursive: true });
-  await writeFile(`${directory}/${name}.json`, JSON.stringify(value, null, 2));
+  foreground: string;
+  background: string;
 }
 
 async function setTheme(page: Page, theme: "light" | "dark") {
-  await page.evaluate(value => {
+  await page.evaluate(async value => {
     document.documentElement.classList.remove("light", "dark");
     document.documentElement.classList.add(value);
+    await Promise.allSettled(document.getAnimations()
+      .filter(animation => animation instanceof CSSTransition)
+      .map(animation => animation.finished));
   }, theme);
 }
 
 /**
- * Measure one rendered swatch: its own stroke colour, the composited background
- * behind it (ancestor fills plus the absolutely positioned Matrix shade), the
- * screen scale, and the WCAG non-text contrast ratio.
+ * Measure the rendered text colour against the composited background behind it:
+ * every ancestor fill, including the selected-row and badge tints, is folded
+ * into one opaque colour before the WCAG ratio is calculated.
  */
-async function measureSwatch(page: Page, svg: Locator, label: string): Promise<SwatchSample> {
-  return svg.evaluate((element, name) => {
-    const root = element as SVGSVGElement;
-    const path = root.querySelector("path")!;
-    const style = getComputedStyle(path);
+async function measureTextContrast(target: Locator, label: string): Promise<ContrastSample> {
+  return target.evaluate((element, name) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
     const parse = (value: string) => {
-      const numbers = value.match(/[\d.]+/g)?.map(Number) ?? [];
-      const [r = 0, g = 0, b = 0] = numbers;
-      const a = numbers.length > 3 ? numbers[3]! : 1;
-      return { r, g, b, a };
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = "#000";
+      context.fillStyle = value;
+      context.fillRect(0, 0, 1, 1);
+      const [r = 0, g = 0, b = 0, alpha = 255] = context.getImageData(0, 0, 1, 1).data;
+      return { r, g, b, a: alpha / 255 };
     };
     const over = (foreground: { r: number; g: number; b: number; a: number }, background: { r: number; g: number; b: number }) => ({
       r: foreground.r * foreground.a + background.r * (1 - foreground.a),
       g: foreground.g * foreground.a + background.g * (1 - foreground.a),
       b: foreground.b * foreground.a + background.b * (1 - foreground.a),
+      a: 1,
     });
+    const luminance = (color: { r: number; g: number; b: number }) => {
+      const channel = (value: number) => {
+        const normalized = value / 255;
+      return normalized <= 0.04045 ? normalized / 12.92 : ((normalized + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+    };
+    const ratio = (first: { r: number; g: number; b: number }, second: { r: number; g: number; b: number }) => {
+      const one = luminance(first);
+      const two = luminance(second);
+      return (Math.max(one, two) + 0.05) / (Math.min(one, two) + 0.05);
+    };
     const chain: Element[] = [];
-    for (let node: Element | null = root; node; node = node.parentElement) chain.unshift(node);
-    let background = { r: 255, g: 255, b: 255 };
+    for (let node: Element | null = element; node; node = node.parentElement) chain.unshift(node);
+    let background = { r: 255, g: 255, b: 255, a: 1 };
     for (const node of chain) {
-      const computed = getComputedStyle(node);
-      const own = parse(computed.backgroundColor);
+      const own = parse(getComputedStyle(node).backgroundColor);
       if (own.a > 0) background = over(own, background);
-      for (const child of Array.from(node.children)) {
-        if (child === root || child.contains(root) || child.tagName.toLowerCase() === "svg") continue;
-        const childStyle = getComputedStyle(child);
-        if (childStyle.position !== "absolute" && childStyle.position !== "fixed") continue;
-        const layer = parse(childStyle.backgroundColor);
-        if (layer.a === 0) continue;
-        background = over({ ...layer, a: layer.a * Number(childStyle.opacity) }, background);
-      }
     }
-    const color = parse(style.color);
-    const channel = (value: number) => {
-      const s = value / 255;
-      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-    };
-    const luminance = (value: { r: number; g: number; b: number }) => 0.2126 * channel(value.r) + 0.7152 * channel(value.g) + 0.0722 * channel(value.b);
-    const backgroundLuminance = luminance(background);
-    const contrast = (foreground: ReturnType<typeof parse>) => {
-      const foregroundLuminance = luminance(foreground);
-      return (Math.max(foregroundLuminance, backgroundLuminance) + 0.05)
-        / (Math.min(foregroundLuminance, backgroundLuminance) + 0.05);
-    };
-    const box = root.getBoundingClientRect();
-    const matrix = root.getScreenCTM();
+    const foreground = over(parse(getComputedStyle(element).color), background);
+    const format = (color: { r: number; g: number; b: number }) => [color.r, color.g, color.b].map(value => Math.round(value)).join(", ");
     return {
       label: name,
-      color: `rgb(${Math.round(color.r)} ${Math.round(color.g)} ${Math.round(color.b)})`,
-      background: `rgb(${Math.round(background.r)} ${Math.round(background.g)} ${Math.round(background.b)})`,
-      ratio: contrast(color),
-      labelRatio: contrast(parse(getComputedStyle(root.parentElement ?? root).color)),
-      width: Math.round(box.width * 10) / 10,
-      height: Math.round(box.height * 10) / 10,
-      scale: Number((matrix?.a ?? 0).toFixed(2)),
-      dash: style.strokeDasharray,
+      text: element.textContent?.trim() ?? "",
+      ratio: ratio(foreground, background),
+      foreground: format(foreground),
+      background: format(background),
     };
   }, label);
 }
 
-function expectCompactEncoding(sample: SwatchSample) {
-  expect(sample.width, JSON.stringify(sample)).toBe(24);
-  expect(sample.height, JSON.stringify(sample)).toBe(6);
-  expect(sample.scale, JSON.stringify(sample)).toBe(1);
-  expect(sample.ratio, JSON.stringify(sample)).toBeGreaterThanOrEqual(3);
+function expectContrast(samples: readonly ContrastSample[]) {
+  for (const sample of samples) {
+    expect(sample.ratio, `${sample.label}: "${sample.text}" ${sample.foreground} on ${sample.background}`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+  }
 }
 
-test("graph, legend and drilldown use effective status and survive a real refetch", async ({ appPage: page }, testInfo) => {
+async function measureSelectedRow(page: Page, bucket: Locator, rowName: string, status: string) {
+  const row = bucket.getByRole("button", { name: rowName, exact: true });
+  await row.click();
+  await expect(row).toHaveAttribute("aria-current", "true");
+  const samples: ContrastSample[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    await setTheme(page, theme);
+    samples.push(await measureTextContrast(row.getByText(status, { exact: true }), `selected-row-${status.toLowerCase()}-${theme}`));
+  }
+  await setTheme(page, "light");
+  return samples;
+}
+
+async function measureStatusLabels(page: Page, internal: Locator, bucket: Locator, selected: boolean) {
+  const samples: ContrastSample[] = [];
+  for (const theme of ["light", "dark"] as const) {
+    await setTheme(page, theme);
+    samples.push(await measureTextContrast(
+      internal.getByText("Mixed statuses", { exact: true }),
+      `internal-status-${selected ? "selected-" : ""}${theme}`,
+    ));
+    if (!selected) {
+      samples.push(await measureTextContrast(internal.getByText("4 flows", { exact: true }), `internal-count-${theme}`));
+      for (const status of ["Active", "Draft", "Disabled"] as const) {
+        samples.push(await measureTextContrast(
+          bucket.getByText(status, { exact: true }).first(),
+          `bucket-${status.toLowerCase()}-${theme}`,
+        ));
+      }
+    }
+  }
+  await setTheme(page, "light");
+  return samples;
+}
+
+/** Every rendered leaf label must stay inside its control and must not be ellipsized. */
+async function expectLabelsUnclipped(scope: Locator, label: string) {
+  const violations = await scope.evaluate((root, name) => {
+    const problems: Array<{ text: string; reason: string }> = [];
+    for (const element of root.querySelectorAll("span, h2, h3")) {
+      if (element.children.length > 0) continue;
+      if (element.closest("[aria-hidden='true'], .sr-only")) continue;
+      const text = element.textContent?.trim();
+      if (!text) continue;
+      const rect = element.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+      const style = getComputedStyle(element);
+      if (style.textOverflow === "ellipsis") {
+        problems.push({ text, reason: "text-overflow: ellipsis" });
+        continue;
+      }
+      const clipped = (element.clientWidth > 0 && element.scrollWidth > element.clientWidth + 1)
+        || (element.clientHeight > 0 && element.scrollHeight > element.clientHeight + 1);
+      if (clipped) {
+        problems.push({ text, reason: `scroll ${element.scrollWidth}x${element.scrollHeight} > client ${element.clientWidth}x${element.clientHeight}` });
+        continue;
+      }
+      const container = element.closest("button, li, section, h2, h3");
+      if (!container) continue;
+      const bounds = container.getBoundingClientRect();
+      if (bounds.width === 0 || bounds.height === 0) continue;
+      if (rect.left < bounds.left - 1 || rect.right > bounds.right + 1
+        || rect.top < bounds.top - 1 || rect.bottom > bounds.bottom + 1) {
+        problems.push({ text, reason: `outside ${container.tagName.toLowerCase()}` });
+      }
+    }
+    return { name, problems };
+  }, label);
+  expect(violations.problems, `${violations.name}: ${JSON.stringify(violations.problems)}`).toEqual([]);
+}
+
+async function selectDatabase(page: Page) {
+  const search = page.getByRole("textbox", { name: "Find object" });
+  await search.fill(DATABASE);
+  const result = page.getByRole("button", { name: `${DATABASE} · Device`, exact: true });
+  await result.focus();
+  await page.keyboard.press("Enter");
+  const centre = page.getByRole("button", { name: `Highlight connections for ${DATABASE}` });
+  await expect(centre).toHaveAttribute("aria-pressed", "true");
+
+  await expect(centre).toBeFocused();
+  await expect(page.getByRole("tooltip"), "focus must not open a UUID tooltip").toHaveCount(0);
+  await expect(page.getByText(DATABASE_ID), "the focused name must not expose its UUID").toHaveCount(0);
+  await centre.hover();
+  await page.clock.fastForward(800);
+  await expect(page.getByRole("tooltip"), "hover must not open a UUID tooltip").toHaveCount(0);
+  await expect(page.getByText(DATABASE_ID), "the hovered name must not expose its UUID").toHaveCount(0);
+}
+
+test("graph, internal flow and drilldown use effective status and survive a real refetch", async ({ appPage: page }, testInfo) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 1440, height: 900 });
   const proof = process.env.PIP416_PROOF_DIR ?? testInfo.outputDir;
 
@@ -140,55 +190,45 @@ test("graph, legend and drilldown use effective status and survive a real refetc
   }));
 
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
+  const topology = page.getByRole("region", { name: "Flow diagram", exact: true });
   await expect(topology).toBeVisible();
   await selectDatabase(page);
 
-  const mixed = topology.getByRole("button", {
-    name: "Internal flow: db-primary-01 · 4 flows · Mixed statuses: Active 1, Draft 1, Disabled 2",
-  });
-  await expect(mixed).toBeVisible();
-  await expect(mixed.locator("path")).toHaveAttribute("stroke-dasharray", "7 3 2 3");
-  // One legend only: the filtered-results summary owned by the page, not a
-  // second "Status" list that counts incident flows from other pages.
-  const legend = page.locator('dl[aria-label="Status"]');
-  await expect(legend).toHaveCount(1);
-  await expect(legend).toContainText(/Active\s*11/);
-  await expect(legend).toContainText(/Draft\s*11/);
-  await expect(legend).toContainText(/Disabled\s*2/);
-
-  const measured: SwatchSample[] = [];
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(page, theme);
-    measured.push(await measureSwatch(page, mixed.locator("svg"), `bucket-unselected-${theme}`));
-    for (const [index, status] of ["active", "draft", "disabled", "mixed"].entries()) {
-      measured.push(await measureSwatch(page, legend.locator("svg").nth(index), `legend-${status}-${theme}`));
-    }
-  }
-  for (const sample of measured) expectCompactEncoding(sample);
-
-  await setTheme(page, "light");
-  await mixed.click();
+  // The centre object owns four flows, so the control aggregates their
+  // effective statuses instead of naming one of them.
+  const internal = topology.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows", exact: true });
+  await expect(internal).toBeVisible();
+  await expect(internal).toContainText("Mixed statuses");
   const bucket = topology.getByRole("region", { name: "Flows", exact: true });
+
+  const contrast = await measureStatusLabels(page, internal, bucket, false);
+  await expectLabelsUnclipped(topology, "diagram labels at 1440");
+
+  await internal.click();
+  await expect(internal).toHaveAttribute("aria-pressed", "true");
+  contrast.push(...await measureStatusLabels(page, internal, bucket, true));
+
+  // Selecting a flow row opens the inspector and marks the row. The status
+  // badge must keep its text contrast on that selected surface too.
+  contrast.push(...await measureSelectedRow(page, bucket, "Inspect Database health check 1", "Active"));
+  const activeDetail = page.getByRole("complementary", { name: "Database health check 1" });
+  await expect(activeDetail).toBeVisible();
+  await activeDetail.getByRole("button", { name: "Close" }).click();
+  await expect(activeDetail).toHaveCount(0);
+
+  expectContrast(contrast);
+  await testInfo.attach("status-contrast.json", { body: JSON.stringify(contrast, null, 2), contentType: "application/json" });
+
   await expect(bucket.getByRole("button", { name: "Inspect Legacy replication 1" })).toContainText("Disabled");
   await expect(bucket.getByRole("button", { name: "Inspect Legacy replication 1" })).toContainText("5432");
   await expect(bucket.getByRole("button", { name: "Inspect Database health check 1" })).toContainText("Active");
   await expect(bucket.getByRole("button", { name: "Inspect Database health check 2" })).toContainText("Draft");
 
-  const selected: SwatchSample[] = [];
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(page, theme);
-    selected.push(await measureSwatch(page, mixed.locator("svg"), `bucket-selected-${theme}`));
-  }
-  for (const sample of selected) expectCompactEncoding(sample);
-  await recordProof(proof, "swatch-contrast-1440", { measured, selected });
-  await testInfo.attach("swatch-contrast.json", { body: JSON.stringify({ measured, selected }, null, 2), contentType: "application/json" });
   await topology.scrollIntoViewIfNeeded();
   await captureLayoutThemes(page, proof, "topology-selected-bucket-1440");
 
-  await setTheme(page, "light");
   await bucket.getByRole("button", { name: "Inspect Legacy replication 1" }).click();
-  const detail = page.getByRole("dialog", { name: "Legacy replication 1" });
+  const detail = page.getByRole("complementary", { name: "Legacy replication 1" });
   await expect(detail.getByText("Disabled", { exact: true })).toBeVisible();
   await expect(detail.getByText("Blocked by group: Paused legacy")).toBeVisible();
   await detail.getByRole("button", { name: "Close" }).click();
@@ -196,99 +236,66 @@ test("graph, legend and drilldown use effective status and survive a real refetc
 
   // Real refetch: disable one active flow through the product action, which
   // invalidates the dataflow query the graph reads.
-  await page.getByRole("link", { name: "List", exact: true }).click();
+  await page.getByRole("link", { name: "Table", exact: true }).click();
   await expect(page).toHaveURL(/view=list/);
   await page.getByRole("table").getByRole("button", { name: "Actions for Database health check 1", exact: true }).click();
   await page.getByRole("menuitem", { name: "Disable", exact: true }).click();
-  await expect(page.getByRole("button", { name: /^Select row .*Inspect Database health check 1/ })).toContainText("Disabled");
+  await expect(page.getByRole("row").filter({ has: page.getByRole("button", { name: "Inspect Database health check 1", exact: true }) })).toContainText("Disabled");
 
-  await page.getByRole("link", { name: "Topology", exact: true }).click();
+  await page.getByRole("link", { name: "Diagram", exact: true }).click();
   await expect(topology).toBeVisible();
   await selectDatabase(page);
-  const afterRefetch = topology.getByRole("button", {
-    name: "Internal flow: db-primary-01 · 4 flows · Mixed statuses: Draft 1, Disabled 3",
-  });
+  const afterRefetch = topology.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows", exact: true });
   await expect(afterRefetch).toBeVisible();
-  await expect(mixed).toHaveCount(0);
-  await expect(legend).toContainText(/Active\s*10/);
-  await expect(legend).toContainText(/Draft\s*11/);
-  await expect(legend).toContainText(/Disabled\s*3/);
+  await expect(afterRefetch).toContainText("Mixed statuses");
+
+  await afterRefetch.click();
+  await expect(afterRefetch).toHaveAttribute("aria-pressed", "true");
+  const afterBucket = topology.getByRole("region", { name: "Flows", exact: true });
+  await expect(afterBucket.getByRole("button", { name: "Inspect Database health check 1" })).toContainText("Disabled");
+  await expect(afterBucket.getByRole("button", { name: "Inspect Legacy replication 1" })).toContainText("Disabled");
   await topology.scrollIntoViewIfNeeded();
   await captureLayoutThemes(page, proof, "topology-after-refetch-1440");
-
-  // The matrix cell counts the same flows with the same effective statuses.
-  await page.getByRole("link", { name: "Matrix", exact: true }).click();
-  const matrix = page.getByRole("region", { name: "Matrix", exact: true });
-  await expect(matrix).toBeVisible();
-  const filled = matrix.getByRole("button", { name: "Device → Device: 6 flows · Mixed statuses: Active 1, Draft 2, Disabled 3" });
-  await expect(filled).toBeVisible();
-  await expect(matrix.getByRole("button", { name: "Virtual machine → Device: 4 flows · Mixed statuses: Active 2, Draft 2" })).toBeVisible();
-  const shaded: SwatchSample[] = [];
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(page, theme);
-    shaded.push(await measureSwatch(page, filled.locator("svg"), `matrix-filled-${theme}`));
-  }
-  for (const sample of shaded) {
-    expectCompactEncoding(sample);
-    expect(sample.labelRatio, JSON.stringify(sample)).toBeGreaterThanOrEqual(4.5);
-  }
-  await recordProof(proof, "matrix-swatch-contrast-1440", shaded);
-  await testInfo.attach("matrix-swatch-contrast.json", { body: JSON.stringify(shaded, null, 2), contentType: "application/json" });
-  await captureLayoutThemes(page, proof, "matrix-after-refetch-1440");
-
-  await page.setViewportSize({ width: 390, height: 760 });
-  await expect(filled).toBeVisible();
-  await filled.scrollIntoViewIfNeeded();
-  await setTheme(page, "dark");
-  const compactMatrix = await measureSwatch(page, filled.locator("svg"), "matrix-filled-dark-390");
-  expectCompactEncoding(compactMatrix);
-  expect(compactMatrix.labelRatio, JSON.stringify(compactMatrix)).toBeGreaterThanOrEqual(4.5);
-  await recordProof(proof, "matrix-count-contrast-390", compactMatrix);
-  await captureLayoutThemes(page, proof, "matrix-count-390");
 });
 
 test("constrained viewport keeps status readable and the graph keyboard operable", async ({ appPage: page }, testInfo) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 390, height: 760 });
   const proof = process.env.PIP416_PROOF_DIR ?? testInfo.outputDir;
 
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
+  const topology = page.getByRole("region", { name: "Flow diagram", exact: true });
   await expect(topology).toBeVisible();
   await selectDatabase(page);
 
   // Narrow layout is a readable stack: no scaled SVG, but the same status data.
-  const canvas = topology.getByRole("region", { name: "Scrollable connection topology" });
+  const canvas = topology.getByRole("region", { name: "Object neighborhood" });
   await expect(canvas.locator("marker")).toHaveCount(0);
-  const mixed = topology.getByRole("button", {
-    name: "Internal flow: db-primary-01 · 4 flows · Mixed statuses: Active 1, Draft 1, Disabled 2",
-  });
-  await expect(mixed).toBeVisible();
-  await expect(mixed.locator("path")).toHaveAttribute("stroke-dasharray", "7 3 2 3");
-  await expect(topology.getByRole("button", { name: "app-node-02 → db-primary-01: 2 flows · Mixed statuses: Active 1, Draft 1" })).toBeVisible();
-
-  const measured: SwatchSample[] = [];
-  for (const theme of ["light", "dark"] as const) {
-    await setTheme(page, theme);
-    measured.push(await measureSwatch(page, mixed.locator("svg"), `narrow-bucket-${theme}`));
-  }
-  for (const sample of measured) expectCompactEncoding(sample);
-  await recordProof(proof, "narrow-swatch-contrast-390", measured);
-  await testInfo.attach("narrow-swatch-contrast.json", { body: JSON.stringify(measured, null, 2), contentType: "application/json" });
-  await setTheme(page, "light");
+  const internal = topology.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows", exact: true });
+  await expect(internal).toBeVisible();
+  await expect(internal).toContainText("Mixed statuses");
+  await expect(topology.getByRole("button", { name: "app-node-02 → db-primary-01: 2 flows", exact: true })).toBeVisible();
+  const bucket = topology.getByRole("region", { name: "Flows", exact: true });
+  const contrast = await measureStatusLabels(page, internal, bucket, false);
+  await expectLabelsUnclipped(topology, "diagram labels at 390");
 
   // Keyboard: the bucket opens from Enter, then the canvas keeps focus and its
-  // own zoom/reset keys work without a pointer.
-  await mixed.focus();
+  // own arrow keys pan the neighbourhood without a pointer.
+  await internal.focus();
   await page.keyboard.press("Enter");
-  const bucket = topology.getByRole("region", { name: "Flows", exact: true });
+  contrast.push(...await measureStatusLabels(page, internal, bucket, true));
+  expectContrast(contrast);
+  await expectLabelsUnclipped(topology, "selected diagram labels at 390");
+  await testInfo.attach("status-contrast-narrow-390.json", { body: JSON.stringify(contrast, null, 2), contentType: "application/json" });
   await expect(bucket.getByRole("button", { name: "Inspect Legacy replication 1" })).toContainText("Disabled");
   await expect(bucket.getByRole("button", { name: "Inspect Legacy replication 1" })).toContainText("5432");
   await captureLayoutThemes(page, proof, "topology-narrow-390");
 
   await canvas.focus();
   await expect(canvas).toBeFocused();
-  await page.keyboard.press("=");
-  await expect(topology.locator("output").first()).toHaveText("150%");
-  await page.keyboard.press("0");
-  await expect(topology.locator("output").first()).toHaveText("100%");
+  const before = await canvas.evaluate(element => element.scrollTop);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(() => canvas.evaluate(element => element.scrollTop)).toBeGreaterThan(before);
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(() => canvas.evaluate(element => element.scrollTop)).toBe(before);
 });

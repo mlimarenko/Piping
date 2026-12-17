@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -7,9 +7,6 @@ import {
   CheckCircle2,
   CircleAlert,
   Loader2,
-  Search,
-  ServerCog,
-  X,
 } from "lucide-react";
 
 import {
@@ -20,17 +17,12 @@ import type { ConnectionTarget } from "@/shared/api/types";
 import type { Uuid } from "@/shared/lib/ids";
 import { useApiMutation } from "@/shared/api/hooks";
 import { cn } from "@/shared/lib/utils";
+import { ToggleMark } from "@/shared/ui-shared/TogglePill";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
 import { Input } from "@/shared/ui-primitives/input";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import FormField from "@/shared/ui-shared/FormField";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import EntityRef from "@/shared/ui-shared/EntityRef";
 import {
   bulkAssignRecord,
@@ -46,6 +38,7 @@ const VISIBLE_TARGET_LIMIT = 100;
 interface AssignToTargetsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: (event: Event) => void;
   recordId: string;
 }
 
@@ -63,12 +56,14 @@ function targetSubtitle(target: ConnectionTarget): string {
 export default function AssignToTargetsDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   recordId,
 }: AssignToTargetsDialogProps) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [selectedIds, setSelectedIds] = useState<Uuid[]>([]);
   const [search, setSearch] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
   const [weight, setWeight] = useState(0);
   const [result, setResult] = useState<BulkAssignRecordResponse | null>(null);
 
@@ -188,10 +183,9 @@ export default function AssignToTargetsDialog({
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-[960px]">
+      <DialogContent onCloseAutoFocus={onCloseAutoFocus} className="max-h-[90dvh] overflow-y-auto sm:max-w-[960px]">
         <DialogHeader>
-          <DialogTitle className="flex items-center gap-2 text-xl">
-            <ServerCog className="h-4 w-4 text-primary" aria-hidden />
+          <DialogTitle>
             {t("connectionConfig.bulkAssign.title")}
           </DialogTitle>
           <DialogDescription className="text-xs">
@@ -202,34 +196,18 @@ export default function AssignToTargetsDialog({
         <fieldset disabled={mutation.isPending} inert={mutation.isPending} className="flex min-w-0 flex-col gap-4" aria-busy={mutation.isPending}>
           <div className="flex flex-wrap items-end gap-4">
             <FormField
-              className="min-w-0 flex-1"
+              className="min-w-0 flex-[1_1_12rem]"
               label={t("connectionConfig.bulkAssign.targets")}
               htmlFor="bulk-target-search"
             >
-              <div className="relative">
-                <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  id="bulk-target-search"
-                  aria-label={t("connectionConfig.bulkAssign.search")}
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder={t("connectionConfig.bulkAssign.search")}
-                  className="h-9 pl-8 text-sm"
-                />
-                {search ? (
-                  <button
-                    type="button"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                    aria-label={t("connectionConfig.bulkAssign.clearSearch")}
-                    onClick={() => setSearch("")}
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                ) : null}
-              </div>
+              <SearchInput ref={searchInput} id="bulk-target-search"
+                value={search} onValueChange={setSearch}
+                placeholder={t("connectionConfig.bulkAssign.search")}
+                clearLabel={t("connectionConfig.bulkAssign.clearSearch")}
+                containerClassName="sm:w-full" />
             </FormField>
             <FormField
-              className="w-24"
+              className="w-24 max-w-full"
               label={t("connectionConfig.assignments.weight")}
               htmlFor="bulk-assignment-weight"
             >
@@ -247,7 +225,7 @@ export default function AssignToTargetsDialog({
             </FormField>
           </div>
 
-          <div className="flex items-center justify-between text-xs text-muted-foreground">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
             <span>{t("connectionConfig.bulkAssign.selected", { count: selectedIds.length })}</span>
             {selectedIds.length > 0 ? (
               <Button
@@ -258,6 +236,7 @@ export default function AssignToTargetsDialog({
                 onClick={() => {
                   setSelectedIds([]);
                   setResult(null);
+                  searchInput.current?.focus();
                 }}
               >
                 {t("connectionConfig.bulkAssign.clearAll")}
@@ -272,9 +251,15 @@ export default function AssignToTargetsDialog({
                 {t("loading")}
               </div>
             ) : loadError ? (
-              <p className="px-3 py-8 text-center text-xs text-destructive">
-                {t("connectionConfig.bulkAssign.loadFailed")}
-              </p>
+              <div className="space-y-2 px-3 py-4 text-center">
+                <p role="alert" className="text-sm text-destructive">{t("connectionConfig.bulkAssign.loadFailed")}</p>
+                <Button type="button" size="sm" variant="outline" onClick={() => {
+                  searchInput.current?.focus();
+                  for (const query of [targetsQuery, recordsQuery, assignmentsQuery]) {
+                    if (query.isError) void query.refetch();
+                  }
+                }}>{t("retry")}</Button>
+              </div>
             ) : filteredTargets.length === 0 ? (
               <p className="px-3 py-8 text-center text-xs text-muted-foreground">
                 {t("connectionConfig.bulkAssign.noTargets")}
@@ -283,6 +268,7 @@ export default function AssignToTargetsDialog({
               filteredTargets.map((target) => {
                 const isSelected = selectedIdSet.has(target.id);
                 const competitionCount = competingByTarget.get(target.id)?.length ?? 0;
+                const subtitle = targetSubtitle(target);
                 return (
                   <button
                     key={target.id}
@@ -290,27 +276,16 @@ export default function AssignToTargetsDialog({
                     aria-pressed={isSelected}
                     onClick={() => toggleTarget(target.id)}
                     className={cn(
-                      "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors",
+                      "flex min-h-11 w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors",
                       isSelected ? "bg-primary/10" : "hover:bg-accent",
                     )}
                   >
-                    <span
-                      className={cn(
-                        "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border",
-                        isSelected
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "border-input/30",
-                      )}
-                    >
-                      {isSelected ? <Check className="h-2.5 w-2.5" /> : null}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-xs font-medium text-foreground">
+                    <ToggleMark active={isSelected} />
+                    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                      <span className="block text-xs font-medium text-foreground">
                         {target.name}
                       </span>
-                      <span className="block truncate text-xs text-muted-foreground">
-                        {targetSubtitle(target) || "—"}
-                      </span>
+                      {subtitle && <span className="block text-xs text-muted-foreground">{subtitle}</span>}
                     </span>
                     {competitionCount > 0 ? (
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-status-warning" aria-hidden />
@@ -407,11 +382,7 @@ export default function AssignToTargetsDialog({
               disabled={!canSubmit}
               onClick={() => mutation.mutate()}
             >
-              {mutation.isPending ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-              ) : (
-                <ServerCog className="h-3.5 w-3.5" aria-hidden />
-              )}
+              {mutation.isPending && <Loader2 className="size-4 animate-spin" aria-hidden />}
               {t("connectionConfig.bulkAssign.submit", { count: selectedIds.length })}
             </Button>
           ) : null}

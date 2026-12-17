@@ -8,7 +8,7 @@ import StatusBar from "./StatusBar";
 import { useIsMobile } from "@/shared/hooks/use-mobile";
 import { me } from "@/features/auth/api";
 import { PermissionsProvider } from "@/shared/auth/permissions";
-import { AlertCircle, Loader2 } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { ApiError } from "@/shared/api/client";
 import { Button } from "@/shared/ui-primitives/button";
 import { useLanguagePreference } from "@/shared/i18n/useLanguagePreference";
@@ -23,6 +23,7 @@ import ConnectionsWorkspaceOutlet from "@/features/connections/ConnectionsWorksp
 import { PageChromeProvider } from "@/shared/ui-shared/pageChromeContext";
 import PageLayout from "@/shared/ui-shared/PageLayout";
 import PageState, { PageRenderError } from "@/shared/ui-shared/PageState";
+import StandalonePage from "@/shared/ui-shared/StandalonePage";
 import TelemetryConsentBanner from "./TelemetryConsentBanner";
 
 function LanguagePreferenceSync({ userId }: { userId: string }) {
@@ -60,22 +61,22 @@ const AppShell = () => {
 
   if (authQuery.isPending) {
     return (
-      <div className="flex min-h-[var(--app-vh)] items-center justify-center">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
+      <StandalonePage><PageState kind="loading" /></StandalonePage>
     );
   }
 
   if (!authQuery.data) {
     if (authQuery.isError && !(authQuery.error instanceof ApiError && authQuery.error.status === 401)) {
       return (
-        <main className="flex min-h-[var(--app-vh)] items-center justify-center p-4">
-          <div role="alert" className="flex max-w-sm flex-col items-center gap-4 text-center">
-            <AlertCircle className="size-8 text-destructive" aria-hidden="true" />
-            <h1 className="text-lg font-semibold">{t("dataTable.errorTitle")}</h1>
-            <Button onClick={() => { void authQuery.refetch(); }} disabled={authQuery.isFetching}>{t("retry")}</Button>
+        <StandalonePage aria-labelledby="app-startup-error">
+          <div role="alert">
+            <h1 id="app-startup-error" className="flex items-start gap-2 text-2xl font-semibold leading-8">
+              <AlertCircle className="mt-1.5 size-5 shrink-0 text-destructive" aria-hidden="true" />
+              {t("dataTable.errorTitle")}
+            </h1>
           </div>
-        </main>
+          <Button className="self-start" onClick={() => { void authQuery.refetch(); }} loading={authQuery.isFetching}>{t("retry")}</Button>
+        </StandalonePage>
       );
     }
     // Confirmed unauthenticated state is redirected by SessionRecovery.
@@ -107,12 +108,13 @@ const AppShell = () => {
               </Sheet>
             )}
 
-            <div className="flex flex-1 flex-col min-w-0 min-h-0">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto">
               <TopBar
                 onToggleMobileSidebar={() => setMobileSidebarOpen(!mobileSidebarOpen)}
                 showMobileToggle={isMobile}
+                mobileSidebarOpen={mobileSidebarOpen}
               />
-              <main id="main-content" tabIndex={-1} className="relative min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden outline-none">
+              <main id="main-content" tabIndex={-1} className="relative min-h-[min(60%,384px)] min-w-0 flex-1 overflow-y-auto overflow-x-hidden has-[[data-slot=section-link-badge]]:[scrollbar-gutter:stable] outline-none">
                 <ConnectionsWorkspaceOutlet />
                 {/*
                   The page gets its own boundary INSIDE the shell. The only

@@ -69,7 +69,7 @@ const jsonDiagnostics = linter((view) => {
   ];
 });
 
-export function resolveEditorLanguage(
+function resolveEditorLanguage(
   language?: CodeEditorLanguage,
   fileName?: string,
 ): CodeEditorLanguage {
@@ -123,6 +123,7 @@ function buildExtensions(
   language: Compartment,
   editable: Compartment,
   height: Compartment,
+  accessibility: Compartment,
 ): Extension[] {
   return [
     lineNumbers(),
@@ -133,6 +134,7 @@ function buildExtensions(
     syntaxHighlighting(editorHighlightStyle),
     Prec.high(editorTheme),
     height.of([]),
+    accessibility.of([]),
     EditorView.lineWrapping,
     editable.of([]),
     search(),
@@ -159,6 +161,7 @@ function CodeEditorInner({
   onSave,
   "aria-label": ariaLabel,
   "aria-invalid": ariaInvalid,
+  "aria-describedby": ariaDescribedBy,
   focusTarget,
 }: CodeEditorProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -171,6 +174,7 @@ function CodeEditorInner({
   const languageRef = useRef(new Compartment());
   const editableRef = useRef(new Compartment());
   const heightRef = useRef(new Compartment());
+  const accessibilityRef = useRef(new Compartment());
   // Read `value` through a ref inside the creation effect below, so the effect
   // depends only on the structural props it must rebuild for.
   const valueRef = useRef(value);
@@ -193,7 +197,7 @@ function CodeEditorInner({
           if (!onSaveRef.current) return false;
           onSaveRef.current();
           return true;
-        }, languageRef.current, editableRef.current, heightRef.current),
+        }, languageRef.current, editableRef.current, heightRef.current, accessibilityRef.current),
       }),
     });
     viewRef.current = view;
@@ -217,7 +221,7 @@ function CodeEditorInner({
           if (!onSaveRef.current) return false;
           onSaveRef.current();
           return true;
-        }, languageRef.current, editableRef.current, heightRef.current),
+        }, languageRef.current, editableRef.current, heightRef.current, accessibilityRef.current),
       }));
       activeIdRef.current = documentId;
     }
@@ -233,8 +237,13 @@ function CodeEditorInner({
       languageRef.current.reconfigure(languageExtension(resolvedLanguage)),
       editableRef.current.reconfigure([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
       heightRef.current.reconfigure(EditorView.theme({ "&": { minHeight, height: height ?? "auto" } })),
+      accessibilityRef.current.reconfigure(EditorView.contentAttributes.of({
+        ...(ariaLabel && { "aria-label": ariaLabel }),
+        ...(ariaDescribedBy && { "aria-describedby": ariaDescribedBy }),
+        ...(ariaInvalid !== undefined && { "aria-invalid": ariaInvalid ? "true" : "false" }),
+      })),
     ] });
-  }, [value, documentId, language, fileName, readOnly, minHeight, height]);
+  }, [value, documentId, language, fileName, readOnly, minHeight, height, ariaLabel, ariaDescribedBy, ariaInvalid]);
 
   useEffect(() => {
     const view = viewRef.current;
@@ -253,9 +262,7 @@ function CodeEditorInner({
   return (
     <div
       ref={hostRef}
-      aria-label={ariaLabel}
-      aria-invalid={ariaInvalid}
-      className="overflow-hidden rounded-md border border-border bg-background"
+      className="overflow-hidden rounded-md border border-border bg-background focus-within:border-ring"
       style={{ height }}
     />
   );

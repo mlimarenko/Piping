@@ -10,6 +10,7 @@ import DataflowEditorPage from "./DataflowEditorPage";
 const api = vi.hoisted(() => ({
   getDataflow: vi.fn(), createDataflow: vi.fn(), updateDataflow: vi.fn(), resolveDataflowEndpoint: vi.fn(),
   listApplications: vi.fn(), listDataflowGroups: vi.fn(), listAddressGroups: vi.fn(), listAllResources: vi.fn(),
+  listContentTypes: vi.fn(), listCustomFields: vi.fn(), listChoiceSets: vi.fn(),
 }));
 vi.mock("./dataflows-api", async original => ({
   ...(await original()),
@@ -21,6 +22,9 @@ vi.mock("./dataflowCatalog-api", async original => ({
   listApplications: api.listApplications, listDataflowGroups: api.listDataflowGroups, listAddressGroups: api.listAddressGroups,
 }));
 vi.mock("./api", () => ({ listAllResources: api.listAllResources }));
+vi.mock("./custom-fields-api", async original => ({
+  ...(await original()), listContentTypes: api.listContentTypes, listCustomFields: api.listCustomFields, listChoiceSets: api.listChoiceSets,
+}));
 
 const device = (object_id: string, label: string) => ({ object_type: "dcim.device", object_id, address_mode: "default", ipaddresses: [], label });
 const baseFlow = (overrides: Record<string, unknown> = {}) => ({
@@ -31,10 +35,11 @@ const baseFlow = (overrides: Record<string, unknown> = {}) => ({
   ...overrides,
 });
 
-function mount(path = "/inventory/dataflows/flow-1/edit", writable = true) {
+function mount(path = "/inventory/dataflows/flow-1/edit", writable = true, readable = true) {
   return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-    <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: `test:writable:${String(writable)}`, isAdmin: false, can: action => action === "READ" || writable, canAny: () => writable, hasRole: () => false }}>
+    <PermissionsContext.Provider value={{ roles: [], userId: null, scopeKey: `test:writable:${String(writable)}:${String(readable)}`, isAdmin: false, can: action => (action === "READ" ? readable : writable), canAny: () => writable, hasRole: () => false }}>
       <MemoryRouter initialEntries={[path]}><Routes>
+        <Route path="/" element={<div data-testid="home-route">Home</div>} />
         <Route path="/inventory/dataflows/:id/edit" element={<DataflowEditorPage />} />
         <Route path="/inventory/dataflows/new" element={<DataflowEditorPage />} />
         <Route path="/inventory/dataflows" element={<div>dataflow-list</div>} />
@@ -77,6 +82,9 @@ describe("DataflowEditorPage state ownership", () => {
     api.listApplications.mockResolvedValue([{ id: "app-1", name: "Billing" }, { id: "app-2", name: "Search" }]);
     api.listDataflowGroups.mockResolvedValue([{ id: "grp-1", name: "Edge" }, { id: "grp-2", name: "Core" }]);
     api.listAddressGroups.mockResolvedValue([]);
+    api.listContentTypes.mockResolvedValue([]);
+    api.listCustomFields.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
+    api.listChoiceSets.mockResolvedValue({ items: [], total: 0, limit: 100, offset: 0 });
     api.createDataflow.mockResolvedValue({});
     api.updateDataflow.mockResolvedValue({});
   });
@@ -109,12 +117,40 @@ describe("DataflowEditorPage state ownership", () => {
     expect(await screen.findByText("dataflow-list")).toBeInTheDocument();
   });
 
+  it("creates without requesting custom-field definitions when READ is absent", async () => {
+    mount("/inventory/dataflows/new", true, false);
+    await choose("Source 1 type", "Internet / any IP");
+    await choose("Destination 1 type", "All Piping hosts");
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    await vi.waitFor(() => expect(api.createDataflow).toHaveBeenCalledOnce());
+    expect(api.listContentTypes).not.toHaveBeenCalled();
+    expect(api.listCustomFields).not.toHaveBeenCalled();
+    expect(api.listAllResources).not.toHaveBeenCalled();
+    expect(api.listApplications).not.toHaveBeenCalled();
+    expect(api.listDataflowGroups).not.toHaveBeenCalled();
+    expect(await screen.findByTestId("home-route")).toBeVisible();
+    expect(api.createDataflow.mock.calls[0]![0]).not.toHaveProperty("custom_field_data");
+  });
+
   it("creates with endpoint arrays and blocks an invalid side", async () => {
     mount("/inventory/dataflows/new");
+    const source = screen.getByRole("combobox", { name: "Source 1" });
+    const destination = screen.getByRole("combobox", { name: "Destination 1" });
+    await waitFor(() => expect(source).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(await screen.findAllByText("Select both a source and a destination.")).toHaveLength(2);
+    expect(source).toHaveFocus();
+    expect(source).toBeInvalid();
+    expect(source).toHaveAccessibleDescription("Select an object from the list.");
+    expect(destination).toBeInvalid();
     expect(api.createDataflow).not.toHaveBeenCalled();
     await chooseEntity("Source 1", "Web host");
+    const selected = screen.getByRole("combobox", { name: "Source 1" });
+    expect(selected).toBeValid();
+    expect(selected).toHaveFocus();
+    expect(destination).not.toHaveFocus();
+    fireEvent.submit(selected.closest("form")!);
+    expect(destination).toHaveFocus();
+    expect(api.createDataflow).not.toHaveBeenCalled();
     await chooseEntity("Destination 1", "Database host");
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
     await vi.waitFor(() => expect(api.createDataflow).toHaveBeenCalledOnce());
@@ -141,13 +177,14 @@ describe("DataflowEditorPage state ownership", () => {
   it("keeps a fresh form neutral and shows the empty-side error only after save", async () => {
     mount("/inventory/dataflows/new");
     expect(screen.queryByText("Add at least one object.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Select both a source and a destination.")).not.toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Source 1" })).toBeValid();
     await chooseEntity("Source 1", "Web host");
     await chooseEntity("Destination 1", "Database host");
     fireEvent.click(screen.getByRole("button", { name: "Remove object Source 1" }));
     expect(screen.queryByText("Add at least one object.")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
     expect(screen.getByText("Add at least one object.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add source" })).toHaveFocus();
     expect(api.createDataflow).not.toHaveBeenCalled();
   });
 
@@ -178,9 +215,13 @@ describe("DataflowEditorPage state ownership", () => {
     await choose("ICMP types mode", "Selected ICMP types");
     fireEvent.change(screen.getByRole("textbox", { name: "ICMP types" }), { target: { value: "256" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Enter unique ICMP types from 0 to 255.");
+    const types = screen.getByRole("textbox", { name: "ICMP types" });
+    expect(types).toHaveFocus();
+    expect(types).toHaveAccessibleDescription("Enter ICMP types from 0 to 255, separated by commas.");
     expect(api.updateDataflow).not.toHaveBeenCalled();
-    fireEvent.change(screen.getByRole("textbox", { name: "ICMP types" }), { target: { value: "8, 0, 8" } });
+    fireEvent.change(types, { target: { value: "8, 0, 8" } });
+    expect(types).toBeValid();
+    expect(types).toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await vi.waitFor(() => expect(api.updateDataflow).toHaveBeenCalledOnce());
     expect(api.updateDataflow.mock.calls[0]![1]).toMatchObject({
@@ -197,7 +238,7 @@ describe("DataflowEditorPage state ownership", () => {
     mount("/inventory/dataflows/new?clone=flow-1");
     expect(await screen.findByRole("textbox", { name: "Name (optional)" })).toHaveValue("Recovered flow (copy)");
     expect(screen.getByRole("combobox", { name: "Status" })).toHaveTextContent("Draft");
-    expect(screen.getByRole("button", { name: "Create" })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("group", { name: /^Custom fields$/i })).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
     await vi.waitFor(() => expect(api.createDataflow).toHaveBeenCalledOnce());
     expect(api.updateDataflow).not.toHaveBeenCalled();
@@ -232,7 +273,7 @@ describe("DataflowEditorPage state ownership", () => {
     fireEvent.click(screen.getByRole("button", { name: /Continue editing/i }));
     expect(screen.getByRole("textbox", { name: "Name (optional)" })).toHaveValue("Unsaved");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(await screen.findByRole("button", { name: /^Discard/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Leave without saving" }));
     expect(await screen.findByText("dataflow-list")).toBeInTheDocument();
   });
 
@@ -241,6 +282,7 @@ describe("DataflowEditorPage state ownership", () => {
     api.updateDataflow.mockRejectedValueOnce(new Error("private backend detail"));
     mount();
     await screen.findByRole("textbox", { name: "Name (optional)" });
+    await waitFor(() => expect(screen.queryByRole("group", { name: /^Custom fields$/i })).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/Could not save the dataflow/);
     expect(screen.queryByText("private backend detail")).not.toBeInTheDocument();

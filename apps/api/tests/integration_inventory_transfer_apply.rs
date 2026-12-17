@@ -23,34 +23,6 @@ use sqlx::{PgPool, migrate::Migrator};
 use uuid::Uuid;
 
 use child_database::ChildDatabase;
-use piping_backend::contexts::sync::domain::inventory_export::{
-    CaptureOutcome, EdgeCoverage, SourceAttestationIdentity,
-};
-use piping_backend::contexts::sync::domain::inventory_preflight::{
-    AssessmentOutcome, ExpectedSnapshotAuthority, FindingCode, ImportCapability, PreflightProfile,
-    PreflightReport, Severity, catalog_digest, tool_digest,
-};
-use piping_backend::contexts::sync::domain::inventory_sync::{
-    CommitPull, InventoryCommitAuthorisation, LocalInventoryTarget, TypedInventoryBatch,
-    TypedInventoryRow,
-};
-use piping_backend::contexts::sync::domain::inventory_target_schema::{
-    Absent, FieldKind, InventoryEntity,
-};
-use piping_backend::contexts::sync::domain::inventory_transfer::{
-    PinnedTransferDescriptor, RetainAbsencePolicy, TRANSFER_FORMAT_VERSION, TransferApproval,
-    TransferDescriptor, TransferOperator, TransferReceipt, TransferRunState, TransferScope,
-};
-use piping_backend::contexts::sync::domain::sync_job::{SyncJob, SyncStatus};
-use piping_backend::contexts::sync::domain::{
-    ConflictMode, EntityMapping, FieldMapping, MappingConfigDocument, MappingConfigurationStatus,
-    MappingDirection, MappingRef, MappingTarget, Provider, ProviderType, SourceEntity,
-    SourceIdentity, SourceRecord, SourceSnapshot,
-};
-use piping_backend::contexts::sync::infrastructure::persistence::local_inventory_target::{
-    LocalInventoryBatch, LocalInventoryCatalog, assess_preparation,
-};
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use piping_inventory_domain::access_control::application::{
     CreateUserApiTokenInput, UserApiTokenService, user_api_token_scope_catalog_pairs,
 };
@@ -63,6 +35,32 @@ use piping_inventory_domain::access_control::infrastructure::persistence::{
 };
 use piping_inventory_domain::config::ApiTokenConfig;
 use piping_inventory_domain::errors::AppError;
+use piping_sync::domain::inventory_export::{
+    CaptureOutcome, EdgeCoverage, SourceAttestationIdentity,
+};
+use piping_sync::domain::inventory_preflight::{
+    AssessmentOutcome, ExpectedSnapshotAuthority, FindingCode, ImportCapability, PreflightProfile,
+    PreflightReport, Severity, catalog_digest, tool_digest,
+};
+use piping_sync::domain::inventory_sync::{
+    CommitPull, InventoryCommitAuthorisation, LocalInventoryTarget, TypedInventoryBatch,
+    TypedInventoryRow,
+};
+use piping_sync::domain::inventory_target_schema::{Absent, FieldKind, InventoryEntity};
+use piping_sync::domain::inventory_transfer::{
+    PinnedTransferDescriptor, RetainAbsencePolicy, TRANSFER_FORMAT_VERSION, TransferApproval,
+    TransferDescriptor, TransferOperator, TransferReceipt, TransferRunState, TransferScope,
+};
+use piping_sync::domain::sync_job::{SyncJob, SyncStatus};
+use piping_sync::domain::{
+    ConflictMode, EntityMapping, FieldMapping, MappingConfigDocument, MappingConfigurationStatus,
+    MappingDirection, MappingRef, MappingTarget, Provider, ProviderType, SourceEntity,
+    SourceIdentity, SourceRecord, SourceSnapshot,
+};
+use piping_sync::infrastructure::persistence::local_inventory_target::{
+    LocalInventoryBatch, LocalInventoryCatalog, assess_preparation,
+};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -3553,5 +3551,232 @@ async fn operator_cli_roundtrip_populated_snapshot_under_policy_decisions() -> T
             cleanup?;
             std::panic::resume_unwind(panic)
         }
+    }
+}
+
+mod reference_access {
+    use chrono::Utc;
+    use futures_util::future::BoxFuture;
+    use piping_inventory_domain::access_control::application::UserApiTokenService;
+    use piping_inventory_domain::access_control::infrastructure::persistence::{
+        SqlxUserApiTokenRepository, SqlxUserRepository,
+    };
+    use piping_inventory_domain::config::ApiTokenConfig;
+    use piping_inventory_domain::errors::AppError;
+    use piping_inventory_domain::shared::request_context::{RequestAuth, RequestContext};
+    use piping_sync::application::lock::LivenessFence;
+    use piping_sync::application::{
+        CommitPrincipal, PrincipalAuthority, PrincipalCommitAuthorisation,
+    };
+    use piping_sync::domain::{InventoryCommitAuthorisation, TransferScope};
+    use sqlx::PgPool;
+    use std::sync::Arc;
+    use uuid::Uuid;
+    /// Liveness evidence only: the lease holds or it does not.
+    struct TestFence;
+
+    impl LivenessFence for TestFence {
+        fn ensure_live(&self) -> BoxFuture<'_, Result<(), AppError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// The deferred boundary's view of an operator: the identity to re-resolve,
+    /// never the token value.
+    fn operator_principal(user_id: Uuid, token_id: Uuid) -> CommitPrincipal {
+        let mut request = RequestContext::new(
+            Some(user_id),
+            "api_token".to_string(),
+            None,
+            Uuid::now_v7().to_string(),
+            RequestAuth::default(),
+        );
+        request.api_token_id = Some(token_id.to_string());
+        CommitPrincipal::from(request)
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable pwa81_transfer_ database"]
+    async fn reference_access_checks_persisted_attributes_and_fresh_token()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
+        use piping_inventory_domain::access_control::domain::{
+            Action, ResourceType, UserApiTokenScope,
+        };
+        use piping_inventory_domain::access_control::infrastructure::persistence::{
+            SqlxPolicyRepository, SqlxRoleRepository,
+        };
+        use piping_inventory_domain::inventory::application::mutation_context::{
+            InternalMutationOrigin, InventoryMutationContext,
+        };
+        use piping_inventory_domain::inventory::infrastructure::persistence::repositories::write_transaction;
+
+        use piping_backend::contexts::playbooks::infrastructure::persistence::SqlxPlaybookRepository;
+        use piping_sync::application::PolicyPrincipalAuthority;
+
+        let url = std::env::var("PWA81_TRANSFER_TEST_DATABASE_URL")?;
+        let pool = PgPool::connect(&url).await?;
+        let database: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
+            .await?;
+        assert!(
+            database
+                .strip_prefix("pwa81_transfer_")
+                .is_some_and(|suffix| {
+                    suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }),
+            "disposable database required"
+        );
+        sqlx::migrate!("./migrations").run(&pool).await?;
+
+        let user = Uuid::now_v7();
+        let template = Uuid::now_v7();
+        let other_template = Uuid::now_v7();
+        let manufacturer = Uuid::now_v7();
+        let device_type = Uuid::now_v7();
+        let name = format!("pwa81-{user}");
+        sqlx::query("INSERT INTO identity_user (id, username, email, status, auth_source) VALUES ($1,$2,$3,'active','local')")
+            .bind(user).bind(&name).bind(format!("{name}@example.test")).execute(&pool).await?;
+        sqlx::query("INSERT INTO license_seat_assignment (user_id) VALUES ($1)")
+            .bind(user)
+            .execute(&pool)
+            .await?;
+        let mut tx = pool.begin().await?;
+        InventoryMutationContext::internal(InternalMutationOrigin::RestoreRun(Uuid::now_v7()))?
+            .scope(write_transaction::initialize(&mut tx))
+            .await?;
+        sqlx::query("INSERT INTO dcim_manufacturer(id,name,slug,description,comments,custom_field_data) VALUES ($1,$2,$2,'','','{}')")
+            .bind(manufacturer).bind(&name).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO dcim_devicetype(id,model,slug,part_number,u_height,is_full_depth,front_image,rear_image,comments,manufacturer_id,description,console_port_template_count,console_server_port_template_count,power_port_template_count,power_outlet_template_count,interface_template_count,front_port_template_count,rear_port_template_count,device_bay_template_count,module_bay_template_count,inventory_item_template_count,exclude_from_utilization,device_count,custom_field_data) VALUES ($1,$2,$2,'',1,true,'','','',$3,'',0,0,0,0,0,0,0,0,0,0,false,0,'{}')")
+            .bind(device_type).bind(&name).bind(manufacturer).execute(&mut *tx).await?;
+        for (id, template_name) in [
+            (template, name.clone()),
+            (other_template, format!("{name}-other")),
+        ] {
+            sqlx::query("INSERT INTO dcim_consoleporttemplate(id,name,label,description,device_type_id) VALUES ($1,$2,'','',$3)")
+                .bind(id).bind(template_name).bind(device_type).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        let subjects = serde_json::json!([format!("user:{user}")]);
+        sqlx::query("INSERT INTO rbac_policy(id,name,effect,actions,resource_types,subjects,resources,enabled) VALUES ($1,$2,'allow',$3,$4,$5,$6,true)")
+            .bind(Uuid::now_v7()).bind(format!("{name}-allow"))
+            .bind(serde_json::json!([Action::Read, Action::Update]))
+            .bind(serde_json::json!([ResourceType::Inventory]))
+            .bind(&subjects).bind(serde_json::json!(["inventory:*"]))
+            .execute(&pool).await?;
+        sqlx::query("INSERT INTO rbac_policy(id,name,effect,actions,resource_types,constraints,subjects,resources,enabled) VALUES ($1,$2,'deny',$3,$4,$5,$6,$7,true)")
+            .bind(Uuid::now_v7()).bind(format!("{name}-deny"))
+            .bind(serde_json::json!([Action::Read]))
+            .bind(serde_json::json!([ResourceType::Inventory]))
+            .bind(serde_json::json!({"attributes":{"object_type":"dcim.consoleporttemplate", "device_type_id":device_type}}))
+            .bind(&subjects).bind(serde_json::json!([format!("inventory:{template}")]))
+            .execute(&pool).await?;
+        // One composition root for admission and for the writer's commit
+        // fence, exactly as the CLI builds it.
+        let users = Arc::new(SqlxUserRepository::new(pool.clone()));
+        let authority: Arc<dyn PrincipalAuthority> = Arc::new(PolicyPrincipalAuthority::new(
+            users.clone(),
+            SqlxRoleRepository::new(pool.clone()),
+            SqlxPolicyRepository::new(pool.clone()),
+            Arc::new(UserApiTokenService::new(
+                Arc::new(SqlxUserApiTokenRepository::new(pool.clone())),
+                users,
+                ApiTokenConfig::default(),
+                None,
+            )),
+            Arc::new(SqlxPlaybookRepository::new(pool.clone())),
+        ));
+        let service = UserApiTokenService::new(
+            Arc::new(SqlxUserApiTokenRepository::new(pool.clone())),
+            Arc::new(SqlxUserRepository::new(pool.clone())),
+            ApiTokenConfig::default(),
+            None,
+        );
+        let create = || CreateUserApiTokenInput {
+            name: "reference-test".into(),
+            scopes: [Action::Read, Action::Update]
+                .into_iter()
+                .map(|action| UserApiTokenScope {
+                    action,
+                    resource_type: ResourceType::Inventory,
+                    resource_pattern: "*".into(),
+                })
+                .collect(),
+            expires_in_seconds: None,
+        };
+        let token = service.create_for_user(user, create(), Utc::now()).await?;
+        let scope = TransferScope {
+            creates: false,
+            updates: false,
+            owner_assignments: false,
+            custom_fields: false,
+            object_references: true,
+            secret_intents: false,
+        };
+        let auth = PrincipalCommitAuthorisation::for_scope(
+            Arc::new(TestFence),
+            authority.clone(),
+            operator_principal(user, token.token.id),
+            scope,
+        );
+        let attributes: serde_json::Value =
+            sqlx::query_scalar("SELECT to_jsonb(s) || jsonb_build_object('object_type', 'dcim.consoleporttemplate') FROM dcim_consoleporttemplate s WHERE id=$1")
+                .bind(template)
+                .fetch_one(&pool)
+                .await?;
+        let other_attributes: serde_json::Value =
+            sqlx::query_scalar("SELECT to_jsonb(s) || jsonb_build_object('object_type', 'dcim.consoleporttemplate') FROM dcim_consoleporttemplate s WHERE id=$1")
+                .bind(other_template)
+                .fetch_one(&pool)
+                .await?;
+        assert!(auth.ensure_owned().await.is_ok());
+        assert!(
+            auth.ensure_reference_access(template, attributes.clone())
+                .await
+                .is_err()
+        );
+        assert!(
+            auth.ensure_reference_access(other_template, other_attributes.clone())
+                .await
+                .is_ok()
+        );
+        assert!(
+            auth.ensure_reference_access(template, serde_json::Value::Null)
+                .await
+                .is_err()
+        );
+        service
+            .revoke_for_user(user, token.token.id, Utc::now())
+            .await?;
+        assert!(
+            auth.ensure_reference_access(other_template, other_attributes.clone())
+                .await
+                .is_err()
+        );
+
+        let expiring = service.create_for_user(user, create(), Utc::now()).await?;
+        let auth = PrincipalCommitAuthorisation::for_scope(
+            Arc::new(TestFence),
+            authority,
+            operator_principal(user, expiring.token.id),
+            scope,
+        );
+        assert!(
+            auth.ensure_reference_access(other_template, other_attributes.clone())
+                .await
+                .is_ok()
+        );
+        sqlx::query("UPDATE auth_user_api_token SET expires_at = $1 WHERE id = $2")
+            .bind(Utc::now() - chrono::TimeDelta::seconds(1))
+            .bind(expiring.token.id)
+            .execute(&pool)
+            .await?;
+        assert!(
+            auth.ensure_reference_access(other_template, other_attributes)
+                .await
+                .is_err()
+        );
+        pool.close().await;
+        Ok(())
     }
 }

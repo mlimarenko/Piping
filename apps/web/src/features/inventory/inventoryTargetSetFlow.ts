@@ -1,11 +1,8 @@
 import { z } from "zod";
+import { tableSnapshotSchema } from "@/shared/ui-shared/tableState";
 
-const snapshotSchema = z.object({
+const snapshotSchema = tableSnapshotSchema.extend({
   entity: z.enum(["Devices", "Virtual Machines"]),
-  search: z.string(),
-  columnFilters: z.record(z.string(), z.array(z.string())),
-  page: z.number().int().nonnegative(),
-  sort: z.object({ key: z.string(), dir: z.enum(["asc", "desc"]) }).nullable(),
 });
 export type InventoryTargetSetSnapshot = z.infer<typeof snapshotSchema>;
 

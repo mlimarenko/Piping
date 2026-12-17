@@ -546,6 +546,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/admin/playbook-runners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List registered outbound runners for administration.
+         * @description Reads the same control rows the dispatch path authenticates and uses its
+         *     freshness window, so `online` means the runner can be offered work now. The
+         *     read needs settings read authority; issuing or rotating a verifier
+         *     separately needs settings update and secret authority.
+         */
+        get: operations["list_outbound_runners"];
+        put?: never;
+        /** Register one addressed runner and return its verifier-free command. */
+        post: operations["grant_outbound_runner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/playbook-runners/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Retire the runner: advance the generation, clear both verifiers and drop
+         *     site scope, so the tombstone blocks no ordinary site deletion.
+         */
+        post: operations["revoke_outbound_runner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/playbook-runners/{id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Advance the generation, burn the next grant verifier and drop the holder. */
+        post: operations["rotate_outbound_runner"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/proxy-node-assignments": {
         parameters: {
             query?: never;
@@ -667,6 +728,34 @@ export interface paths {
         post?: never;
         /** Delete an instance default setting. */
         delete: operations["delete_admin_setting_default"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/ssh-host-key-pins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the exact stored pins for one host and port.
+         * @description The read needs instance settings read authority. It returns only identity,
+         *     fingerprint and timestamps; the raw public key line stays out of the
+         *     response and every audit record.
+         */
+        get: operations["list_ssh_host_key_pins"];
+        /**
+         * Record one already verified public host key for its exact endpoint and key
+         *     type. The same instance governance as outbound runner trust administration
+         *     applies: settings update plus global secret authority.
+         */
+        put: operations["record_ssh_host_key_pin"];
+        post?: never;
+        /** Remove one pin after confirming its exact current fingerprint. */
+        delete: operations["remove_ssh_host_key_pin"];
         options?: never;
         head?: never;
         patch?: never;
@@ -4515,7 +4604,14 @@ export interface paths {
         delete: operations["delete_device"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Append one comment segment to a device.
+         * @description Only the canonical `comments` text is written; primary IP links, tags,
+         *     custom fields, local context and relations keep their stored values. The
+         *     reply carries the full stored text, so the device must be visible to the
+         *     caller and the caller must have both Inventory `Read` and `Update`.
+         */
+        patch: operations["append_device_comments"];
         trace?: never;
     };
     "/api/v1/inventory/devices/{id}/config-context": {
@@ -8782,7 +8878,14 @@ export interface paths {
         delete: operations["delete_virtual_machine"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Append one comment segment to a virtual machine.
+         * @description Only the canonical `comments` text is written; primary IP links, tags,
+         *     custom fields, local context and relations keep their stored values. The
+         *     reply carries the full stored text, so the virtual machine must be visible to
+         *     the caller and the caller must have both Inventory `Read` and `Update`.
+         */
+        patch: operations["append_virtual_machine_comments"];
         trace?: never;
     };
     "/api/v1/inventory/virtual_machines/{id}/config-context": {
@@ -10543,6 +10646,23 @@ export interface paths {
         patch: operations["update_assignment"];
         trace?: never;
     };
+    "/api/v1/playbooks/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List readable playbooks and their configuration, without contacting a runner. */
+        get: operations["list_playbook_catalog"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playbooks/catalog/{slug}": {
         parameters: {
             query?: never;
@@ -10572,6 +10692,23 @@ export interface paths {
         put?: never;
         /** Create an execution environment. */
         post: operations["create_execution_environment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/execution-environments/default": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the installation's default execution environment. */
+        get: operations["default_execution_environment"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -10731,6 +10868,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/playbooks/managed-launches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Confirm the same managed launch after rechecking current access and inputs. */
+        post: operations["confirm_managed_launch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/managed-launches/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Prepare the explicitly selected managed targets without queuing a run. */
+        post: operations["preview_managed_launch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playbooks/projects": {
         parameters: {
             query?: never;
@@ -10816,6 +10987,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/playbooks/projects/{id}/source-authority": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the non-secret authority projection for a Git project's HTTPS source. */
+        get: operations["get_project_source_authority"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/playbooks/projects/{id}/sync": {
         parameters: {
             query?: never;
@@ -10843,7 +11031,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List playbook run groups for history, filterable by template and/or status. */
+        /** List playbook run groups, optionally filtered by template, status or schedule. */
         get: operations["list_run_groups"];
         put?: never;
         post?: never;
@@ -10965,6 +11153,28 @@ export interface paths {
         };
         /** Get a playbook run group with its per-target runs. */
         get: operations["get_run_group"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/run-groups/{id}/repeat-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read-only prefill for repeating a terminal manual run group.
+         * @description The endpoint never launches or writes. It returns only an authorized
+         *     managed source and eligible original targets; execution still goes through
+         *     the existing managed launch preview/confirm pair.
+         */
+        get: operations["get_repeat_managed_launch_draft"];
         put?: never;
         post?: never;
         delete?: never;
@@ -11127,6 +11337,29 @@ export interface paths {
          *     actor id.
          */
         get: operations["list_service_principals"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/playbooks/site-runners": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List outbound runners the caller may explicitly select for a managed launch.
+         * @description The candidate rows are ready control rows, but each one is still checked
+         *     against the caller's explicit `ExecuteNative` grant on its authoritative
+         *     runner UUID. Denied candidates are omitted; the endpoint never substitutes a
+         *     bundled runner or exposes the administrator listing.
+         */
+        get: operations["list_selectable_site_runners"];
         put?: never;
         post?: never;
         delete?: never;
@@ -11375,8 +11608,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Create a new version of a mapping configuration.
-         * @description Adds a version; the existing versions are kept.
+         * Create a new version of a mapping configuration from an explicit base.
+         * @description The caller must name the exact editable base version. A brand-new rule is
+         *     created only through the create endpoint; this path never replaces an
+         *     arbitrary head from a full body.
          */
         post: operations["create_mapping_configuration_version"];
         delete?: never;
@@ -11774,6 +12009,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sync/binding-preparation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Prepare one explicit source-to-native operator choice
+         * @description object_id names the current native target. With a distinct proposed_object_id, returns the stored and proposed pairs only if the source and both targets are readable in the same snapshot. No binding or inventory record is changed. The preview does not report whether the destination is free or authorize execution.
+         */
+        get: operations["get_binding_preparation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sync/bindings/commands": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post_binding_command"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sync/conflicts": {
         parameters: {
             query?: never;
@@ -12018,6 +12289,26 @@ export interface paths {
         head?: never;
         /** Update a sync mapping configuration. */
         patch: operations["update_sync_mapping_configuration"];
+        trace?: never;
+    };
+    "/api/v1/sync/mapping-configurations/{id}/prospective-create-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read-only first-projection preview. It performs no write, creates no sync
+         *     job, binds nothing and does not change provider enablement or schedules.
+         */
+        post: operations["preview_prospective_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/sync/mapping-configurations/{id}/selection-preview": {
@@ -12665,7 +12956,7 @@ export interface components {
             object_type: string;
             priority?: string | null;
             /** Format: uuid */
-            role_id?: string | null;
+            role_id: string;
         };
         /** @description Reusable address group with its ordered member set. */
         AddressGroup: {
@@ -13466,6 +13757,24 @@ export interface components {
             remote_prefix_id?: string | null;
             status?: string | null;
         };
+        /**
+         * @description The current stored binding and, for a replacement preview, the proposed pair.
+         *     The proposal neither reserves the destination nor attests its remote incarnation.
+         */
+        BindingPreparation: {
+            action?: components["schemas"]["PreparationAction"] | null;
+            binding?: components["schemas"]["StoredBinding"] | null;
+            ceilings?: components["schemas"]["Ceilings"] | null;
+            command_preview?: components["schemas"]["LinkCommandPreview"] | null;
+            incarnation?: components["schemas"]["IncarnationEvidence"] | null;
+            proposed_binding?: components["schemas"]["ProposedBinding"] | null;
+            reason: components["schemas"]["BindingPreparationReason"];
+            status: components["schemas"]["BindingPreparationStatus"];
+        };
+        /** @enum {string} */
+        BindingPreparationReason: "stored_binding_with_active_state" | "stored_binding_without_live_state" | "stored_binding_not_found" | "stored_live_state_not_active";
+        /** @enum {string} */
+        BindingPreparationStatus: "recorded" | "replacement_preview" | "unverified";
         BootstrapLastErrorResponse: {
             last_error?: string | null;
             provider_id: string;
@@ -13726,12 +14035,28 @@ export interface components {
                 platform_id?: string | null;
                 /** Format: double */
                 position?: number | null;
+                /**
+                 * @description Legacy address selector. On update, omission preserves the stored links,
+                 *     `null` clears both families, and an address sets that family only.
+                 */
                 primary_ip?: string | null;
+                /**
+                 * Format: uuid
+                 * @description Explicit IPv4 primary selector. On update, omission preserves the stored
+                 *     link, `null` clears it, and an assigned IP id selects it.
+                 */
+                primary_ip4_id?: string | null;
+                /**
+                 * Format: uuid
+                 * @description Explicit IPv6 primary selector, with the same omission/null/id semantics.
+                 */
+                primary_ip6_id?: string | null;
                 rack_id?: string | null;
                 role_id?: string | null;
                 serial?: string | null;
                 site_id?: string | null;
                 status?: string | null;
+                tags?: string[];
                 tenant_id?: string | null;
             }[];
         };
@@ -14175,10 +14500,26 @@ export interface components {
                 memory?: number | null;
                 name: string;
                 platform_id?: string | null;
+                /**
+                 * @description Legacy address selector. On update, omission preserves the stored links,
+                 *     `null` clears both families, and an address sets that family only.
+                 */
                 primary_ip?: string | null;
+                /**
+                 * Format: uuid
+                 * @description Explicit IPv4 primary selector. On update, omission preserves the stored
+                 *     link, `null` clears it, and an assigned IP id selects it.
+                 */
+                primary_ip4_id?: string | null;
+                /**
+                 * Format: uuid
+                 * @description Explicit IPv6 primary selector, with the same omission/null/id semantics.
+                 */
+                primary_ip6_id?: string | null;
                 role_id?: string | null;
                 site_id?: string | null;
                 status?: string | null;
+                tags?: string[];
                 tenant_id?: string | null;
                 /** Format: double */
                 vcpus?: number | null;
@@ -14412,6 +14753,7 @@ export interface components {
                 /** Format: uuid */
                 site_id?: string | null;
                 status?: string | null;
+                tags: string[];
                 /** Format: uuid */
                 tenant_id?: string | null;
             }[];
@@ -15067,6 +15409,7 @@ export interface components {
                 /** Format: uuid */
                 site_id?: string | null;
                 status?: string | null;
+                tags: string[];
                 /** Format: uuid */
                 tenant_id?: string | null;
                 /** Format: double */
@@ -15842,10 +16185,35 @@ export interface components {
             kind: "full_child_scan_v1";
             tree_sha256: string;
         };
+        /** @description Configuration only; reaching a runner or a target is not part of this read. */
+        CatalogConfiguration: {
+            /** @enum {string} */
+            status: "configured";
+        } | {
+            /** @enum {string} */
+            status: "requires_setup";
+        } | {
+            /** @enum {string} */
+            status: "disabled";
+        } | {
+            /** @enum {string} */
+            status: "read_access_required";
+        } | {
+            reason: components["schemas"]["BuiltinUnavailableReason"];
+            /** @enum {string} */
+            status: "unavailable";
+        };
         CatalogEntryItem: {
             id: string;
             name: string;
         };
+        CatalogItemRevision: {
+            /** Format: uuid */
+            id: string;
+            source_commit_oid?: string | null;
+        };
+        /** @enum {string} */
+        CatalogItemSource: "system" | "example" | "git" | "editable";
         CatalogResponse: {
             api_version: string;
             fetched_at?: string | null;
@@ -15856,6 +16224,8 @@ export interface components {
             query_source_id: string;
             templates: components["schemas"]["CatalogEntryItem"][];
         };
+        /** @enum {string} */
+        CatalogSubset: "builtin" | "own";
         /**
          * @description The effective ceilings of the deciding principal. `link` is derived: changing
          *     or removing a binding requires both write and delete authority, so a caller
@@ -16662,6 +17032,11 @@ export interface components {
             output_policy?: string | null;
             template_code: string;
         };
+        ConfirmManagedLaunchRequest: {
+            /** @description Proof returned by preview, not a proof fetched at confirmation time. */
+            expected_launch_digest: string;
+            launch: components["schemas"]["ManagedLaunchInput"];
+        };
         ConflictDetail: {
             active_mapping?: string | null;
             allowed_decisions: components["schemas"]["Decision"][];
@@ -16674,12 +17049,13 @@ export interface components {
             refused_decisions: components["schemas"]["RefusedDecision"][];
             state?: Record<string, never> | null;
         };
-        /** @description The only information a native card needs to open a recorded discrepancy. */
+        /** @description An authorized source and its recorded discrepancy for a native card. */
         ConflictObjectLink: {
             /** Format: uuid */
             conflict_id: string;
             /** Format: uuid */
             provider_id: string;
+            provider_name: string;
         };
         ConflictSummary: {
             /** Format: date-time */
@@ -17241,8 +17617,8 @@ export interface components {
             id: string;
             priority: string;
             /** Format: uuid */
-            role_id?: string | null;
-            role_name?: string | null;
+            role_id: string;
+            role_name: string;
         };
         ContactAssignmentUpdatePayload: {
             contact_id?: string | null;
@@ -17735,7 +18111,7 @@ export interface components {
          *     persisted; none of them restates a measurement with a guessed value.
          * @enum {string}
          */
-        CoverageReason: "optional_namespace_withheld" | "read_not_completed" | "access_denied" | "offline_or_unverified_receipt" | "traversal_receipt_missing";
+        CoverageReason: "optional_namespace_withheld" | "source_record_not_observed" | "read_not_completed" | "access_denied" | "offline_or_unverified_receipt" | "traversal_receipt_missing";
         /**
          * @description Stable per-reason counts over every visible candidate host.
          *
@@ -17911,9 +18287,17 @@ export interface components {
             target_set_id: string;
             visible?: boolean | null;
         };
+        CreateProjectNewCredential: {
+            /** @description Basic-auth username. Omit for a bearer token. */
+            username?: string | null;
+            /** @description Token or password. Never returned, logged or audited. */
+            value: string;
+        };
         CreateProjectRequest: {
             description?: string | null;
+            initial_entries?: components["schemas"]["ProjectEntry"][] | null;
             name: string;
+            new_credential?: components["schemas"]["CreateProjectNewCredential"] | null;
             source: components["schemas"]["ProjectSource"];
         };
         CreateProxyNodeAssignmentRequest: {
@@ -17969,8 +18353,12 @@ export interface components {
             metadata?: unknown;
             misfire_policy?: components["schemas"]["PlaybookScheduleMisfirePolicy"] | null;
             name: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description If omitted for an enabled schedule, compute the first firing from cron and timezone.
+             */
             next_run_at?: string | null;
+            outbound_runner?: components["schemas"]["ScheduleOutboundRunner"] | null;
             overrides?: components["schemas"]["ParameterOverrides"] | null;
             /**
              * Format: uuid
@@ -18807,12 +19195,28 @@ export interface components {
             platform_id?: string | null;
             /** Format: double */
             position?: number | null;
+            /**
+             * @description Legacy address selector. On update, omission preserves the stored links,
+             *     `null` clears both families, and an address sets that family only.
+             */
             primary_ip?: string | null;
+            /**
+             * Format: uuid
+             * @description Explicit IPv4 primary selector. On update, omission preserves the stored
+             *     link, `null` clears it, and an assigned IP id selects it.
+             */
+            primary_ip4_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Explicit IPv6 primary selector, with the same omission/null/id semantics.
+             */
+            primary_ip6_id?: string | null;
             rack_id?: string | null;
             role_id?: string | null;
             serial?: string | null;
             site_id?: string | null;
             status?: string | null;
+            tags?: string[];
             tenant_id?: string | null;
         };
         /**
@@ -18886,6 +19290,7 @@ export interface components {
             /** Format: uuid */
             site_id?: string | null;
             status?: string | null;
+            tags: string[];
             /** Format: uuid */
             tenant_id?: string | null;
         };
@@ -20188,6 +20593,19 @@ export interface components {
             preserveColumns?: string[];
             updateColumns?: string[];
         };
+        /**
+         * @description Administrator grant issuance. The verifier is generated by the administrator
+         *     off-instance; the API only records it.
+         */
+        GrantOutboundRunnerRequest: {
+            grant_sha256: string;
+            /** @description Human name shown to administrators and operators; not a credential. */
+            name: string;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: uuid */
+            site_id: string;
+        };
         GroupInput: {
             external_id?: string | null;
             name: string;
@@ -20208,6 +20626,25 @@ export interface components {
             severity: string;
             since?: string | null;
             summary?: string | null;
+        };
+        /**
+         * @description One `append_comments` request body for a Device or VirtualMachine detail URL.
+         *
+         *     The body is closed: `append_comments` is the only accepted field, so a client
+         *     that intends to replace `comments` gets a validation error instead of a
+         *     silently ignored field. The segment is trimmed, must be non-empty and is
+         *     limited to 4000 characters. This never replaces the stored text: the segment
+         *     is appended as a new line.
+         */
+        HostCommentsAppendPayload: {
+            append_comments: string;
+        };
+        /** @description The canonical `comments` text of one Device or VirtualMachine after an append. */
+        HostCommentsResponse: {
+            /** @description Full stored text after the append. */
+            comments: string;
+            /** Format: uuid */
+            id: string;
         };
         HostLabelEntry: {
             /**
@@ -20424,6 +20861,21 @@ export interface components {
             field?: string | null;
             message: string;
             row_number: number;
+        };
+        /**
+         * @description The remote incarnation is never proved by a stored binding. Reuse, clone,
+         *     restore and migration remain possible and must not be collapsed into one
+         *     guessed cause.
+         * @enum {string}
+         */
+        IncarnationAmbiguity: "reuse" | "clone" | "restore" | "migration";
+        /** @enum {string} */
+        IncarnationAmbiguityStatus: "unverified";
+        IncarnationEvidence: {
+            /** @description Every possible ambiguity, never a selected cause. */
+            possible: components["schemas"]["IncarnationAmbiguity"][];
+            /** @description Always `unverified` in this read model. */
+            status: components["schemas"]["IncarnationAmbiguityStatus"];
         };
         /** @enum {string} */
         InstallPublicationStatus: "pending";
@@ -24732,13 +25184,22 @@ export interface components {
         };
         /**
          * @description Effective parameter declaration exposed to clients: the single provenance
-         *     plus the resolved JSON Schema and its revision. `schema` is absent only when
+         *     plus the resolved JSON Schema and its digest. `schema` is absent only when
          *     the template declares no parameters.
          */
         JobTemplateVarsSchema: {
+            /**
+             * Format: uuid
+             * @description The project revision this response proved and read, or null when an
+             *     inline/no-schema template was read without a revision expectation.
+             */
+            project_revision_id?: string | null;
+            /** @description Digest of the resolved schema document, not a project revision identity. */
             revision?: string | null;
             schema?: unknown;
             source: components["schemas"]["VarsSchemaSource"];
+            /** @description The Git commit OID of the checked revision, when its snapshot records one. */
+            source_commit_oid?: string | null;
         };
         JournalEntry: {
             author_id: string;
@@ -24916,6 +25377,24 @@ export interface components {
             message?: string | null;
             source?: components["schemas"]["LatestMetricSourceInfo"] | null;
         };
+        /**
+         * @description Inventory captured in an immutable launch spec.
+         *
+         *     A template launch records its saved target set; a one-off explicit selection
+         *     carries the resolved targets without inventing a saved target set.
+         */
+        LaunchInventory: {
+            /** @enum {string} */
+            kind: "managed";
+            /** Format: uuid */
+            target_set_id?: string | null;
+        } | {
+            /** @enum {string} */
+            kind: "native";
+            sources: string[];
+            /** Format: uuid */
+            ssh_record_id?: string | null;
+        };
         LaunchJobTemplateRequest: {
             metadata?: unknown;
             overrides?: components["schemas"]["ParameterOverrides"] | null;
@@ -24951,16 +25430,20 @@ export interface components {
             image: string;
             /** @description Resolved `sha256:<64 lowercase hex>` manifest digest dispatched with `image`. */
             image_digest: string;
-            inventory: components["schemas"]["InventorySelection"];
+            inventory: components["schemas"]["LaunchInventory"];
             options: components["schemas"]["LaunchOptions"];
+            outbound_recipient?: components["schemas"]["OutboundRecipient"] | null;
             playbook_paths: string[];
             /** Format: uuid */
             project_id: string;
             /** Format: uuid */
             revision_id: string;
             targets: components["schemas"]["ResolvedTarget"][];
-            /** Format: uuid */
-            template_id: string;
+            /**
+             * Format: uuid
+             * @description Template anchor; absent for a one-off explicit project launch.
+             */
+            template_id?: string | null;
             tree_sha256: string;
             vars_schema?: components["schemas"]["ResolvedVarsSchema"] | null;
             workdir: string;
@@ -25003,6 +25486,65 @@ export interface components {
             refreshAfterSeconds: number;
             status: string;
             syncedAt: string;
+        };
+        LinkCommandPreview: {
+            expected_fingerprint: string;
+            expected_revision: components["schemas"]["LinkExpectedRevision"];
+            external: components["schemas"]["LinkSourceIdentity"];
+            operation: string;
+            preview_token: string;
+            previous_target?: unknown;
+            /** Format: uuid */
+            provider_id: string;
+            rule_ref: string;
+            target: components["schemas"]["LinkTargetIdentity"];
+        };
+        LinkCommandRequest: {
+            /** Format: uuid */
+            command_id: string;
+            expected_fingerprint: string;
+            expected_revision: components["schemas"]["LinkExpectedRevision"];
+            external: components["schemas"]["LinkSourceIdentity"];
+            operation: string;
+            preview_token: string;
+            previous_target?: unknown;
+            /** Format: uuid */
+            provider_id: string;
+            rule_ref: string;
+            target: components["schemas"]["LinkTargetIdentity"];
+        };
+        LinkExpectedRevision: {
+            /**
+             * Format: int64
+             * @description A link requires the absence of a binding; a present value is stale.
+             */
+            binding?: number | null;
+            /**
+             * Format: int32
+             * @description The immutable rule version (`mapping_configurations.version_id`).
+             */
+            rule: number;
+        };
+        LinkReceipt: {
+            /** Format: uuid */
+            audit_id: string;
+            binding: components["schemas"]["StoredBinding"];
+            /** Format: uuid */
+            command_id: string;
+            operation: string;
+            outcome: string;
+            revision: components["schemas"]["LinkExpectedRevision"];
+        };
+        LinkSourceIdentity: {
+            /** Format: uuid */
+            domain_id: string;
+            external_id: string;
+            source_entity: string;
+        };
+        LinkTargetIdentity: {
+            /** Format: uuid */
+            object_id: string;
+            object_type: string;
         };
         ListAutomationSecretsResponse: {
             items: components["schemas"]["AutomationSecretResponse"][];
@@ -25278,6 +25820,49 @@ export interface components {
             /** Format: uuid */
             secret_ref?: string | null;
             value?: string | null;
+        };
+        ManagedLaunchInput: {
+            outbound_runner?: components["schemas"]["OutboundRunnerSelection"] | null;
+            overrides?: components["schemas"]["ParameterOverrides"] | null;
+            /** Format: uuid */
+            service_principal_id?: string | null;
+            source: components["schemas"]["ManagedLaunchSource"];
+            /** @description Explicit nonempty selection. Native inventory is not a managed selection. */
+            target_ids: string[];
+        };
+        ManagedLaunchPreview: {
+            /** Format: uuid */
+            execution_environment_id: string;
+            image_digest: string;
+            launch_digest: string;
+            outbound_recipient?: components["schemas"]["OutboundRecipient"] | null;
+            playbook_paths: string[];
+            /** Format: uuid */
+            revision_id: string;
+            targets: components["schemas"]["ResolvedTarget"][];
+            tree_sha256: string;
+        };
+        ManagedLaunchSource: components["schemas"]["ManagedTemplateLaunchSource"] | components["schemas"]["ManagedProjectLaunchSource"];
+        ManagedProjectLaunchSource: {
+            /** Format: uuid */
+            execution_environment_id: string;
+            kind: components["schemas"]["ProjectLaunchKind"];
+            playbook_path: string;
+            /** Format: uuid */
+            project_id: string;
+            /** Format: uuid */
+            revision_id: string;
+            vars_schema?: components["schemas"]["VarsSchemaSource"];
+        };
+        ManagedTemplateLaunchSource: {
+            kind: components["schemas"]["TemplateLaunchKind"];
+            /**
+             * Format: uuid
+             * @description Revision shown before opening preparation.
+             */
+            revision_id: string;
+            /** Format: uuid */
+            template_id: string;
         };
         /** @description Manufacturer domain model (device type manufacturer) — full NetBox field surface. */
         Manufacturer: {
@@ -26261,6 +26846,89 @@ export interface components {
             direction: components["schemas"]["OrderingDirection"];
             field: string;
         };
+        /**
+         * @description One admin-enrolled outbound runner and the single Inventory site it serves.
+         *
+         *     Bound into the immutable launch spec at managed preview/confirm, so the
+         *     recipient generation and site are covered by the launch digest. Dispatch
+         *     re-reads the live authority and refuses on any mismatch; it never falls back
+         *     to the bundled runner.
+         */
+        OutboundRecipient: {
+            /** Format: int64 */
+            generation: number;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: uuid */
+            site_id: string;
+        };
+        /** @description Non-secret identity and bootstrap command. */
+        OutboundRunnerIdentity: {
+            enroll_command: string;
+            /** Format: int64 */
+            generation: number;
+            name: string;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: uuid */
+            site_id: string;
+        };
+        OutboundRunnerListResponse: {
+            items: components["schemas"]["OutboundRunnerRegistration"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
+        /**
+         * @description One registered runner for the administrator list.
+         *
+         *     Deliberately carries no grant, credential or verifier material and no host
+         *     names or addresses: only identity, site display, lifecycle state and control
+         *     timestamps. The site fields are empty after revocation, which drops scope.
+         */
+        OutboundRunnerRegistration: {
+            /** Format: date-time */
+            created_at: string;
+            /** Format: int64 */
+            generation: number;
+            /** Format: date-time */
+            last_seen_at?: string | null;
+            name: string;
+            /** Format: date-time */
+            revoked_at?: string | null;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: uuid */
+            site_id?: string | null;
+            site_name?: string | null;
+            site_slug?: string | null;
+            status: components["schemas"]["OutboundRunnerStatus"];
+            /** Format: date-time */
+            updated_at: string;
+        };
+        /** @description Non-secret identity of one admin-enrolled outbound runner. */
+        OutboundRunnerSelection: {
+            /**
+             * Format: int64
+             * @description Generation observed when the operator selected the runner.
+             */
+            generation: number;
+            /** Format: uuid */
+            runner_id: string;
+        };
+        /**
+         * @description Administrative state of a registered outbound runner.
+         *
+         *     One state combines the three facts the control row owns: whether a grant is
+         *     still pending, whether a credential is enrolled, and whether the latest
+         *     heartbeat is inside the dispatch freshness window. Revocation wins over the
+         *     other states because the row then keeps no site scope or verifier.
+         * @enum {string}
+         */
+        OutboundRunnerStatus: "pending_enrollment" | "enrollment_expired" | "online" | "offline" | "revoked";
         OutboxEventEntry: {
             action: string;
             /** Format: uuid */
@@ -26472,6 +27140,30 @@ export interface components {
          * @enum {string}
          */
         PlaybookCancelOutcome: "not_dispatched" | "runner_confirmed" | "deadline_expired";
+        PlaybookCatalogItem: {
+            configuration: components["schemas"]["CatalogConfiguration"];
+            description?: string | null;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** Format: uuid */
+            project_id: string;
+            revision?: components["schemas"]["CatalogItemRevision"] | null;
+            slug?: string | null;
+            source: components["schemas"]["CatalogItemSource"];
+            /** Format: uuid */
+            template_id?: string | null;
+        };
+        PlaybookCatalogPage: {
+            builtin_unavailable?: components["schemas"]["BuiltinUnavailableReason"] | null;
+            items: components["schemas"]["PlaybookCatalogItem"][];
+            /** Format: int32 */
+            limit: number;
+            /** Format: int32 */
+            offset: number;
+            /** Format: int64 */
+            total: number;
+        };
         /**
          * @description Secret-free results from the same connection resolver and prepared-payload
          *     validator used by managed runs. Counts cover only the returned preview page.
@@ -26515,6 +27207,8 @@ export interface components {
             /** Format: uuid */
             updated_by_user_id?: string | null;
         };
+        /** @enum {string} */
+        PlaybookPreDispatchRefusal: "revision_unavailable" | "access_denied" | "credentials_unavailable" | "preparation_failed" | "runner_unavailable";
         PlaybookRun: {
             /** Format: int32 */
             attempt: number;
@@ -26612,6 +27306,11 @@ export interface components {
             /** Format: date-time */
             leased_at?: string | null;
             metadata: unknown;
+            /**
+             * Format: uuid
+             * @description Project anchor for a one-off explicit launch; absent for template runs.
+             */
+            project_id?: string | null;
             /** Format: uuid */
             requested_by_user_id?: string | null;
             /** Format: uuid */
@@ -26627,8 +27326,16 @@ export interface components {
             succeeded_runs: number;
             /** Format: uuid */
             target_set_id?: string | null;
-            /** Format: uuid */
-            template_id: string;
+            /**
+             * Format: uuid
+             * @description Template anchor; absent for a one-off explicit project launch.
+             */
+            template_id?: string | null;
+            /**
+             * @description Current job-template name, projected by the read handler only for callers
+             *     that pass the addressed job-template Read gate. Not persisted.
+             */
+            template_name?: string | null;
             /** Format: int32 */
             timeout_runs: number;
             /** Format: int32 */
@@ -26648,6 +27355,7 @@ export interface components {
             runs: components["schemas"]["PlaybookRun"][];
         };
         PlaybookRunGroupDetail: {
+            pre_dispatch_refusal?: components["schemas"]["PlaybookPreDispatchRefusal"] | null;
             run_group: components["schemas"]["PlaybookRunGroup"];
             runs: components["schemas"]["PlaybookRun"][];
         };
@@ -26672,6 +27380,7 @@ export interface components {
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
+            outbound_runner?: components["schemas"]["ScheduleOutboundRunner"] | null;
             /** @description Run overrides resolved on top of the template's job layer at fire time. */
             overrides?: components["schemas"]["ParameterOverrides"];
             /**
@@ -27289,6 +27998,14 @@ export interface components {
             vlan_id?: string | null;
             vrf_id?: string | null;
         };
+        PreparationAction: {
+            reason?: components["schemas"]["PreparationUnavailableReason"] | null;
+            status: components["schemas"]["PreparationActionStatus"];
+        };
+        /** @enum {string} */
+        PreparationActionStatus: "already_bound" | "unavailable" | "available";
+        /** @enum {string} */
+        PreparationUnavailableReason: "command_not_supported" | "insufficient_authority";
         Preview: {
             allowed_decisions: components["schemas"]["Decision"][];
             ceilings: components["schemas"]["Ceilings"];
@@ -27575,6 +28292,8 @@ export interface components {
             kind: "symlink";
             target: string;
         };
+        /** @enum {string} */
+        ProjectLaunchKind: "project";
         ProjectRevision: {
             /** Format: date-time */
             created_at: string;
@@ -27602,6 +28321,54 @@ export interface components {
             key: string;
             /** @enum {string} */
             kind: "system";
+        };
+        ProjectSourceAuthorityResponse: {
+            /**
+             * @description True only when the project's canonical binding names the current
+             *     destination and records the credential as project-provisioned.
+             */
+            credential_provisioned: boolean;
+        };
+        /** @description Hypothetical destination of the recorded source identity, not a stored binding. */
+        ProposedBinding: {
+            /** Format: uuid */
+            domain_id: string;
+            external_id: string;
+            /** Format: uuid */
+            local_id: string;
+            source_entity: string;
+            target_entity: string;
+        };
+        ProspectiveBlocker: {
+            code: string;
+            field?: string | null;
+        };
+        /**
+         * @description A read-only preview of creating exactly one new native VM from one explicit
+         *     QEMU VMID.
+         *
+         *     `action = "create"` states only that the shared planner found no blocker and
+         *     the caller currently holds native CREATE. It is not an import, a binding, an
+         *     activation or a promise that a later write will succeed unchanged.
+         */
+        ProspectiveCreatePreviewResponse: {
+            action: string;
+            blockers: components["schemas"]["ProspectiveBlocker"][];
+            fields: unknown;
+            intent: string;
+            mapping_version: string;
+            plan_digest?: string | null;
+            source: components["schemas"]["ProspectiveSourceIdentity"];
+            target_entity: string;
+            /** Format: uuid */
+            target_id?: string | null;
+        };
+        /** @description The explicit source identity of one prospective create. */
+        ProspectiveSourceIdentity: {
+            /** Format: uuid */
+            domain_id: string;
+            external_id: string;
+            source_entity: string;
         };
         /** @description Provider domain model (circuit provider). */
         Provider: {
@@ -27698,6 +28465,19 @@ export interface components {
             description?: string | null;
             name: string;
             slug: string;
+        };
+        /**
+         * @description Provider type enum
+         * @enum {string}
+         */
+        ProviderType: "netbox" | "custom" | "proxmox";
+        ProviderValidationResponse: {
+            access_coverage_note?: string | null;
+            /** Format: uuid */
+            id: string;
+            preflight?: components["schemas"]["ProxmoxPreflight"] | null;
+            provider_type: components["schemas"]["ProviderType"];
+            valid: boolean;
         };
         ProvisioningBindingItem: {
             /** Format: int64 */
@@ -27825,6 +28605,58 @@ export interface components {
             total: number;
             /** Format: int64 */
             uncertain: number;
+        };
+        /** @enum {string} */
+        ProxmoxAccessCoverage: "unverified";
+        /**
+         * @description The two PVE ACL privileges the connection check actually observes.
+         * @enum {string}
+         */
+        ProxmoxAuditGrant: "Sys.Audit" | "VM.Audit";
+        /**
+         * @description Result of a read-only Proxmox transport check.
+         *
+         *     The selected node and VM privileges are checked, but do not establish
+         *     coverage of any other objects. Overall coverage remains unverified. The
+         *     verified scope names only the two addressed paths and grants.
+         */
+        ProxmoxPreflight: {
+            access_coverage: components["schemas"]["ProxmoxAccessCoverage"];
+            verified_scope: components["schemas"]["ProxmoxVerifiedScope"];
+            version: components["schemas"]["ProxmoxVersion"];
+        };
+        /**
+         * @description The exact node/VM paths and ACL grants observed by the connection check.
+         *
+         *     This is an ACL observation, not an inventory fact: it does not prove the VM
+         *     exists, is QEMU, or belongs to the node, and it grants no pool/tag/cluster-wide
+         *     read, full census, or create/write right.
+         */
+        ProxmoxVerifiedScope: {
+            /** @description Selected node whose `/nodes/<node>` `Sys.Audit` was observed. */
+            node: string;
+            node_grant: components["schemas"]["ProxmoxAuditGrant"];
+            vm_grant: components["schemas"]["ProxmoxAuditGrant"];
+            /**
+             * Format: int32
+             * @description Selected VMID whose `/vms/<vmid>` `VM.Audit` was observed.
+             */
+            vmid: number;
+        };
+        /**
+         * @description The bounded, normalized PVE version reported by `GET /version`.
+         *
+         *     Only numeric components are retained. The upstream string never reaches the
+         *     response or an error, so an arbitrary or empty body cannot be projected as a
+         *     version.
+         */
+        ProxmoxVersion: {
+            /** Format: int32 */
+            major: number;
+            /** Format: int32 */
+            minor: number;
+            /** Format: int32 */
+            patch: number;
         };
         /**
          * @description Browser-side transport bootstrap for an opened session.
@@ -27977,6 +28809,14 @@ export interface components {
             filters?: {
                 [key: string]: components["schemas"]["ObjectSelection"];
             };
+        };
+        PullSelectionStats: {
+            /** Format: int64 */
+            excluded: number;
+            /** Format: int64 */
+            included: number;
+            /** Format: int64 */
+            unknown: number;
         };
         QuerySourceAssignmentItem: {
             created_at: string;
@@ -28534,6 +29374,18 @@ export interface components {
             stale: boolean;
             updated: number;
         };
+        /**
+         * @description Record one already verified public host key. A new row omits
+         *     `expected_fingerprint`; replacing an existing row requires the current one.
+         */
+        RecordSshHostKeyPinRequest: {
+            expected_fingerprint?: string | null;
+            host: string;
+            key_type: string;
+            known_hosts_line: string;
+            /** Format: int32 */
+            port: number;
+        };
         RefusedDecision: {
             code: string;
             decision: components["schemas"]["Decision"];
@@ -28586,6 +29438,14 @@ export interface components {
          * @enum {string}
          */
         RelationCardinality: "one" | "many";
+        /** @description Remove one pin only when its current fingerprint is confirmed. */
+        RemoveSshHostKeyPinRequest: {
+            expected_fingerprint: string;
+            host: string;
+            key_type: string;
+            /** Format: int32 */
+            port: number;
+        };
         /**
          * @description Rendered config context for a device or virtual machine. `rendered` is the
          *     merged inherited configuration with the entity's `local_context_data`
@@ -28615,6 +29475,38 @@ export interface components {
             output_policy: components["schemas"]["TemplateOutputPolicy"];
             rendered: string;
             sha256: string;
+        };
+        /**
+         * @description Why a repeated launch draft is only partially prefilled.
+         * @enum {string}
+         */
+        RepeatManagedLaunchBlockedReason: "revision_unavailable" | "source_unavailable" | "native_inventory" | "inputs_unavailable";
+        /** @description REST-only prefill for the existing managed launch preview/confirm flow. */
+        RepeatManagedLaunchDraft: {
+            blocked_reason?: components["schemas"]["RepeatManagedLaunchBlockedReason"] | null;
+            /** @description Non-secret declared scalar values still accepted by the current schema. */
+            extra_vars: unknown;
+            /**
+             * Format: int32
+             * @description Number of original targets omitted because they are not eligible.
+             */
+            omitted_targets: number;
+            /**
+             * Format: uuid
+             * @description Project anchor for a readable template source.
+             */
+            project_id?: string | null;
+            source?: components["schemas"]["ManagedLaunchSource"] | null;
+            targets: components["schemas"]["RepeatManagedLaunchTarget"][];
+        };
+        /** @description One original target that is still readable, connectable and delegable. */
+        RepeatManagedLaunchTarget: {
+            name: string;
+            /** Format: uuid */
+            source_id: string;
+            source_kind: string;
+            /** Format: uuid */
+            target_id: string;
         };
         ReplayOutboxRequest: {
             limit?: number | null;
@@ -28659,7 +29551,7 @@ export interface components {
          * @description Resource type enum representing resource types in the system
          * @enum {string}
          */
-        ResourceType: "CONNECTION_TARGET" | "CONNECTION_SESSION" | "CONNECTION_FILTER_PRESET" | "USER" | "GROUP" | "ROLE" | "POLICY" | "INVENTORY" | "CONFIG_CONTEXT" | "SECRET_VARIABLE" | "AUDIT_EVENT" | "KEYCLOAK" | "WEBHOOK" | "ASSISTANT" | "ASSISTANT_CONVERSATION" | "PLAYBOOK_PROJECT_REVISION" | "PLAYBOOK_ASSIGNMENT" | "PLAYBOOK_TARGET_SET" | "PLAYBOOK_RUN_GROUP" | "PLAYBOOK_RUN" | "PLAYBOOK_SCHEDULE" | "PLAYBOOK_ARTIFACT" | "SERVICE_PRINCIPAL" | "PLAYBOOK_EXECUTION_ENVIRONMENT" | "PLAYBOOK_PROJECT" | "PLAYBOOK_JOB_TEMPLATE" | "LICENSE" | "SETTINGS" | "BRANDING" | "PROXY_NODE" | "MONITORING" | "BACKUP" | "CCTV";
+        ResourceType: "CONNECTION_TARGET" | "CONNECTION_SESSION" | "CONNECTION_FILTER_PRESET" | "USER" | "GROUP" | "ROLE" | "POLICY" | "INVENTORY" | "CONFIG_CONTEXT" | "SECRET_VARIABLE" | "AUDIT_EVENT" | "KEYCLOAK" | "WEBHOOK" | "ASSISTANT" | "ASSISTANT_CONVERSATION" | "PLAYBOOK_PROJECT_REVISION" | "PLAYBOOK_ASSIGNMENT" | "PLAYBOOK_TARGET_SET" | "PLAYBOOK_RUN_GROUP" | "PLAYBOOK_RUN" | "PLAYBOOK_SCHEDULE" | "PLAYBOOK_ARTIFACT" | "SERVICE_PRINCIPAL" | "PLAYBOOK_EXECUTION_ENVIRONMENT" | "PLAYBOOK_PROJECT" | "PLAYBOOK_JOB_TEMPLATE" | "LICENSE" | "SETTINGS" | "BRANDING" | "PROXY_NODE" | "SITE_RUNNER" | "MONITORING" | "BACKUP" | "CCTV";
         ResumeConnectionSessionResponse: {
             proxy: components["schemas"]["ProxyConnectionDetailsResponse"];
             session: components["schemas"]["ConnectionSessionResponse"];
@@ -28686,6 +29578,20 @@ export interface components {
             kind: "fixed";
             /** Format: uuid */
             revision_id: string;
+        };
+        /** @description Administrator revocation. The expected generation fences a stale caller. */
+        RevokeOutboundRunnerRequest: {
+            /** Format: int64 */
+            expected_generation: number;
+        };
+        /** @description Result of a revocation. A retired runner keeps no site scope. */
+        RevokedOutboundRunner: {
+            /** Format: int64 */
+            generation: number;
+            /** Format: date-time */
+            revoked_at: string;
+            /** Format: uuid */
+            runner_id: string;
         };
         RirBulkCreatePayload: {
             items: components["schemas"]["RirCreatePayload"][];
@@ -28744,6 +29650,12 @@ export interface components {
             id: string;
             name: string;
         };
+        /** @description Administrator rotation of a live or pending runner. */
+        RotateOutboundRunnerRequest: {
+            /** Format: int64 */
+            expected_generation: number;
+            grant_sha256: string;
+        };
         RouteTargetBulkCreatePayload: {
             items: components["schemas"]["RouteTargetCreatePayload"][];
         };
@@ -28795,10 +29707,13 @@ export interface components {
          *
          *     The field is present exactly when the caller may see run evidence, so an
          *     absent `census` never means "no observation": [`CensusEvidenceState`] carries
-         *     the difference between a confirmed observation, none at all, and evidence
-         *     that could not be read for this response.
+         *     the difference between a confirmed observation of the currently configured
+         *     area, none at all, and evidence that could not be read for this response.
+         *     An observation made under other source bounds is never published as
+         *     `observation`; it is carried separately by `historical`.
          */
         RunCensusEvidence: {
+            historical?: components["schemas"]["SyncRunCensus"] | null;
             observation?: components["schemas"]["SyncRunCensus"] | null;
             state: components["schemas"]["CensusEvidenceState"];
         };
@@ -28883,6 +29798,19 @@ export interface components {
          * @enum {string}
          */
         ScalarType: "text" | "integer" | "number" | "boolean";
+        /**
+         * @description Explicit site-runner reference stored on a schedule.
+         *
+         *     Only the identity and the generation observed when the operator saved are
+         *     persisted. The runner's site stays authoritative on the runner row, so a
+         *     schedule never duplicates target-site state.
+         */
+        ScheduleOutboundRunner: {
+            /** Format: int64 */
+            generation: number;
+            /** Format: uuid */
+            runner_id: string;
+        };
         ScheduleTargets: {
             /** @enum {string} */
             kind: "fixed";
@@ -29028,6 +29956,30 @@ export interface components {
             owner_scope_id: string;
             owner_scope_type: string;
             secret_id?: string | null;
+        };
+        /**
+         * @description One runner the caller may explicitly select for a managed launch.
+         *
+         *     Only ready runners carrying the caller's own `ExecuteNative` grant are
+         *     returned; the listing never falls back to the bundled runner or to a broad
+         *     administrator view.
+         */
+        SelectableSiteRunner: {
+            /** Format: int64 */
+            generation: number;
+            /** Format: date-time */
+            last_seen_at: string;
+            name: string;
+            /** Format: uuid */
+            runner_id: string;
+            /** Format: uuid */
+            site_id: string;
+            site_name: string;
+            site_slug?: string | null;
+            status: components["schemas"]["OutboundRunnerStatus"];
+        };
+        SelectableSiteRunnerList: {
+            items: components["schemas"]["SelectableSiteRunner"][];
         };
         /**
          * @description What a compiled selection decided for one record.
@@ -29610,6 +30562,35 @@ export interface components {
             /** @enum {string} */
             kind: "unknown";
         };
+        /**
+         * @description The deliberate change a host-pin request made.
+         * @enum {string}
+         */
+        SshHostKeyPinChange: "created" | "replaced" | "removed";
+        /** @description Exact pins for one host and port. */
+        SshHostKeyPinList: {
+            items: components["schemas"]["SshHostKeyPinView"][];
+        };
+        /** @description Result of recording or removing one host pin. */
+        SshHostKeyPinMutation: {
+            change: components["schemas"]["SshHostKeyPinChange"];
+            pin: components["schemas"]["SshHostKeyPinView"];
+            previous_fingerprint?: string | null;
+        };
+        /** @description One stored public SSH host key, without the raw key blob. */
+        SshHostKeyPinView: {
+            /** Format: date-time */
+            created_at: string;
+            fingerprint: string;
+            host: string;
+            /** Format: uuid */
+            id: string;
+            key_type: string;
+            /** Format: date-time */
+            last_seen_at: string;
+            /** Format: int32 */
+            port: number;
+        };
         SshOptionCatalogResponse: {
             items: components["schemas"]["SshOptionMetadataResponse"][];
         };
@@ -29726,6 +30707,32 @@ export interface components {
             /** @description Per-target label override (for example `job`, `cluster`, `component`). */
             labels?: unknown;
         };
+        /**
+         * @description The exact persisted cross-identity of one binding, plus the current live
+         *     revision when the typed native row has live state.
+         *
+         *     This is a read model only: it never creates, re-keys or classifies a
+         *     binding. `source_created_at`/`source_updated_at` are the binding's own
+         *     observations; `sync_revision` and `mapping_fingerprint` are present only when
+         *     the live state joins the exact typed row.
+         */
+        StoredBinding: {
+            /** Format: uuid */
+            domain_id: string;
+            external_id: string;
+            lifecycle?: string | null;
+            /** Format: uuid */
+            local_id: string;
+            mapping_fingerprint?: string | null;
+            /** Format: date-time */
+            source_created_at?: string | null;
+            source_entity: string;
+            /** Format: date-time */
+            source_updated_at?: string | null;
+            /** Format: int64 */
+            sync_revision?: number | null;
+            target_entity: string;
+        };
         SuggestReverseRequest: {
             forward_transform: Record<string, never>;
             source_entity: string;
@@ -29761,6 +30768,7 @@ export interface components {
             coverage?: components["schemas"]["SyncRunCoverage"] | null;
             finished_at?: string | null;
             id: string;
+            selection?: components["schemas"]["PullSelectionStats"] | null;
             started_at?: string | null;
             stats: unknown;
             status: string;
@@ -29772,6 +30780,7 @@ export interface components {
             id: string;
             mapping_version: string;
             provider_id: string;
+            selection?: components["schemas"]["PullSelectionStats"] | null;
             started_at?: string | null;
             stats: unknown;
             status: string;
@@ -29800,6 +30809,8 @@ export interface components {
             id: string;
             /** Format: int64 */
             in_flight_job_count: number;
+            /** Format: uuid */
+            in_flight_job_id?: string | null;
             is_latest: boolean;
             logical_id: string;
             name: string;
@@ -29832,6 +30843,7 @@ export interface components {
              *     authenticated runner before Git acquisition.
              */
             execution_environment_id: string;
+            outbound_runner?: components["schemas"]["OutboundRunnerSelection"] | null;
         };
         /**
          * @description The last confirmed full observation of one unchanged source area.
@@ -29856,6 +30868,11 @@ export interface components {
             resources: components["schemas"]["EntityTraversal"][];
             /** @description The run whose receipt proves this observation. */
             run_id: string;
+            /**
+             * @description Optional-namespace capability the observed traversal ran under. A changed
+             *     capability is a different observed area even at the same mapping version.
+             */
+            source_capability?: string | null;
         };
         /**
          * @description How complete one sync run's read was, derived from what that run persisted.
@@ -30083,6 +31100,8 @@ export interface components {
             /** Format: int64 */
             total: number;
         };
+        /** @enum {string} */
+        TemplateLaunchKind: "template";
         /** @enum {string} */
         TemplateOutputPolicy: "text" | "json" | "csv" | "yaml";
         TemplateRunPayload: {
@@ -30358,6 +31377,7 @@ export interface components {
         UpdateProjectRequest: {
             description?: string | null;
             name?: string | null;
+            new_credential?: components["schemas"]["CreateProjectNewCredential"] | null;
             source?: components["schemas"]["ProjectSource"] | null;
         };
         UpdateProxyNodeAssignmentRequest: {
@@ -30383,6 +31403,7 @@ export interface components {
             name?: string | null;
             /** Format: date-time */
             next_run_at?: string | null;
+            outbound_runner?: components["schemas"]["ScheduleOutboundRunner"] | null;
             overrides?: components["schemas"]["ParameterOverrides"] | null;
             targets?: components["schemas"]["ScheduleTargets"] | null;
             timezone?: string | null;
@@ -30867,10 +31888,26 @@ export interface components {
             memory?: number | null;
             name: string;
             platform_id?: string | null;
+            /**
+             * @description Legacy address selector. On update, omission preserves the stored links,
+             *     `null` clears both families, and an address sets that family only.
+             */
             primary_ip?: string | null;
+            /**
+             * Format: uuid
+             * @description Explicit IPv4 primary selector. On update, omission preserves the stored
+             *     link, `null` clears it, and an assigned IP id selects it.
+             */
+            primary_ip4_id?: string | null;
+            /**
+             * Format: uuid
+             * @description Explicit IPv6 primary selector, with the same omission/null/id semantics.
+             */
+            primary_ip6_id?: string | null;
             role_id?: string | null;
             site_id?: string | null;
             status?: string | null;
+            tags?: string[];
             tenant_id?: string | null;
             /** Format: double */
             vcpus?: number | null;
@@ -30904,6 +31941,7 @@ export interface components {
             /** Format: uuid */
             site_id?: string | null;
             status?: string | null;
+            tags: string[];
             /** Format: uuid */
             tenant_id?: string | null;
             /** Format: double */
@@ -33262,6 +34300,206 @@ export interface operations {
             };
         };
     };
+    list_outbound_runners: {
+        parameters: {
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Registered outbound runners */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutboundRunnerListResponse"];
+                };
+            };
+            /** @description Bad request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Settings read access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    grant_outbound_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GrantOutboundRunnerRequest"];
+            };
+        };
+        responses: {
+            /** @description Outbound runner grant issued */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutboundRunnerIdentity"];
+                };
+            };
+            /** @description Invalid runner grant */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Runner administration access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Runner name or verifier already used */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    revoke_outbound_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Outbound runner UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RevokeOutboundRunnerRequest"];
+            };
+        };
+        responses: {
+            /** @description Outbound runner revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokedOutboundRunner"];
+                };
+            };
+            /** @description Invalid revoke request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Runner administration access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Expected generation conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    rotate_outbound_runner: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Outbound runner UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RotateOutboundRunnerRequest"];
+            };
+        };
+        responses: {
+            /** @description Replacement grant issued */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutboundRunnerIdentity"];
+                };
+            };
+            /** @description Invalid runner rotation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Runner administration access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Expected generation or verifier conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     list_proxy_node_assignments: {
         parameters: {
             query?: {
@@ -33967,6 +35205,168 @@ export interface operations {
             };
             /** @description Admin access required */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_ssh_host_key_pins: {
+        parameters: {
+            query: {
+                host: string;
+                port: number;
+                key_type?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Pins for the exact endpoint */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostKeyPinList"];
+                };
+            };
+            /** @description Invalid endpoint selector */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Settings read access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    record_ssh_host_key_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordSshHostKeyPinRequest"];
+            };
+        };
+        responses: {
+            /** @description Pin replaced */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostKeyPinMutation"];
+                };
+            };
+            /** @description Pin created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostKeyPinMutation"];
+                };
+            };
+            /** @description Invalid endpoint, key type or known_hosts line */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Instance trust administration denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Missing or stale expected fingerprint */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    remove_ssh_host_key_pin: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoveSshHostKeyPinRequest"];
+            };
+        };
+        responses: {
+            /** @description Pin removed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SshHostKeyPinMutation"];
+                };
+            };
+            /** @description Invalid endpoint, key type or fingerprint */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Instance trust administration denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Pin not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale expected fingerprint */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -49935,6 +51335,60 @@ export interface operations {
             };
         };
     };
+    append_device_comments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Device id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostCommentsAppendPayload"];
+            };
+        };
+        responses: {
+            /** @description Device comments appended */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostCommentsResponse"];
+                };
+            };
+            /** @description Device not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Device comment append request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Device comment append request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_device_config_context: {
         parameters: {
             query?: never;
@@ -53605,6 +55059,15 @@ export interface operations {
             };
             /** @description IP address not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description IP assignment changed, or the address is still primary for a host when changing its family */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -70376,6 +71839,60 @@ export interface operations {
             };
         };
     };
+    append_virtual_machine_comments: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Virtual machine id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostCommentsAppendPayload"];
+            };
+        };
+        responses: {
+            /** @description Virtual machine comments appended */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostCommentsResponse"];
+                };
+            };
+            /** @description Virtual machine not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Virtual machine comment append request was rejected */
+            "4XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Virtual machine comment append request failed */
+            "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_virtual_machine_config_context: {
         parameters: {
             query?: never;
@@ -78462,6 +79979,50 @@ export interface operations {
             };
         };
     };
+    list_playbook_catalog: {
+        parameters: {
+            query?: {
+                /** @description The shipped catalogue (default) or the caller's readable job templates. */
+                source?: components["schemas"]["CatalogSubset"] | null;
+                search?: string | null;
+                limit?: number | null;
+                offset?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog page */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybookCatalogPage"];
+                };
+            };
+            /** @description No read access to the builtin catalog project */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Catalog item changed while the page was built */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     get_builtin_job_template: {
         parameters: {
             query?: never;
@@ -78561,6 +80122,44 @@ export interface operations {
             };
             /** @description Authentication required */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    default_execution_environment: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Default execution environment */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybookExecutionEnvironment"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -79213,7 +80812,13 @@ export interface operations {
     };
     get_job_template_vars_schema: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description The project revision the caller previewed. When supplied, the selected
+                 *     revision must still be this one and must be readable.
+                 */
+                expected_revision_id?: string | null;
+            };
             header?: never;
             path: {
                 /** @description Job template ID */
@@ -79232,7 +80837,16 @@ export interface operations {
                     "application/json": components["schemas"]["JobTemplateVarsSchema"];
                 };
             };
-            /** @description Not found */
+            /** @description No read access to the job template, its project or the selected revision */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Job template or selected project revision not found */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -79240,6 +80854,105 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
+            };
+            /** @description The selected project revision moved away from the expectation */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    confirm_managed_launch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmManagedLaunchRequest"];
+            };
+        };
+        responses: {
+            /** @description The created run group */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PlaybookRunGroupCreated"];
+                };
+            };
+            /** @description Invalid managed launch selection or proof */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Launch selection no longer matches the preview */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    preview_managed_launch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManagedLaunchInput"];
+            };
+        };
+        responses: {
+            /** @description Exact launch selection and proof */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedLaunchPreview"];
+                };
+            };
+            /** @description Invalid managed launch selection */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Selected revision changed */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -79569,6 +81282,56 @@ export interface operations {
             };
         };
     };
+    get_project_source_authority: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Project ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Project source credential authority */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProjectSourceAuthorityResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
     sync_project: {
         parameters: {
             query?: never;
@@ -79612,7 +81375,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Project, environment, controller or secret delegation denied */
+            /** @description Project, execution environment, site runner or credential access denied */
             403: {
                 headers: {
                     [name: string]: unknown;
@@ -79630,7 +81393,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorResponse"];
                 };
             };
-            /** @description Project or base revision changed during acquisition */
+            /** @description Acquisition inputs changed, the site runner is busy, or a linked job cannot use the acquired revision */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -79657,6 +81420,8 @@ export interface operations {
                 template_id?: string | null;
                 /** @description Comma-separated run statuses; matches any (`IN`). */
                 status?: string | null;
+                /** @description Restrict history to the run groups of one schedule. */
+                schedule_id?: string | null;
                 limit?: number | null;
                 offset?: number | null;
                 /** @description Logical sort column key (allowlisted; unknown keys are rejected). */
@@ -80199,6 +81964,65 @@ export interface operations {
             };
             /** @description Run group not found */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    get_repeat_managed_launch_draft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Playbook run group ID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Repeat prefill */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RepeatManagedLaunchDraft"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Access denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run group not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Run group is not failed or timed out */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -80817,6 +82641,35 @@ export interface operations {
             };
             /** @description Bad request */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    list_selectable_site_runners: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Site runners the caller may select */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectableSiteRunnerList"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -81832,7 +83685,10 @@ export interface operations {
     };
     create_mapping_configuration_version: {
         parameters: {
-            query?: never;
+            query: {
+                /** @description Exact editable base version */
+                expected_version: number;
+            };
             header?: never;
             path: {
                 /** @description Provider id */
@@ -82429,7 +84285,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": unknown;
+                    "application/json": components["schemas"]["ProviderValidationResponse"];
                 };
             };
             /** @description Provider validation request was rejected */
@@ -83137,6 +84993,127 @@ export interface operations {
             };
         };
     };
+    get_binding_preparation: {
+        parameters: {
+            query: {
+                /** @description Transport identity of the source the binding belongs to. */
+                provider_id: string;
+                /** @description Source resource kind, for example `dcim.sites`. */
+                source_entity: string;
+                /** @description External identity in that source kind. */
+                external_id: string;
+                /** @description Canonical native content type, for example `dcim.site`. */
+                object_type: string;
+                /** @description Native object ID in the current binding. */
+                object_id: string;
+                /** @description Proposed replacement of the same native type, within the same source domain. */
+                proposed_object_id?: string | null;
+                operation?: string | null;
+                rule_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only binding preparation */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BindingPreparation"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    post_binding_command: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LinkCommandRequest"];
+            };
+        };
+        responses: {
+            /** @description Applied binding */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LinkReceipt"];
+                };
+            };
+            /** @description Invalid request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Command refused or stale */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_conflicts: {
         parameters: {
             query: {
@@ -83212,13 +85189,13 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Reachable recorded discrepancy */
+            /** @description Reachable recorded discrepancies */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ConflictObjectLink"];
+                    "application/json": components["schemas"]["ConflictObjectLink"][];
                 };
             };
             /** @description Invalid request */
@@ -84200,6 +86177,65 @@ export interface operations {
             };
             /** @description Sync mapping configuration update failed */
             "5XX": {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+        };
+    };
+    preview_prospective_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Exact '<logical_id>:<version_id>' mapping version */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Read-only prospective create plan or blockers */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProspectiveCreatePreviewResponse"];
+                };
+            };
+            /** @description Source read or native CREATE denied */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Mapping version not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Stale version, credential or occupied identity */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponse"];
+                };
+            };
+            /** @description Preview refused */
+            "4XX": {
                 headers: {
                     [name: string]: unknown;
                 };

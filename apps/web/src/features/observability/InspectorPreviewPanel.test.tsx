@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
+import en from "@/shared/i18n/locales/en";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import { ApiError } from "@/shared/api/client";
 import { CONNECTION_TARGETS_QUERY_KEY } from "@/features/connections/api";
@@ -68,7 +69,7 @@ describe("InspectorPreviewPanel", () => {
     renderPanel(monitoringOnly);
 
     expect(api.listConnectionTargets).not.toHaveBeenCalled();
-    expect(screen.getByText("You don't have access to this section")).toBeInTheDocument();
+    expect(screen.getByText(en.accessDenied.title)).toBeInTheDocument();
     expect(screen.getByRole("combobox")).toBeDisabled();
     expect(screen.queryByTestId("host-preview")).toBeNull();
     // Not a false empty picker: no "nothing to choose" message.
@@ -85,7 +86,7 @@ describe("InspectorPreviewPanel", () => {
     fireEvent.click(await screen.findByRole("option", { name: /edge-1/i }));
 
     expect(screen.getByTestId("host-preview")).toHaveTextContent("edge-1");
-    expect(screen.queryByText("You don't have access to this section")).toBeNull();
+    expect(screen.queryByText(en.accessDenied.title)).toBeNull();
   });
 
   it("drops prewarmed target labels when READ CONNECTION_TARGET is revoked", () => {
@@ -93,7 +94,7 @@ describe("InspectorPreviewPanel", () => {
       client.setQueryData(CONNECTION_TARGETS_QUERY_KEY, { items: [target] });
     });
 
-    expect(screen.getByText("You don't have access to this section")).toBeInTheDocument();
+    expect(screen.getByText(en.accessDenied.title)).toBeInTheDocument();
     expect(screen.getByRole("combobox")).toBeDisabled();
     expect(screen.queryByText("edge-1")).toBeNull();
     expect(api.listConnectionTargets).not.toHaveBeenCalled();
@@ -108,7 +109,7 @@ describe("InspectorPreviewPanel", () => {
     });
 
     await waitFor(() =>
-      expect(screen.getByText("You don't have access to this section")).toBeInTheDocument(),
+      expect(screen.getByText(en.accessDenied.title)).toBeInTheDocument(),
     );
     expect(screen.queryByTestId("host-preview")).toBeNull();
     expect(screen.queryByText("edge-1")).toBeNull();

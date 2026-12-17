@@ -69,6 +69,17 @@ function updateSelectedService() {
   });
 }
 
+function appendAddress(button, url) {
+  const parts = url.split(".");
+  const nodes = [];
+  parts.forEach((part, index) => {
+    const last = index === parts.length - 1;
+    nodes.push(document.createTextNode(last ? part : `${part}.`));
+    if (index < parts.length - 2) nodes.push(document.createElement("wbr"));
+  });
+  button.replaceChildren(...nodes);
+}
+
 async function renderServices() {
   const services = await invoke("get_services");
   serviceList.replaceChildren();
@@ -79,7 +90,7 @@ async function renderServices() {
     open.type = "button";
     open.className = "saved-service-open";
     open.dataset.url = url;
-    open.textContent = url;
+    appendAddress(open, url);
     open.addEventListener("click", () => void openService(url));
     const remove = document.createElement("button");
     remove.type = "button";

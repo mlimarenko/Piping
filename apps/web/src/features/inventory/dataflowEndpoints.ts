@@ -90,18 +90,22 @@ export function dataflowEndpointSupportsMembershipPreview(endpoint: Pick<Dataflo
   return ["host", "service", "group", "range", "tag", "addressgroup"].includes(DATAFLOW_ENDPOINTS[endpoint.object_type].kind);
 }
 
-/** Mirrors the mutation boundary: returns an i18n key for the first invalid field. */
-export function dataflowEndpointError(endpoint: DataflowEndpoint): string | undefined {
+export interface EndpointError {
+  field: "object_type" | "object_id" | "tag_object_type" | "address_mode" | "ipaddresses";
+  message: string;
+}
+
+export function dataflowEndpointError(endpoint: DataflowEndpoint): EndpointError | undefined {
   const kind = DATAFLOW_ENDPOINTS[endpoint.object_type].kind;
-  if (endpoint.object_type === "extras.tag" && !endpoint.tag_object_type) return "dataflows.tagScopeError";
-  if (endpoint.object_type === "extras.tag" && endpoint.address_mode === "selected") return "dataflows.tagModeError";
-  if (endpoint.tag_object_type && endpoint.object_type !== "extras.tag") return "dataflows.tagScopeError";
-  if ((kind === "range" || kind === "addressgroup") && (endpoint.address_mode ?? "default") !== "default") return "dataflows.fixedAddressModeError";
-  if (endpoint.address_mode === "oob" && endpoint.object_type !== "dcim.device" && !(endpoint.object_type === "extras.tag" && endpoint.tag_object_type === "dcim.device")) return "dataflows.oobModeError";
+  if (kind === "tag" && !endpoint.tag_object_type) return { field: "tag_object_type", message: "dataflows.tagScopeError" };
+  if (kind === "tag" && endpoint.address_mode === "selected") return { field: "address_mode", message: "dataflows.tagModeError" };
+  if (endpoint.tag_object_type && kind !== "tag") return { field: "object_type", message: "dataflows.tagScopeError" };
+  if ((kind === "range" || kind === "addressgroup") && (endpoint.address_mode ?? "default") !== "default") return { field: "object_type", message: "dataflows.fixedAddressModeError" };
+  if (endpoint.address_mode === "oob" && endpoint.object_type !== "dcim.device" && !(kind === "tag" && endpoint.tag_object_type === "dcim.device")) return { field: "address_mode", message: "dataflows.oobModeError" };
+  if (kind !== "all" && kind !== "internet" && !endpoint.object_id) return { field: "object_id", message: "dataflows.endpointError" };
   if (endpoint.address_mode === "selected") {
-    if (!endpoint.ipaddresses?.length) return "dataflows.addressError";
-    if (endpoint.ipaddresses.length > 32) return "dataflows.addressLimitError";
+    if (!endpoint.ipaddresses?.length) return { field: "ipaddresses", message: "dataflows.addressError" };
+    if (endpoint.ipaddresses.length > 32) return { field: "ipaddresses", message: "dataflows.addressLimitError" };
   }
-  if (!["all", "internet"].includes(kind) && !endpoint.object_id) return "dataflows.endpointError";
   return undefined;
 }

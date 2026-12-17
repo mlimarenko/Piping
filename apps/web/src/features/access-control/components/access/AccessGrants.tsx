@@ -119,7 +119,6 @@ const AccessGrants = () => {
                 onValueChange={setRole}
                 placeholder={t("accessControl.grants.selectRole")}
                 searchPlaceholder={t("search")}
-                triggerClassName="h-9 text-sm"
               />
             </FormField>
             <div className="flex items-center pb-0.5"><ArrowRight className="h-4 w-4 text-muted-foreground" /></div>
@@ -148,7 +147,6 @@ const AccessGrants = () => {
                 onValueChange={setSubject}
                 placeholder={t("accessControl.grants.selectSubject")}
                 searchPlaceholder={t("search")}
-                triggerClassName="h-9 text-sm"
               />
             </FormField>
             <Button

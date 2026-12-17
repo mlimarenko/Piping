@@ -79,7 +79,7 @@ const AccessRoles = () => {
           <FormFieldControl><Input id="access-roles-name" disabled={submitting} aria-invalid={!!nameError} value={name} onChange={e => { if (!submitting) { setName(e.target.value); setNameError(""); } }} placeholder={t("accessControl.roles.roleNamePlaceholder")} maxLength={100} /></FormFieldControl>
         </FormField>
         <FormField htmlFor="access-roles-description" label={t("description")}>
-          <Textarea id="access-roles-description" disabled={submitting} value={description} onChange={e => { if (!submitting) setDescription(e.target.value); }} placeholder={t("configContexts.describe")} maxLength={500} />
+          <Textarea id="access-roles-description" disabled={submitting} value={description} onChange={e => { if (!submitting) setDescription(e.target.value); }} maxLength={500} />
         </FormField>
       </FormSection>
     </EntityEditorHost>

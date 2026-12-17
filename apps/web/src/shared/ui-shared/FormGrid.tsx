@@ -35,7 +35,7 @@ const FormGrid = ({ className, children, ...rest }: FormGridProps) => (
   <FormRowGridContext.Provider value>
     <div
       data-slot="form-grid"
-      className={cn("grid [&>*]:row-span-3", className)}
+      className={cn("grid sm:[&>*]:row-span-3", className)}
       {...rest}
     >
       {children}

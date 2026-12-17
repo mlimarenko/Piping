@@ -14,8 +14,25 @@ FROM rust:1.100.0-bookworm AS builder
 ENV CARGO_INCREMENTAL=0
 WORKDIR /workspace
 
-# Cargo loads every workspace manifest even when building only the runner.
-COPY . .
+# Cargo loads the workspace manifests and discovers the implicit sync lib
+# target even though this build only compiles the runner and contracts.
+COPY Cargo.toml Cargo.lock rust-toolchain.toml LICENSE ./
+COPY apps/api/Cargo.toml apps/api/
+COPY crates/inventory-domain/Cargo.toml crates/inventory-domain/
+COPY crates/monitoring/Cargo.toml crates/monitoring/
+COPY crates/sync/Cargo.toml crates/sync/
+COPY crates/sync/src/lib.rs crates/sync/src/
+
+COPY crates/contracts/Cargo.toml crates/contracts/
+COPY crates/contracts/src/ crates/contracts/src/
+COPY apps/ansible-runner/Cargo.toml apps/ansible-runner/
+COPY apps/ansible-runner/src/ apps/ansible-runner/src/
+COPY apps/ansible-runner/docker/acquire.py \
+     apps/ansible-runner/docker/execute.py \
+     apps/ansible-runner/docker/kube_bootstrap.py \
+     apps/ansible-runner/docker/
+COPY apps/ansible-runner/docker/callback_plugins/piping_space_structured.py \
+     apps/ansible-runner/docker/callback_plugins/
 RUN cargo build --locked --release -p piping-ansible-runner
 
 FROM docker:29.9.3-cli AS docker-client

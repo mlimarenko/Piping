@@ -13,6 +13,8 @@ import {
 interface EntityLocalContextSectionProps {
   /** The entity's stored `local_context_data` (arbitrary JSON), if any. */
   localContextData: unknown;
+  /** Reports whether the JSON editor differs from its stored value. */
+  onDirtyChange?: (dirty: boolean) => void;
   /** Imperative handle the host dialog calls on save. */
   onRegister: (handle: EntityLocalContextHandle) => void;
 }
@@ -51,6 +53,7 @@ function seedFrom(value: unknown): string {
  */
 const EntityLocalContextSection = ({
   localContextData,
+  onDirtyChange,
   onRegister,
 }: EntityLocalContextSectionProps) => {
   const { t } = useTranslation();
@@ -77,6 +80,10 @@ const EntityLocalContextSection = ({
   useEffect(() => {
     onRegister({ buildPayload });
   }, [onRegister, buildPayload]);
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
 
   return (
     <FormSection title={t("configContexts.local.label")} description={t("configContexts.local.hint")} action={
@@ -108,6 +115,7 @@ const EntityLocalContextSection = ({
         </div>
       }>
       <Textarea
+        id="local-context"
         className={cn(
           "font-mono text-sm min-h-[120px] resize-y border-border bg-background",
           !valid && "border-status-negative/40 focus-visible:ring-status-negative/40",

@@ -19,7 +19,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgRow;
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -89,6 +89,24 @@ pub struct HostKeyPin {
     pub fingerprint: String,
     pub created_at: DateTime<Utc>,
     pub last_seen_at: DateTime<Utc>,
+}
+
+/// Which deliberate change an administrator made to one pin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifiedPinChange {
+    /// The exact `(host, port, key_type)` row did not exist and was inserted.
+    Created,
+    /// The existing row was replaced after its expected fingerprint matched.
+    Replaced,
+}
+
+/// Result of recording one already verified public host key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedHostKeyPin {
+    pub pin: HostKeyPin,
+    /// Fingerprint that was stored before the replacement. Never the raw key.
+    pub previous_fingerprint: Option<String>,
+    pub change: VerifiedPinChange,
 }
 
 /// Parse one OpenSSH `known_hosts` line into canonical fields.
@@ -198,23 +216,17 @@ pub fn known_hosts_lines_from_payload(payload: &serde_json::Value) -> Vec<String
         .unwrap_or_default()
 }
 
-/// The exact SQL an operator runs to remove the pin that refused a host key.
-/// The host is single-quote-escaped because it arrives from a payload.
-pub fn delete_pin_statement(host: &str, port: u16) -> String {
-    let escaped = host.replace('\'', "''");
-    format!("DELETE FROM public.ssh_host_key_pin WHERE host = '{escaped}' AND port = {port};")
-}
-
 /// Operator-facing text for a host key that does not match its stored pin.
 /// Names the exact `host:port` and stored fingerprint, and the only sanctioned
-/// repair: verify the host out of band, delete the pin, reconnect.
+/// repair: verify the host out of band, then use the authenticated admin
+/// host-pin API to compare-and-remove or compare-and-replace the pin.
 pub fn mismatch_diagnosis(host: &str, port: u16, stored_fingerprint: &str) -> String {
     format!(
         "SSH host key mismatch for {host}:{port}: the presented key does not match the pinned \
          fingerprint {stored_fingerprint}. The pin is authoritative and is never overwritten \
-         silently. Verify the host out of band, then delete the pinned row with `{}` and \
-         reconnect to record the verified key. The sanctioned repair is `delete_pins`.",
-        delete_pin_statement(host, port)
+         silently. Verify the host out of band, then use the authenticated admin host-pin API \
+         `DELETE /api/v1/admin/ssh-host-key-pins` with the stored fingerprint (or `PUT` to \
+         compare-and-replace it), and reconnect to record the verified key."
     )
 }
 
@@ -257,19 +269,34 @@ pub fn write_seed_file(path: &Path, lines: &[String]) -> Result<(), HostKeyPinEr
 /// Read every pin for `host`/`port`, ordered by key type. The host is
 /// normalized to lowercase to match the stored form.
 pub async fn fetch_pins(pool: &PgPool, host: &str, port: u16) -> Result<Vec<HostKeyPin>, AppError> {
-    let normalized = host.to_ascii_lowercase();
-    let rows = sqlx::query(
-        "SELECT id, host, port, key_type, known_hosts_line, fingerprint, created_at, last_seen_at \
-         FROM public.ssh_host_key_pin \
-         WHERE host = $1 AND port = $2 \
-         ORDER BY key_type",
-    )
-    .bind(&normalized)
-    .bind(i32::from(port))
-    .fetch_all(pool)
-    .await
-    .map_err(|error| database_error("fetch SSH host key pins", error))?;
+    fetch_pins_on(pool, host, port, false).await
+}
 
+async fn fetch_pins_on<'e>(
+    executor: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+    host: &str,
+    port: u16,
+    locked: bool,
+) -> Result<Vec<HostKeyPin>, AppError> {
+    let mut query = sqlx::QueryBuilder::new(
+        "SELECT id, host, port, key_type, known_hosts_line, fingerprint, created_at, last_seen_at \
+         FROM public.ssh_host_key_pin WHERE host = ",
+    );
+    query
+        .push_bind(host.to_ascii_lowercase())
+        .push(" AND port = ")
+        .push_bind(i32::from(port))
+        .push(" ORDER BY key_type");
+    if locked {
+        query.push(" FOR SHARE NOWAIT");
+    }
+    let rows = query.build().fetch_all(executor).await.map_err(|error| {
+        if locked {
+            crate::errors::classify_sqlx_nowait_error(error)
+        } else {
+            database_error("fetch SSH host key pins", error)
+        }
+    })?;
     rows.iter().map(row_to_pin).collect()
 }
 
@@ -281,6 +308,17 @@ pub async fn resolve_seed_lines(
     port: u16,
 ) -> Result<Vec<String>, AppError> {
     let pins = fetch_pins(pool, host, port).await?;
+    Ok(seed_lines_from_pins(&pins))
+}
+
+/// Keep observed trust anchors from being removed while the caller commits.
+/// A new key type can add a pin but cannot replace an existing key.
+pub async fn resolve_seed_lines_locked(
+    connection: &mut sqlx::PgConnection,
+    host: &str,
+    port: u16,
+) -> Result<Vec<String>, AppError> {
+    let pins = fetch_pins_on(connection, host, port, true).await?;
     Ok(seed_lines_from_pins(&pins))
 }
 
@@ -299,8 +337,7 @@ pub fn seed_lines_from_pins(pins: &[HostKeyPin]) -> Vec<String> {
 /// Pinning is trust-on-first-use: an existing `(host, port, key_type)` row
 /// keeps its `known_hosts_line` and `fingerprint`; a later observation of a
 /// different key only bumps `last_seen_at`. The stored key is therefore never
-/// overwritten silently, and recovery stays the deliberate operator action
-/// [`delete_pins`].
+/// overwritten silently, and recovery is the authenticated admin host-pin API.
 pub async fn upsert_lines(pool: &PgPool, lines: &[String]) -> Result<(), AppError> {
     let mut transaction = pool
         .begin()
@@ -335,8 +372,293 @@ pub async fn upsert_lines(pool: &PgPool, lines: &[String]) -> Result<(), AppErro
     Ok(())
 }
 
+/// Whether `host` is one exact endpoint token: a hostname or IP literal, not an
+/// OpenSSH pattern, selector list, hashed name or option-looking value.
+///
+/// This is the same boundary as the native host-key endpoint validator, kept
+/// here because the admin host-pin contract must reject `*`, `?`, comma lists
+/// and `|...|` hashed names before they reach the store.
+pub fn is_exact_host_token(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && !host.starts_with('-')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".:-_".contains(&c))
+        && (!host.contains(':') || host.parse::<Ipv6Addr>().is_ok())
+        && (host.contains(':')
+            || host.trim_end_matches('.').split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            }))
+}
+
+/// Normalize the exact endpoint host an administrator named.
+pub fn normalize_pin_host(host: &str) -> Result<String, AppError> {
+    let host = host.trim().to_ascii_lowercase();
+    if !is_exact_host_token(&host) {
+        return Err(AppError::Validation(
+            "host must be an exact hostname or IP address".to_string(),
+        ));
+    }
+    Ok(host)
+}
+
+/// Normalize the exact key type an administrator named.
+pub fn normalize_pin_key_type(key_type: &str) -> Result<String, AppError> {
+    let key_type = key_type.trim();
+    if key_type.is_empty()
+        || key_type.len() > 64
+        || key_type
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::Validation(
+            "key_type must be one non-empty token".to_string(),
+        ));
+    }
+    Ok(key_type.to_string())
+}
+
+/// Reject a zero port before it reaches the store.
+pub fn validate_pin_port(port: u16) -> Result<(), AppError> {
+    if port == 0 {
+        return Err(AppError::Validation(
+            "port must be between 1 and 65535".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate an already verified public key line and its exact selector.
+///
+/// The line is authoritative for the public key, fingerprint, host and port.
+/// The administrator must name the same host, port and key type explicitly, so
+/// a line for one endpoint can never be stored under another. No raw key is
+/// returned in an error or audit record.
+fn validate_verified_pin_request(
+    host: &str,
+    port: u16,
+    key_type: &str,
+    known_hosts_line: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<(KnownHostLine, String, String, Option<String>), AppError> {
+    let host = normalize_pin_host(host)?;
+    validate_pin_port(port)?;
+    let key_type = normalize_pin_key_type(key_type)?;
+    let expected = normalize_expected_fingerprint(expected_fingerprint)?;
+    let parsed = parse_known_hosts_line(known_hosts_line)
+        .map_err(|error| AppError::Validation(format!("invalid SSH known_hosts line: {error}")))?;
+    if parsed.host != host || parsed.port != port || parsed.key_type != key_type {
+        return Err(AppError::Validation(
+            "known_hosts line does not match the requested host, port and key type".to_string(),
+        ));
+    }
+    Ok((parsed, host, key_type, expected))
+}
+
+fn normalize_expected_fingerprint(value: Option<&str>) -> Result<Option<String>, AppError> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(rest) = value.strip_prefix("SHA256:") else {
+        return Err(AppError::Validation(
+            "expected_fingerprint must be a SHA256 fingerprint".to_string(),
+        ));
+    };
+    if rest.len() != 43
+        || !rest
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/')
+    {
+        return Err(AppError::Validation(
+            "expected_fingerprint must be a SHA256 fingerprint".to_string(),
+        ));
+    }
+    Ok(Some(value.to_string()))
+}
+
+fn classify_pin_insert_error(error: sqlx::Error) -> AppError {
+    if error
+        .as_database_error()
+        .is_some_and(|database| database.is_unique_violation())
+    {
+        AppError::Conflict(
+            "SSH host key pin already exists; retry with its current fingerprint".to_string(),
+        )
+    } else {
+        database_error("insert SSH host key pin", error)
+    }
+}
+
+const PIN_COLUMNS: &str =
+    "id, host, port, key_type, known_hosts_line, fingerprint, created_at, last_seen_at";
+
+/// Record one already verified public host key for an exact endpoint and key
+/// type. This is the administrator path that does not probe the host.
+///
+/// A new row needs no expected fingerprint. Replacing an existing row requires
+/// the current fingerprint; a missing or stale value fails closed with a
+/// conflict, never an overwrite. The caller owns the surrounding transaction so
+/// its audit record commits with the pin change.
+pub async fn record_verified_pin(
+    conn: &mut PgConnection,
+    host: &str,
+    port: u16,
+    key_type: &str,
+    known_hosts_line: &str,
+    expected_fingerprint: Option<&str>,
+) -> Result<RecordedHostKeyPin, AppError> {
+    let (parsed, host, key_type, expected) = validate_verified_pin_request(
+        host,
+        port,
+        key_type,
+        known_hosts_line,
+        expected_fingerprint,
+    )?;
+
+    let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {PIN_COLUMNS} FROM public.ssh_host_key_pin \
+          WHERE host = $1 AND port = $2 AND key_type = $3 FOR UPDATE"
+    )))
+    .bind(&host)
+    .bind(i32::from(port))
+    .bind(&key_type)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error("select SSH host key pin", error))?
+    .as_ref()
+    .map(row_to_pin)
+    .transpose()?;
+
+    match existing {
+        Some(existing) => {
+            let Some(expected) = expected else {
+                return Err(AppError::Conflict(
+                    "SSH host key pin already exists; supply expected_fingerprint to replace it"
+                        .to_string(),
+                ));
+            };
+            if expected != existing.fingerprint {
+                return Err(AppError::Conflict(
+                    "SSH host key pin changed; expected_fingerprint is stale".to_string(),
+                ));
+            }
+            let updated = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE public.ssh_host_key_pin \
+                    SET known_hosts_line = $3, fingerprint = $4, last_seen_at = now() \
+                  WHERE id = $1 AND fingerprint = $2 \
+              RETURNING {PIN_COLUMNS}"
+            )))
+            .bind(existing.id)
+            .bind(&existing.fingerprint)
+            .bind(&parsed.line)
+            .bind(&parsed.fingerprint)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|error| database_error("replace SSH host key pin", error))?;
+            let Some(row) = updated else {
+                return Err(AppError::Conflict(
+                    "SSH host key pin changed; expected_fingerprint is stale".to_string(),
+                ));
+            };
+            Ok(RecordedHostKeyPin {
+                pin: row_to_pin(&row)?,
+                previous_fingerprint: Some(existing.fingerprint),
+                change: VerifiedPinChange::Replaced,
+            })
+        }
+        None => {
+            if expected.is_some() {
+                return Err(AppError::Conflict(
+                    "SSH host key pin does not exist; expected_fingerprint cannot match"
+                        .to_string(),
+                ));
+            }
+            let inserted = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO public.ssh_host_key_pin \
+                     (host, port, key_type, known_hosts_line, fingerprint) \
+                 VALUES ($1, $2, $3, $4, $5) \
+              RETURNING {PIN_COLUMNS}"
+            )))
+            .bind(&host)
+            .bind(i32::from(port))
+            .bind(&key_type)
+            .bind(&parsed.line)
+            .bind(&parsed.fingerprint)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(classify_pin_insert_error)?;
+            Ok(RecordedHostKeyPin {
+                pin: row_to_pin(&inserted)?,
+                previous_fingerprint: None,
+                change: VerifiedPinChange::Created,
+            })
+        }
+    }
+}
+
+/// Remove one pin after the administrator confirms its exact fingerprint.
+///
+/// A stale or missing expected fingerprint fails closed. The caller owns the
+/// surrounding transaction so its audit record commits with the removal.
+pub async fn remove_verified_pin(
+    conn: &mut PgConnection,
+    host: &str,
+    port: u16,
+    key_type: &str,
+    expected_fingerprint: &str,
+) -> Result<HostKeyPin, AppError> {
+    let host = normalize_pin_host(host)?;
+    validate_pin_port(port)?;
+    let key_type = normalize_pin_key_type(key_type)?;
+    let expected = normalize_expected_fingerprint(Some(expected_fingerprint))?
+        .ok_or_else(|| AppError::Validation("expected_fingerprint is required".to_string()))?;
+
+    let existing = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {PIN_COLUMNS} FROM public.ssh_host_key_pin \
+          WHERE host = $1 AND port = $2 AND key_type = $3 FOR UPDATE"
+    )))
+    .bind(&host)
+    .bind(i32::from(port))
+    .bind(&key_type)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error("select SSH host key pin", error))?
+    .as_ref()
+    .map(row_to_pin)
+    .transpose()?;
+    let Some(existing) = existing else {
+        return Err(AppError::NotFound("SSH host key pin not found".to_string()));
+    };
+    if expected != existing.fingerprint {
+        return Err(AppError::Conflict(
+            "SSH host key pin changed; expected_fingerprint is stale".to_string(),
+        ));
+    }
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM public.ssh_host_key_pin \
+          WHERE id = $1 AND fingerprint = $2 \
+      RETURNING {PIN_COLUMNS}"
+    )))
+    .bind(existing.id)
+    .bind(&existing.fingerprint)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|error| database_error("remove SSH host key pin", error))?;
+    let Some(row) = deleted else {
+        return Err(AppError::Conflict(
+            "SSH host key pin changed; expected_fingerprint is stale".to_string(),
+        ));
+    };
+    row_to_pin(&row)
+}
+
 /// Delete every pin for `host`/`port` and return how many rows were removed.
-/// This is the only sanctioned recovery from a key mismatch.
+/// Internal test/cleanup helper for the store. Operator recovery is the
+/// authenticated admin host-pin API, never direct SQL.
 pub async fn delete_pins(pool: &PgPool, host: &str, port: u16) -> Result<u64, AppError> {
     let normalized = host.to_ascii_lowercase();
     let result = sqlx::query("DELETE FROM public.ssh_host_key_pin WHERE host = $1 AND port = $2")
@@ -451,6 +773,110 @@ mod tests {
     }
 
     #[test]
+    fn verified_pin_request_binds_the_exact_endpoint_and_key_type() {
+        let line = format!("10.0.0.5 ssh-ed25519 {ED25519_BLOB}");
+        let (parsed, host, key_type, expected) =
+            validate_verified_pin_request("10.0.0.5", 22, "ssh-ed25519", &line, None)
+                .expect("exact endpoint and key type are accepted");
+        assert_eq!(host, "10.0.0.5");
+        assert_eq!(key_type, "ssh-ed25519");
+        assert_eq!(
+            parsed.fingerprint,
+            fingerprint_from_blob(ED25519_BLOB).unwrap()
+        );
+        assert_eq!(expected, None);
+
+        for (host, port, key_type) in [
+            ("10.0.0.6", 22, "ssh-ed25519"),
+            ("10.0.0.5", 2222, "ssh-ed25519"),
+            ("10.0.0.5", 22, "ssh-rsa"),
+        ] {
+            let error = validate_verified_pin_request(host, port, key_type, &line, None)
+                .expect_err("a mismatched selector must be refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not match the requested host, port and key type"),
+                "the refusal must name the selector mismatch: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn verified_pin_request_rejects_a_malformed_expected_fingerprint() {
+        let line = format!("10.0.0.5 ssh-ed25519 {ED25519_BLOB}");
+        let fingerprint = fingerprint_from_blob(ED25519_BLOB).unwrap();
+
+        let accepted =
+            validate_verified_pin_request("10.0.0.5", 22, "ssh-ed25519", &line, Some(&fingerprint))
+                .expect("a canonical SHA256 fingerprint is accepted");
+        assert_eq!(accepted.3.as_deref(), Some(fingerprint.as_str()));
+
+        let blank =
+            validate_verified_pin_request("10.0.0.5", 22, "ssh-ed25519", &line, Some("   "))
+                .expect("blank expected fingerprint means create");
+        assert_eq!(blank.3, None);
+
+        for malformed in ["sha256:short", "SHA256:short", "MD5:abc"] {
+            let error = validate_verified_pin_request(
+                "10.0.0.5",
+                22,
+                "ssh-ed25519",
+                &line,
+                Some(malformed),
+            )
+            .expect_err("a malformed expected fingerprint must be refused");
+            assert!(
+                error
+                    .to_string()
+                    .contains("expected_fingerprint must be a SHA256 fingerprint"),
+                "the refusal must name the fingerprint shape: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn verified_pin_selector_rejects_patterns_lists_and_whitespace_hosts_and_types() {
+        for host in [
+            "",
+            "   ",
+            "bad host",
+            "bad\thost",
+            "*",
+            "host?",
+            "host1,host2",
+            "|1|hash|salt",
+            "[2001:db8::1]",
+            "-oProxyCommand=bad",
+        ] {
+            assert!(
+                normalize_pin_host(host).is_err(),
+                "host {host:?} must be refused"
+            );
+        }
+        for host in [
+            "host.example.org",
+            "HOST.example.org.",
+            "10.0.0.5",
+            "2001:db8::1",
+            "host_name.example",
+        ] {
+            assert!(
+                normalize_pin_host(host).is_ok(),
+                "exact endpoint host {host:?} must be accepted"
+            );
+        }
+        for key_type in ["", "  ", "ssh ed25519", "ssh\ted25519"] {
+            assert!(
+                normalize_pin_key_type(key_type).is_err(),
+                "key type {key_type:?} must be refused"
+            );
+        }
+        assert!(validate_pin_port(0).is_err());
+        assert!(validate_pin_port(22).is_ok());
+    }
+
+    #[test]
     fn mismatch_diagnosis_names_host_port_stored_fingerprint_and_repair() {
         let diagnosis = mismatch_diagnosis(
             "host.example.org",
@@ -466,14 +892,16 @@ mod tests {
             "diagnosis must name the stored fingerprint: {diagnosis}"
         );
         assert!(
-            diagnosis.contains(
-                "DELETE FROM public.ssh_host_key_pin WHERE host = 'host.example.org' AND port = 2222;"
-            ),
-            "diagnosis must name the executable repair SQL: {diagnosis}"
+            diagnosis.contains("/api/v1/admin/ssh-host-key-pins"),
+            "diagnosis must name the authenticated admin repair: {diagnosis}"
         );
         assert!(
-            diagnosis.contains("delete_pins"),
-            "diagnosis must name the repair (`delete_pins`): {diagnosis}"
+            diagnosis.contains("Verify the host out of band"),
+            "diagnosis must require out-of-band verification: {diagnosis}"
+        );
+        assert!(
+            !diagnosis.contains("DELETE FROM"),
+            "diagnosis must not direct SQL: {diagnosis}"
         );
         assert!(
             diagnosis.contains("reconnect"),

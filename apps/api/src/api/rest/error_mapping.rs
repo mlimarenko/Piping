@@ -459,6 +459,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn remote_pve_auth_failures_are_validation_400_not_local_401_or_403() {
+        for message in ["proxmox_sample:unauthorized", "proxmox_sample:forbidden"] {
+            let response = map_app_error_to_http(AppError::Validation(message.to_string()));
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body should be readable");
+            let payload: Value = serde_json::from_slice(&bytes).expect("valid json");
+            assert_eq!(payload["code"], "VALIDATION_ERROR");
+            assert_eq!(
+                payload["message"], message,
+                "the upstream source reason must stay visible"
+            );
+        }
+
+        // The local provider decision keeps its local 403; it is not the same
+        // contract as an upstream PVE refusal.
+        let local = map_app_error_to_http(AppError::Forbidden(
+            "inventory source read denied".to_string(),
+        ));
+        assert_eq!(local.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn template_field_validation_preserves_paths_without_input_values() {
         let response = map_app_error_to_http(AppError::ValidationFields(
             [("contacts.1.role_id".to_string(), "required".to_string())]

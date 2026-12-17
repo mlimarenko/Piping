@@ -5,6 +5,7 @@ import { render } from "@/test/pageChrome";
 import { AllPermissions } from "@/test/permissions";
 import { PermissionsContext } from "@/shared/auth/permissionsContext";
 import PageChrome from "@/shared/ui-shared/PageChrome";
+import en from "@/shared/i18n/locales/en";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import ConnectionsWorkspaceOutlet from "./ConnectionsWorkspaceOutlet";
 
@@ -68,7 +69,7 @@ describe("authenticated connections workspace lifetime", () => {
     expect(within(header).getByRole("heading", { level: 1 })).toHaveTextContent("Inventory");
     expect(within(header).getByRole("button", { name: "Create inventory" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    expect(within(header).getByRole("heading", { level: 1 })).toHaveTextContent("You don't have access to this section");
+    expect(within(header).getByRole("heading", { level: 1 })).toHaveTextContent(en.accessDenied.title);
     expect(screen.queryByRole("button", { name: "Create inventory" })).toBeNull();
   });
 });

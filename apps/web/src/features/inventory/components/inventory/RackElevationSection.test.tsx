@@ -177,7 +177,8 @@ describe("RackElevationSection", () => {
 
     // Valid slot U1..U2 rear enables save with preview
     fireEvent.change(posInput, { target: { value: "1" } });
-    fireEvent.change(faceSelect, { target: { value: "rear" } });
+    fireEvent.keyDown(faceSelect, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: en.inventory.rackElevation.faceRear }));
     expect(saveBtn).toBeEnabled();
     expect(within(form).getByRole("status")).toHaveTextContent("U1–U2");
 

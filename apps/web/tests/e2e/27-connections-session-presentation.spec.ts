@@ -1,14 +1,53 @@
-import type { WebSocketRoute } from "@playwright/test";
-import { apiRequest, captureLayoutThemes, expect, test, waitForConnectionsPageReady } from "./fixtures";
+import type { Page, WebSocketRoute } from "@playwright/test";
+import { apiRequest, captureLayoutThemes, chooseSelectOption, expect, openDemoSession, test, waitForConnectionsPageReady } from "./fixtures";
 
-test("programmatic Targets control deactivates retained inputs and clean close disables keyboard", async ({ page }, testInfo) => {
+const hosts = ["web-prod-01", "db-primary-01", "edge-router-01"];
+
+test("320px session controls leave the retained terminal and tabs usable", async ({ page }) => {
+  const sockets: string[] = [];
+  await page.routeWebSocket(/\/narrow-session-fixture\//, socket => {
+    sockets.push(socket.url());
+    socket.send("\r\nFixture terminal\r\n");
+  });
+  await page.addInitScript(() => {
+    (window as Window & { __PIPING_DETACHED_GROUP_HANDOFF__?: unknown }).__PIPING_DETACHED_GROUP_HANDOFF__ =
+      ["narrow-1", "narrow-2"].map((id, index) => ({
+        sessionId: id, hostId: id, hostName: `Narrow ${index + 1}`, protocol: "ssh",
+        websocketUrl: `ws://${location.host}/narrow-session-fixture/${id}`,
+      }));
+  });
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto("/connections/detached-group?ids=narrow-1,narrow-2");
+  const workspace = page.getByTestId("session-workspace");
+  const first = workspace.getByRole("tab", { name: "SSH Narrow 1", exact: true });
+  const second = workspace.getByRole("tab", { name: "SSH Narrow 2", exact: true });
+  const terminal = workspace.locator('[data-session-pane-viewer="narrow-1"]').getByTestId("live-terminal");
+  await expect(terminal).toBeVisible();
+  await expect.poll(() => sockets.length).toBe(2);
+  const original = await terminal.elementHandle();
+  const controlsBox = await workspace.locator("[data-session-controls]").boundingBox();
+  const terminalBox = await terminal.boundingBox();
+  expect(controlsBox).not.toBeNull();
+  expect(terminalBox).not.toBeNull();
+  expect(terminalBox!.y).toBeGreaterThanOrEqual(controlsBox!.y + controlsBox!.height);
+  await second.click();
+  await expect(terminal).toBeHidden();
+  await first.click();
+  await expect(terminal).toBeVisible();
+  expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
+  expect(sockets).toHaveLength(2);
+});
+
+async function observeDemoTerminal(page: Page) {
   const sockets: WebSocketRoute[] = [];
+  const closes: WebSocketRoute[] = [];
   await page.routeWebSocket(/\/terminal-focus-proof\//, socket => {
     sockets.push(socket);
+    socket.onClose(() => { closes.push(socket); });
     socket.send("\r\nSynthetic terminal\r\n");
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/connections");
+  await page.goto("/connections?lang=en");
   await waitForConnectionsPageReady(page);
   await page.evaluate(() => {
     const DemoWebSocket = window.WebSocket;
@@ -18,8 +57,54 @@ test("programmatic Targets control deactivates retained inputs and clean close d
       }
     };
   });
-  await page.getByTestId("quick-access-00000000-0000-4000-8001-000000000001").click();
-  await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().click();
+  await openDemoSession(page, "web-prod-01");
+  return { sockets, closes };
+}
+
+for (const width of [1440, 320]) {
+  test(`returning from the run journal preserves the SSH pane and focus at ${width}px`, async ({ page }, info) => {
+    const { sockets, closes } = await observeDemoTerminal(page);
+    await page.setViewportSize({ width, height: 900 });
+    const workspace = page.getByTestId("session-workspace");
+    const terminal = workspace.getByTestId("live-terminal");
+    const selected = workspace.getByRole("tab", { selected: true });
+    await expect(terminal).toBeVisible();
+    await expect.poll(() => sockets.length).toBe(1);
+    const original = await terminal.elementHandle();
+    const tab = await selected.elementHandle();
+    await selected.focus();
+
+    if (width === 320) await page.locator("#mobile-navigation-toggle").press("Enter");
+    const sidebar = page.locator('[data-slot="app-sidebar"]');
+    const automation = sidebar.getByRole("button", { name: "Automation", exact: true });
+    await automation.press("Enter");
+    await sidebar.getByRole("link", { name: "Playbooks", exact: true }).press("Enter");
+    await page.locator('a[href="/playbooks/runs"]').first().press("Enter");
+    const run = page.getByRole("button", { name: /Demo run/i }).first();
+    await run.press("Enter");
+    const journal = page.getByRole("region", { name: "Run detail" });
+    await expect(journal.getByRole("heading", { level: 2 })).toBeFocused();
+    await expect(journal.getByRole("region", { name: "Native run console" }).locator(".xterm-rows")).toContainText("PLAY RECAP");
+    await expect(terminal).toBeHidden();
+    await captureLayoutThemes(page, info.outputDir, `run-journal-${width}`);
+
+    await page.goBack();
+    await expect(run).toBeFocused();
+    await page.goBack();
+    await page.goBack();
+    await expect(page).toHaveURL(/\/connections(?:\?|$)/);
+    await expect(terminal).toBeVisible();
+    await expect(selected).toBeFocused();
+    expect(await selected.evaluate((element, saved) => element === saved, tab)).toBe(true);
+    expect(await terminal.evaluate((element, saved) => element === saved, original)).toBe(true);
+    expect(sockets).toHaveLength(1);
+    expect(closes).toHaveLength(0);
+    await captureLayoutThemes(page, info.outputDir, `retained-session-${width}`);
+  });
+}
+
+test("programmatic Targets control deactivates retained inputs and clean close disables keyboard", async ({ page }, testInfo) => {
+  const { sockets } = await observeDemoTerminal(page);
   await page.setViewportSize({ width: 390, height: 844 });
   const workspace = page.getByTestId("session-workspace");
   const terminal = workspace.getByTestId("live-terminal");
@@ -114,21 +199,18 @@ test("retained SSH terminal releases native focus when switching sessions", asyn
   await keyboard.click();
   const command = pane.locator('input[name="terminal-command"]');
   await expect(command).toBeFocused();
-  await page.getByRole("button", { name: "Switch session or playbook" }).click();
-  await page.getByRole("menuitemradio", { name: /Focus 2/ }).click();
+  await second.click();
   await expect(command).not.toBeFocused();
   await expect(terminal).toBeHidden();
   await expect(pane.getByRole("button", { name: /^(Show|Hide) keyboard$/, includeHidden: true })).toBeDisabled();
-  await page.getByRole("button", { name: "Switch session or playbook" }).click();
-  await page.getByRole("menuitemradio", { name: /Focus 1/ }).click();
+  await first.click();
   await expect(terminal).toBeVisible();
   expect(await terminal.evaluate((node, saved) => node === saved, original)).toBe(true);
   await pane.getByRole("button", { name: "More controls" }).click();
   await pane.getByRole("button", { name: "Direct terminal input" }).click();
   await pane.getByRole("button", { name: "Show keyboard" }).click();
   await expect(xterm).toBeFocused();
-  await page.getByRole("button", { name: "Switch session or playbook" }).click();
-  await page.getByRole("menuitemradio", { name: /Focus 2/ }).click();
+  await second.click();
   await expect(xterm).not.toBeFocused();
   await expect(terminal).toBeHidden();
   await expect(pane.getByRole("button", { name: /^(Show|Hide) keyboard$/, includeHidden: true })).toBeDisabled();
@@ -147,38 +229,40 @@ test("standalone split guard explains how to retain the existing work group", as
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`/connections/detached-group?ids=${ids.join(",")}`);
   const workspace = page.getByTestId("session-workspace");
-  const actions = workspace.getByRole("button", { name: "Pane 1 actions", exact: true });
+  const actions = workspace.getByRole("button", { name: "Session and panel actions", exact: true });
   await actions.focus();
   await actions.press("Enter");
-  await expect(page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true })).not.toHaveAttribute("aria-disabled", "true");
-  await page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 2" }).selectOption(ids[1]!);
+  const split = page.getByRole("menuitem", { name: "Split side by side", exact: true });
+  await expect(split).toBeEnabled();
+  await split.click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2" }), "SSH · Guard 2");
   const resize = workspace.getByRole("separator", { name: "Resize session panes" });
   await resize.press("ArrowRight");
   const ratio = await resize.getAttribute("aria-valuenow");
   await workspace.getByRole("tab", { name: "SSH Guard 3", exact: true }).click();
   await actions.focus();
-  await expect(actions).toHaveAccessibleDescription(/To change the layout, return to Work group/);
-  await expect(page.getByRole("tooltip")).toContainText("Splitting this session would replace the saved group.");
   await actions.press("Enter");
-  const blocked = page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true });
-  await expect(blocked).toHaveAttribute("aria-disabled", "true");
-  await expect(page.getByRole("menuitem", { name: "Split pane 1 stacked", exact: true })).toHaveAttribute("aria-disabled", "true");
-  await expect(page.getByRole("menu")).toContainText("To change the layout, return to Work group.");
+  const stacked = page.getByRole("menuitem", { name: "Split stacked", exact: true });
+  for (const item of [split, stacked]) {
+    await expect(item).toBeDisabled();
+    await expect(item).toHaveAccessibleDescription(/To change the layout, return to Work group/);
+  }
+  await expect(page.getByRole("menu").getByText(/Splitting this session would replace the saved group/)).toHaveCount(1);
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "split-guard-desktop");
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 390, height: 844 });
   await actions.press("Enter");
-  await expect(page.getByRole("menuitem", { name: "Split pane 1 stacked", exact: true })).toHaveAttribute("aria-disabled", "true");
+  await expect(stacked).toBeDisabled();
+  await expect(stacked).toHaveAccessibleDescription(/To change the layout, return to Work group/);
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "split-guard-phone");
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 1440, height: 900 });
   await workspace.getByRole("tab", { name: "Work group · 2", exact: true }).click();
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue(ids[0]!);
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue(ids[1]!);
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveText("SSH · Guard 1");
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveText("SSH · Guard 2");
   await expect(resize).toHaveAttribute("aria-valuenow", ratio!);
-  await actions.press("Enter");
-  await expect(page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true })).not.toHaveAttribute("aria-disabled", "true");
+  await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).press("Enter");
+  await expect(split).toBeEnabled();
 });
 
 test("group-member rail focus survives standalone navigation and preference rehydration", async ({ page }) => {
@@ -188,12 +272,11 @@ test("group-member rail focus survives standalone navigation and preference rehy
     return { found: preferences.has(key), value: preferences.get(key) };
   });
   await page.addInitScript(() => {
-    const fetch = window.fetch.bind(window);
     const store = (window as Window & { persistFixtureSetting?: (method: string, key: string, value?: unknown) => Promise<{ found: boolean; value: unknown }> }).persistFixtureSetting;
     if (!store) throw new Error("Preference backend fixture is not installed");
     // Preserve successful settings writes in a backend fixture across full page
     // reloads. Other APIs still use the demo backend; its reset is not a restore.
-    window.fetch = async (input, init) => {
+    const wrap = (fetch: typeof window.fetch): typeof window.fetch => async (input, init) => {
       const request = new Request(input instanceof Request ? input.clone() : input, init);
       const url = new URL(request.url);
       const response = await fetch(input, init);
@@ -211,28 +294,31 @@ test("group-member rail focus survives standalone navigation and preference rehy
       }
       return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
     };
+    // MSW installs its own fetch during startup, including after reload.
+    let current = wrap(window.fetch.bind(window));
+    Object.defineProperty(window, "fetch", { configurable: true, get: () => current, set: value => { current = wrap(value); } });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/connections");
   await waitForConnectionsPageReady(page);
   const workspace = page.getByTestId("session-workspace");
-  for (let index = 0; index < 3; index++) {
-    await page.getByTestId(/^quick-access-/).nth(index).click();
-    await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().click();
+  for (const [index, host] of hosts.entries()) {
+    await openDemoSession(page, host);
     await expect(workspace.locator("[data-session-pane-viewer]")).toHaveCount(index + 1);
   }
   const ids = await workspace.locator("[data-session-pane-viewer]").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-session-pane-viewer")!));
-  await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 1" }).selectOption(ids[0]!);
-  await workspace.getByRole("combobox", { name: "Session in pane 2" }).selectOption(ids[1]!);
+  await workspace.getByRole("button", { name: "Session and panel actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Split side by side", exact: true }).click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 1" }), `SSH · ${hosts[0]}`);
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2" }), `SSH · ${hosts[1]}`);
   await workspace.getByRole("button", { name: "Pane 2 actions", exact: true }).click();
   await page.getByRole("menuitem", { name: "Maximize pane", exact: true }).click();
   const savedPanel = () => preferences.get("connections.workspace.panel") as { paneLayout: { focusedPaneId: string; maximizedPaneId: string; root: unknown }; activeSession: { sessionId: string } } | undefined;
   await expect.poll(() => savedPanel()?.paneLayout.maximizedPaneId).toBe("pane-2");
   const root = savedPanel()!.paneLayout.root;
   await workspace.getByRole("button", { name: "Collapse", exact: true }).click();
-  await workspace.getByRole("tab").nth(0).click();
+  await workspace.getByRole("toolbar").getByRole("button", { name: /web-prod-01/ }).press("Enter");
+  await expect(workspace.getByRole("tab", { name: "Work group · 2" })).toBeFocused();
   await workspace.getByRole("tab", { name: /^SSH / }).click();
   await expect.poll(() => savedPanel()).toMatchObject({ paneLayout: { focusedPaneId: "pane-1", maximizedPaneId: "pane-1", root }, activeSession: { sessionId: ids[2] } });
   const saved = structuredClone(savedPanel());
@@ -240,7 +326,7 @@ test("group-member rail focus survives standalone navigation and preference rehy
   await waitForConnectionsPageReady(page);
   await expect(workspace.getByRole("tab", { name: "Work group · 2" })).toBeVisible();
   await workspace.getByRole("tab", { name: "Work group · 2" }).click();
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue(ids[0]!);
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveText(`SSH · ${hosts[0]}`);
   await expect(workspace.getByRole("button", { name: "Restore panes", exact: true })).toBeVisible();
   await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveCount(0);
   expect(savedPanel()!.paneLayout).toEqual(saved!.paneLayout);
@@ -252,17 +338,16 @@ test("right dock collapse retains its edge and restores the same viewer", async 
     socket.send("\r\nLocal terminal ready\r\n");
     socket.onMessage(message => socket.send(message));
   });
-  await page.getByTestId(/^quick-access-/).first().click();
-  await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().click();
+  await openDemoSession(page, "web-prod-01");
   const workspace = page.getByTestId("session-workspace");
   await expect(workspace).toBeVisible();
-  const right = workspace.getByRole("button", { name: /dock.*right|справа/i });
-  if (await right.count()) await right.first().click();
   const viewer = workspace.locator("[data-session-pane-viewer]").first();
   const original = await viewer.elementHandle();
   const before = (await workspace.boundingBox())!;
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "right-expanded");
-  await workspace.getByRole("button", { name: /^collapse$|^свернуть$/i }).click();
+  const toggle = workspace.getByRole("button", { name: /^collapse$|^свернуть$/i });
+  const originalToggle = await toggle.elementHandle();
+  await toggle.press("Enter");
   await expect.poll(async () => Math.round((await workspace.boundingBox())!.width)).toBe(36);
   const collapsed = (await workspace.boundingBox())!;
   expect(Math.abs(collapsed.x + collapsed.width - before.x - before.width)).toBeLessThanOrEqual(1);
@@ -271,9 +356,13 @@ test("right dock collapse retains its edge and restores the same viewer", async 
     return (await state.json() as { value: { dockPosition: string; expanded: boolean } }).value;
   }).toMatchObject({ dockPosition: "right", expanded: false });
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "right-collapsed");
-  await workspace.getByRole("button", { name: /^expand$|^развернуть$/i }).click();
+  const expand = workspace.getByRole("button", { name: /^expand$|^развернуть$/i });
+  await expect(expand).toBeFocused();
+  expect(await expand.evaluate((el, node) => el === node, originalToggle)).toBe(true);
+  await expand.press("Enter");
   await expect.poll(async () => Math.round((await workspace.boundingBox())!.width)).toBe(Math.round(before.width));
   expect(await viewer.evaluate((element, node) => element === node, original)).toBe(true);
+  await expect(toggle).toBeFocused();
 });
 
 test("workspace persists group assignments independently of standalone and rail navigation", async ({ page }) => {
@@ -297,16 +386,15 @@ test("workspace persists group assignments independently of standalone and rail 
     };
   });
   const workspace = page.getByTestId("session-workspace");
-  for (let index = 0; index < 3; index++) {
-    await page.getByTestId(/^quick-access-/).nth(index).click();
-    await page.getByRole("menuitem").filter({ hasText: /SSH/ }).first().click();
+  for (const [index, host] of hosts.entries()) {
+    await openDemoSession(page, host);
     await expect.poll(() => opens.length).toBe(index + 1);
   }
   const ids = await workspace.locator("[data-session-pane-viewer]").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-session-pane-viewer")!));
-  await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 1" }).selectOption(ids[0]!);
-  await workspace.getByRole("combobox", { name: "Session in pane 2" }).selectOption(ids[1]!);
+  await workspace.getByRole("button", { name: "Session and panel actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Split side by side", exact: true }).click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 1" }), `SSH · ${hosts[0]}`);
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2" }), `SSH · ${hosts[1]}`);
   const savedLayout = async () => {
     const response = await apiRequest(page, "GET", "/api/v1/settings/effective/connections.workspace.panel");
     return (await response.json() as { value: { paneLayout: unknown } }).value.paneLayout;
@@ -316,15 +404,15 @@ test("workspace persists group assignments independently of standalone and rail 
   await workspace.getByRole("tab", { name: /^SSH / }).click();
   await expect(workspace.locator("[data-session-pane-viewer]:visible")).toHaveCount(1);
   await workspace.getByRole("tab", { name: "Work group · 2" }).click();
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue(ids[0]!);
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue(ids[1]!);
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveText(`SSH · ${hosts[0]}`);
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveText(`SSH · ${hosts[1]}`);
   await expect.poll(savedLayout).toEqual(layout);
   await workspace.getByRole("button", { name: "Collapse", exact: true }).click();
-  await workspace.getByRole("tab").nth(2).click();
+  await workspace.getByRole("toolbar").getByRole("button", { name: /edge-router-01/ }).click();
   await expect(workspace.locator("[data-session-pane-viewer]:visible")).toHaveCount(1);
   await expect.poll(savedLayout).toEqual(layout);
   await workspace.getByRole("tab", { name: "Work group · 2" }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 2" }).selectOption(ids[2]!);
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2" }), `SSH · ${hosts[2]}`);
   await expect.poll(savedLayout).toMatchObject({ root: { first: { sessionId: ids[0] }, second: { sessionId: ids[2] } } });
   expect(opens).toHaveLength(3);
   expect(closes).toHaveLength(0);
@@ -349,9 +437,9 @@ test("standalone navigation preserves the real group canvas and socket identitie
   await page.goto(`/connections/detached-group?ids=${ids.join(",")}`);
   const workspace = page.getByTestId("session-workspace");
   await expect.poll(() => opens.length).toBe(3);
-  await workspace.getByRole("button", { name: "Pane 1 actions", exact: true }).click();
-  await page.getByRole("menuitem", { name: "Split pane 1 side-by-side", exact: true }).click();
-  await workspace.getByRole("combobox", { name: "Session in pane 2" }).selectOption(ids[1]!);
+  await workspace.getByRole("button", { name: "Session and panel actions", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Split side by side", exact: true }).click();
+  await chooseSelectOption(workspace.getByRole("combobox", { name: "Session in pane 2" }), "SSH · Terminal 2");
   const separator = workspace.getByRole("separator", { name: "Resize session panes" });
   await separator.press("ArrowRight");
   const ratio = await separator.getAttribute("aria-valuenow");
@@ -370,8 +458,8 @@ test("standalone navigation preserves the real group canvas and socket identitie
   expect(inputs[0]).toContain(ids[2]);
   await captureLayoutThemes(page, process.env.PWA119_PROOF_DIR, "standalone-desktop");
   await workspace.getByRole("tab", { name: "Work group · 2" }).click();
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveValue(ids[0]!);
-  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveValue(ids[1]!);
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 1" })).toHaveText("SSH · Terminal 1");
+  await expect(workspace.getByRole("combobox", { name: "Session in pane 2" })).toHaveText("SSH · Terminal 2");
   await expect(separator).toHaveAttribute("aria-valuenow", ratio!);
   await expect(workspace.locator("[data-session-pane-viewer]:visible")).toHaveCount(2);
   await expect(viewers[1]!.locator(".xterm-rows")).toContainText("Retained group buffer");

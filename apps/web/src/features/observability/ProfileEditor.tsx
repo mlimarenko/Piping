@@ -13,10 +13,10 @@ import PageState from "@/shared/ui-shared/PageState";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import FormSelect from "@/shared/ui-shared/FormSelect";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Button } from "@/shared/ui-primitives/button";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
 import { createProfile, updateProfile, getProfile, listExporters, listMetricSets, listQuerySources, listAlertSources, type MonitoringProfile, type MonitoringProfileRequest, type ExporterCatalogItem } from "./api";
 import { PROFILES_KEY, invalidateMonitoringProfileCaches } from "./keys";
 import { PROFILES_BASE } from "./observabilityRoutes";
@@ -71,7 +71,7 @@ export function ProfileForm({ editing, exporters, links, refreshError }: { editi
         <FormField htmlFor="profile-slug" label="Slug"><FormFieldControl><Input id="profile-slug" required value={draft.slug} onChange={event => set("slug", event.target.value)} /></FormFieldControl></FormField>
       </FormGrid>
       <FormField htmlFor="profile-description" label={t("description")}><FormFieldControl><Textarea id="profile-description" value={draft.description} onChange={event => set("description", event.target.value)} /></FormFieldControl></FormField>
-      <FormField htmlFor="profile-enabled" label={t("enabled")}><FormFieldControl><Switch id="profile-enabled" checked={draft.enabled} onCheckedChange={value => set("enabled", value)} /></FormFieldControl></FormField>
+      <SwitchRow label={t("enabled")} checked={draft.enabled} onCheckedChange={value => set("enabled", value)} />
       <FormGrid className="gap-4 md:grid-cols-2 xl:grid-cols-3">
         {reference("metric_set_id", t("observability.profiles.metricSet"), links.sets)}
         {reference("query_source_id", t("observability.profiles.querySource"), links.sources)}
@@ -86,7 +86,9 @@ export function ProfileForm({ editing, exporters, links, refreshError }: { editi
           <FormField htmlFor={`${item.key}-port`} label={t("observability.sd.port")}><FormFieldControl><Input id={`${item.key}-port`} type="number" min={1} max={65535} value={item.port} onChange={event => setItem(item.key, "port", event.target.value)} /></FormFieldControl></FormField>
           <FormSelect label={t("observability.sd.scheme")} value={item.scheme || "default"} onValueChange={value => setItem(item.key, "scheme", value === "default" ? "" : value)} options={[{ value: "default", label: t("observability.workflow.profileDefaults") }, { value: "http", label: "HTTP" }, { value: "https", label: "HTTPS" }]} />
           <FormField htmlFor={`${item.key}-path`} label={t("observability.sd.metricsPath")}><FormFieldControl><Input id={`${item.key}-path`} value={item.metrics_path} onChange={event => setItem(item.key, "metrics_path", event.target.value)} /></FormFieldControl></FormField>
-          <FormField htmlFor={`${item.key}-enabled`} label={t("enabled")}><FormFieldControl><Switch id={`${item.key}-enabled`} checked={item.enabled} onCheckedChange={value => setItem(item.key, "enabled", value)} /></FormFieldControl></FormField>
+          <FormField>
+            <SwitchRow label={t("enabled")} checked={item.enabled} onCheckedChange={value => setItem(item.key, "enabled", value)} />
+          </FormField>
         </FormGrid>
         <FormField htmlFor={`${item.key}-labels`} label={t("observability.sd.labels")}><FormFieldControl><Textarea id={`${item.key}-labels`} className="font-mono" value={item.labels} onChange={event => setItem(item.key, "labels", event.target.value)} /></FormFieldControl></FormField>
         <Button variant="outline" className="justify-self-start" onClick={() => set("items", draft.items.filter(current => current.key !== item.key))}><Trash2 className="size-4" />{t("observability.profiles.removeItem", { index: index + 1 })}</Button>

@@ -110,7 +110,7 @@ describe("ConnectionsPanel playbook tabs", () => {
         onClosePlaybookTab={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByText(/Update inventory/));
+    fireEvent.mouseDown(screen.getByRole("tab", { name: /Update inventory/ }), { button: 0 });
     expect(onSelectPlaybookTab).toHaveBeenCalledWith("group-1");
   });
 
@@ -127,7 +127,7 @@ describe("ConnectionsPanel playbook tabs", () => {
         onClosePlaybookTab={onClosePlaybookTab}
       />,
     );
-    fireEvent.click(screen.getByLabelText("Close tab"));
+    fireEvent.click(screen.getByLabelText("Close tab: Update inventory"));
     expect(onClosePlaybookTab).toHaveBeenCalledWith("group-1");
     expect(onCloseSession).not.toHaveBeenCalled();
   });
@@ -144,8 +144,8 @@ describe("ConnectionsPanel playbook tabs", () => {
         onClosePlaybookTab={vi.fn()}
       />,
     );
-    fireEvent.click(screen.getByLabelText("Open runs in a new tab"));
-    expect(openSpy).toHaveBeenCalledWith(playbookRunGroupHref(tab.groupId, tab.playbookName), "_blank");
+    fireEvent.click(screen.getByLabelText("Open runs in a new tab: Update inventory"));
+    expect(openSpy).toHaveBeenCalledWith(playbookRunGroupHref(tab.groupId), "_blank");
     openSpy.mockRestore();
   });
 

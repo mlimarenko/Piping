@@ -38,13 +38,14 @@ use super::{
     CreateAssignmentRecord, CreateExecutionEnvironmentRecord, CreateJobTemplateRecord,
     CreateJobTokenRecord, CreateProjectRecord, CreateRunEventRecord, CreateRunGroupEventRecord,
     CreateRunGroupRecord, CreateScheduleRecord, CreateTargetSetRecord, CreatedRunGroupRecord,
-    DueScheduleRecord, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
+    DueScheduleRecord, FencedOutboundRun, FinalizeRunGroupCancelRecord, FinalizedRunGroupCancelRecord,
     LeaseQueuedRunsRecord, LeaseScheduleOccurrencesRecord, LeasedScheduleOccurrenceRecord,
+    OutboundRunCheck, OutboundRunnerAuthority,
     PLAYBOOK_ASSIGNMENT_COLUMNS, PLAYBOOK_RUN_COLUMNS, PLAYBOOK_RUN_GROUP_COLUMNS,
     PLAYBOOK_SCHEDULE_COLUMNS, PLAYBOOK_TARGET_SET_COLUMNS, PlaybookAssignmentListFilter,
     PlaybookIdentitySearch, PlaybookIdentitySearchItem, PlaybookRepository, PlaybookRunListFilter,
     PlaybookScheduleListFilter, PlaybookTargetSetListFilter, ReleaseScheduleOccurrenceRecord,
-    RunGroupWithRuns, SetActiveRunTimeoutsRecord, SqlxPlaybookRepository, StartLeasedRunsRecord,
+    RunGroupWithRuns, RunLeaseQueue, SetActiveRunTimeoutsRecord, SqlxPlaybookRepository, StartLeasedRunsRecord,
     StartedRunRecord, TargetAssignmentRecord, TargetAssignmentsRecord, TimedOutRunsRecord,
     TimeoutStuckRunsRecord, UpdateAssignmentRecord, UpdateScheduleRecord, UpdateTargetSetRecord,
     page_result,
@@ -54,15 +55,18 @@ use crate::contexts::playbooks::application::playbook_service::{
     EventRunLaunch, PlaybookLaunchAuthorizer, PlaybookRunGroupEventListFilter,
 };
 use crate::contexts::playbooks::domain::{
-    InventorySelection, JobTokenAudience, PlaybookArtifact, PlaybookAssignment,
+    JobTokenAudience, LaunchInventory, LaunchSpec, OutboundRecipient, PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT, PlaybookArtifact, PlaybookAssignment,
     PlaybookCancelOutcome, PlaybookExecutionEnvironment, PlaybookJobToken, PlaybookRun,
-    PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule,
+    PlaybookPreDispatchRefusal, PlaybookRunEvent, PlaybookRunEventKind, PlaybookRunGroup, PlaybookRunStatus, PlaybookSchedule,
     PlaybookServicePrincipalSummary, PlaybookTargetPreviewItem, PlaybookTargetSelectorPreview,
     PlaybookTargetSet, PlaybookTargetSetListItem, PlaybookTargetSetMember, PlaybookTargetSetMode,
     PlaybookTargetSetPreview, PlaybookTargetSetUsage, automation_lifecycle_event,
 };
 use async_trait::async_trait;
-use piping_contracts::playbook_runner::{ConsoleAck, ConsolePage, RunnerConsoleBatch};
+use piping_contracts::outbound_runner::HEARTBEAT_MAX_AGE_SECONDS;
+use piping_contracts::playbook_runner::{
+    ConsoleAck, ConsolePage, RUNNER_CONTRACT_VERSION, RunnerConsoleBatch,
+};
 use piping_inventory_domain::access_control::domain::principal::{
     ServicePrincipalIdentity, ServicePrincipalRepository,
 };
@@ -77,6 +81,7 @@ use piping_inventory_domain::secrets::application::{
     PLAYBOOK_PROJECT_SCM_CREDENTIAL_CONSUMER_TYPE, PLAYBOOK_PROJECT_SCM_CREDENTIAL_FIELD_KEY,
 };
 use piping_inventory_domain::secrets::domain::SECRET_KIND_NAMED;
+use piping_inventory_domain::secrets::infrastructure::create_named_secret_with_value_in_transaction;
 use piping_inventory_domain::shared::delete_guard::{
     BlockerTableMetadata, delete_record_guarded_in_transaction, no_blocker_metadata,
 };
@@ -184,7 +189,61 @@ fn active_job_token_predicate() -> String {
     )
 }
 
+fn push_run_group_list_filters(
+    builder: &mut QueryBuilder<Postgres>,
+    where_state: &mut WhereState,
+    filter: &PlaybookRunListFilter,
+) {
+    push_uuid_in(builder, where_state, "template_id", &filter.template_id);
+    let status: Vec<String> = filter
+        .status
+        .iter()
+        .map(|status| status.as_str().to_string())
+        .collect();
+    push_string_in(builder, where_state, "status", &status);
+    if let Some(schedule_id) = filter.schedule_id {
+        where_state.and(builder);
+        builder.push("schedule_id = ");
+        builder.push_bind(schedule_id);
+    }
+}
+
 impl SqlxPlaybookRepository {
+    pub(crate) async fn project_credential_is_provisioned_on<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        project_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            r#"
+            SELECT EXISTS (
+                SELECT 1
+                FROM secret_usage_binding binding
+                JOIN playbook_project project ON project.id = $1
+                WHERE binding.consumer_type = $2
+                  AND binding.consumer_id = $1
+                  AND binding.field_key = $3
+                  AND binding.owner_scope_type = $2
+                  AND binding.owner_scope_id = $1
+                  AND binding.secret_id = $4
+                  AND binding.provisioned_by_consumer
+                  AND project.source->>'kind' = 'git'
+                  AND project.source->'auth'->>'kind' IN ('https_basic', 'https_bearer')
+                  AND project.source->'auth'->>'secret_id' = $4::text
+                  AND binding.destination = project.source->>'url'
+                FOR SHARE OF binding NOWAIT
+            )
+            "#,
+        )
+        .bind(project_id)
+        .bind(PLAYBOOK_PROJECT_SCM_CREDENTIAL_CONSUMER_TYPE)
+        .bind(PLAYBOOK_PROJECT_SCM_CREDENTIAL_FIELD_KEY)
+        .bind(secret_id)
+        .fetch_one(executor)
+        .await
+        .map_err(piping_inventory_domain::errors::classify_sqlx_nowait_error)
+    }
+
     /// Revalidate a middleware-authenticated job binding on the caller's
     /// already-locked connection.
     ///
@@ -532,11 +591,20 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .transpose()
     }
 
+    async fn project_credential_is_provisioned(
+        &self,
+        project_id: Uuid,
+        secret_id: Uuid,
+    ) -> Result<bool, AppError> {
+        Self::project_credential_is_provisioned_on(&self.pool, project_id, secret_id).await
+    }
+
     async fn create_project(
         &self,
         record: CreateProjectRecord,
+        initial_entries: Option<Vec<crate::contexts::playbooks::domain::ProjectEntry>>,
     ) -> Result<crate::contexts::playbooks::domain::Project, AppError> {
-        super::workspace_revision::create_project(&self.pool, record).await
+        super::workspace_revision::create_project(&self.pool, record, initial_entries).await
     }
 
     async fn list_job_templates(
@@ -601,6 +669,62 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         row.as_ref()
             .map(super::workspace_revision::template_from_row)
             .transpose()
+    }
+
+    async fn job_template_names(&self, ids: &[Uuid]) -> Result<HashMap<Uuid, String>, AppError> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query_as::<_, (Uuid, String)>(
+            "SELECT id, name FROM playbook_job_template WHERE id = ANY($1)",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn project_revision_identity(
+        &self,
+        project_id: Uuid,
+        revision_id: Uuid,
+    ) -> Result<Option<crate::contexts::playbooks::domain::catalog::CatalogItemRevision>, AppError>
+    {
+        let row = sqlx::query_as::<_, (Uuid, Option<String>)>(
+            "SELECT revision_id, source_commit_oid
+             FROM playbook_project_revision
+             WHERE project_id = $1 AND revision_id = $2",
+        )
+        .bind(project_id)
+        .bind(revision_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+        Ok(row.map(|(id, source_commit_oid)| {
+            crate::contexts::playbooks::domain::catalog::CatalogItemRevision {
+                id,
+                source_commit_oid,
+            }
+        }))
+    }
+
+    async fn own_catalog_job_addresses(
+        &self,
+        search: Option<&str>,
+    ) -> Result<Vec<(Uuid, Uuid)>, AppError> {
+        sqlx::query_as(
+            "SELECT job.id, job.project_id
+             FROM playbook_job_template job
+             JOIN playbook_project project ON project.id = job.project_id
+             WHERE project.source->>'kind' IN ('editable', 'git')
+               AND ($1::text IS NULL OR job.name ILIKE $1)
+             ORDER BY job.name, job.id",
+        )
+        .bind(search_pattern(search))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(classify_sqlx_error_owned)
     }
 
     async fn create_job_template(
@@ -671,21 +795,70 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         id: Uuid,
         record: CreateProjectRecord,
     ) -> Result<Option<crate::contexts::playbooks::domain::Project>, AppError> {
-        let secret = super::workspace_revision::project_secret(&record.source);
-        let source = serde_json::to_value(record.source)?;
+        let CreateProjectRecord {
+            name,
+            description,
+            source,
+            new_credential,
+            user_id,
+        } = record;
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
+        let (source, provisioned_by_consumer) = match new_credential {
+            None => (source, false),
+            Some(credential) => {
+                let crate::contexts::playbooks::domain::ProjectSource::Git {
+                    url,
+                    reference,
+                    auth: crate::contexts::playbooks::domain::ProjectAuth::Anonymous,
+                } = source
+                else {
+                    return Err(AppError::Validation(
+                        "a new credential requires an anonymous Git source".to_string(),
+                    ));
+                };
+                let secret_id = create_named_secret_with_value_in_transaction(
+                    &mut tx,
+                    &format!("playbook-project-{id}-{}", Uuid::now_v7().simple()),
+                    None,
+                    user_id,
+                    &credential.value,
+                )
+                .await?;
+                let auth = match credential.username {
+                    Some(username) => crate::contexts::playbooks::domain::ProjectAuth::HttpsBasic {
+                        username,
+                        secret_id,
+                    },
+                    None => {
+                        crate::contexts::playbooks::domain::ProjectAuth::HttpsBearer { secret_id }
+                    }
+                };
+                (
+                    crate::contexts::playbooks::domain::ProjectSource::Git {
+                        url,
+                        reference,
+                        auth,
+                    },
+                    true,
+                )
+            }
+        };
+        let source_json = serde_json::to_value(&source)?;
         let row = sqlx::query("UPDATE playbook_project SET name=$2, description=$3, current_revision_id=CASE WHEN source->>'kind'='git' AND (source->>'url' IS DISTINCT FROM $4->>'url' OR source->>'reference' IS DISTINCT FROM $4->>'reference') THEN NULL ELSE current_revision_id END, source=$4, updated_by_user_id=$5, updated_at=now() WHERE id=$1 AND source->>'kind'=$4->>'kind' RETURNING *")
-            .bind(id).bind(record.name).bind(record.description).bind(source).bind(record.user_id)
+            .bind(id).bind(name).bind(description).bind(source_json).bind(user_id)
             .fetch_optional(&mut *tx).await.map_err(classify_sqlx_error_owned)?;
-        if row.is_some() {
-            reconcile_project_credential_binding_tx(&mut tx, id, secret).await?;
-        }
-        let project = row
-            .as_ref()
-            .map(super::workspace_revision::project_from_row)
-            .transpose()?;
+        let Some(row) = row else {
+            // The project is absent or its source kind cannot change. Roll
+            // back any rotation secret created above instead of committing it
+            // without a project binding.
+            tx.rollback().await.map_err(classify_sqlx_error_owned)?;
+            return Ok(None);
+        };
+        reconcile_project_credential_binding_tx(&mut tx, id, &source, provisioned_by_consumer)
+            .await?;
+        let project = super::workspace_revision::project_from_row(&row)?;
         tx.commit().await.map_err(classify_sqlx_error_owned)?;
-        Ok(project)
+        Ok(Some(project))
     }
 
     async fn delete_project(&self, id: Uuid) -> Result<bool, AppError> {
@@ -1135,6 +1308,33 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         super::preview::resolve_target_selector(&self.pool, selector, limit).await
     }
 
+    async fn resolve_targets_by_ids(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<PlaybookTargetPreviewItem>, AppError> {
+        super::preview::resolve_targets_by_ids(&self.pool, ids).await
+    }
+
+    async fn resolve_target_set_selection(
+        &self,
+        id: Uuid,
+        target_ids: &[Uuid],
+    ) -> Result<Option<Vec<PlaybookTargetPreviewItem>>, AppError> {
+        let sql = format!("SELECT {TARGET_SET_COLUMNS} FROM playbook_target_set WHERE id = $1");
+        let Some(row) = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?
+        else {
+            return Ok(None);
+        };
+        let target_set = target_set_from_row(&row)?;
+        super::preview::resolve_target_set_selection(&self.pool, target_set, target_ids)
+            .await
+            .map(Some)
+    }
+
     async fn list_target_set_facets(
         &self,
         kind: crate::contexts::playbooks::domain::TargetSetFacetKind,
@@ -1466,6 +1666,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         &self,
         target_id: Uuid,
         limit: i64,
+        can_access: &(dyn Fn(Uuid, Uuid) -> Result<bool, AppError> + Sync),
     ) -> Result<Option<TargetAssignmentsRecord>, AppError> {
         let target_sql = format!(
             r#"
@@ -1531,6 +1732,9 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 break;
             }
             let assignment = assignment_from_row(&row)?;
+            if !can_access(assignment.id, assignment.job_template_id)? {
+                continue;
+            }
             let Some(target_set) = self.get_target_set(assignment.target_set_id).await? else {
                 continue;
             };
@@ -1556,6 +1760,10 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 "Schedule must have exactly one owner".to_string(),
             ));
         }
+        let outbound_runner = record
+            .outbound_runner
+            .map(serde_json::to_value)
+            .transpose()?;
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
         if let Some(target_set_id) = target_set_lock::schedule_target_set_id(&record.targets) {
             target_set_lock::lock_target_sets_for_reference_tx(&mut tx, &[target_set_id]).await?;
@@ -1565,7 +1773,8 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             INSERT INTO playbook_schedule (
                 template_id, targets, overrides, owner_user_id, service_principal_id, name,
                 cron_expression, timezone, misfire_policy, concurrency_policy,
-                enabled, next_run_at, created_by_user_id, updated_by_user_id, metadata
+                enabled, next_run_at, created_by_user_id, updated_by_user_id, metadata,
+                outbound_runner
             )
             SELECT
                 template.id,
@@ -1582,7 +1791,8 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 $12,
                 $13,
                 $13,
-                $14
+                $14,
+                $15
             FROM playbook_job_template AS template
             WHERE template.id = $1
             RETURNING {SCHEDULE_COLUMNS}
@@ -1603,6 +1813,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .bind(record.next_run_at)
             .bind(record.user_id)
             .bind(record.metadata)
+            .bind(outbound_runner)
             .fetch_optional(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?
@@ -1973,10 +2184,20 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         }
         let targets = record.targets.map(serde_json::to_value).transpose()?;
         let overrides = record.overrides.map(serde_json::to_value).transpose()?;
+        let outbound_runner_set = record.outbound_runner.is_some();
+        let outbound_runner = record
+            .outbound_runner
+            .flatten()
+            .map(serde_json::to_value)
+            .transpose()?;
         // `chk_playbook_schedule_enabled_due` requires a non-null cursor whenever
         // the row ends up enabled. The service rejects enabling without a usable
         // `next_run_at`, so here we only COALESCE the provided value over the
         // existing one.
+        // An authorized enable clears the paused-by-refusal marker only when this
+        // row was stopped by the owner-access path. Other pause reasons and
+        // unrelated metadata keep their history; the clear is part of the same
+        // statement that enables the row.
         let sql = format!(
             r#"
             UPDATE playbook_schedule
@@ -1989,7 +2210,13 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 concurrency_policy = COALESCE($8, concurrency_policy),
                 enabled = COALESCE($9, enabled),
                 next_run_at = COALESCE($10, next_run_at),
-                metadata = COALESCE($11, metadata),
+                metadata = CASE
+                    WHEN COALESCE($9, false) AND NOT enabled
+                         AND metadata->>'owner_migration_pause_reason' = $13
+                    THEN COALESCE($11, metadata) - 'owner_migration_paused' - 'owner_migration_pause_reason'
+                    ELSE COALESCE($11, metadata)
+                END,
+                outbound_runner = CASE WHEN $14 THEN $15 ELSE outbound_runner END,
                 updated_by_user_id = COALESCE($12, updated_by_user_id),
                 updated_at = NOW()
             WHERE id = $1
@@ -2017,6 +2244,9 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .bind(record.next_run_at)
             .bind(record.metadata)
             .bind(record.user_id)
+            .bind(crate::contexts::playbooks::domain::SCHEDULE_OWNER_ACCESS_REVOKED)
+            .bind(outbound_runner_set)
+            .bind(outbound_runner)
             .fetch_optional(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -2077,7 +2307,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             Some((event, _))
                 if record.trigger_kind
                     == crate::contexts::playbooks::domain::PlaybookRunTriggerKind::Event
-                    && record.launch_spec.template_id == event.template_id
+                    && record.launch_spec.template_id == Some(event.template_id)
                     && record.requested_by_user_id.is_none()
                     && record.service_principal_id == Some(event.service_principal_id)
                     && record.schedule_id.is_none()
@@ -2086,8 +2316,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 != crate::contexts::playbooks::domain::PlaybookRunTriggerKind::Event => {}
             _ => return Err(AppError::Validation("Invalid event run insertion".into())),
         }
-        let template_id = record.launch_spec.template_id;
         let spec = record.launch_spec;
+        spec.validate_anchor()?;
+        // The trusted spec is the only anchor source: template runs keep their
+        // template reference and one-off launches carry their project reference.
+        let (template_id, project_id) = match spec.template_id {
+            Some(template_id) => (Some(template_id), None),
+            None => (None, Some(spec.project_id)),
+        };
         let total_runs = i32::try_from(spec.targets.len()).map_err(|_| {
             AppError::Validation("Resolved target list is too large for one run group".to_string())
         })?;
@@ -2131,12 +2367,34 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         // managed inventory produced this launch and never drives target
         // resolution here. Native launches keep it NULL.
         let target_set_id = match &spec.inventory {
-            InventorySelection::Managed { target_set_id } => Some(*target_set_id),
-            InventorySelection::Native { .. } => None,
+            LaunchInventory::Managed { target_set_id } => *target_set_id,
+            LaunchInventory::Native { .. } => None,
         };
         let launch_spec = serde_json::to_value(&spec)?;
 
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
+        if let Some(recipient) = spec.outbound_recipient {
+            let unavailable = || AppError::Conflict("Outbound runner is unavailable".into());
+            let (live, valid_until) = lock_ready_outbound_runner(
+                &mut tx,
+                recipient.runner_id,
+                recipient.generation,
+                None,
+            )
+            .await?
+            .ok_or_else(unavailable)?;
+            if live != recipient {
+                return Err(unavailable());
+            }
+            lock_outbound_site_targets(&mut tx, &spec, recipient.site_id).await?;
+            let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(classify_sqlx_error_owned)?;
+            if now > valid_until {
+                return Err(unavailable());
+            }
+        }
         if let Some((event, authorizer)) = &event {
             let rule = sqlx::query(
                 r#"SELECT id FROM inventory_event_rule
@@ -2223,16 +2481,17 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         let group_sql = format!(
             r#"
             INSERT INTO playbook_run_group (
-                template_id, launch_spec, target_set_id, schedule_id, scheduled_for,
+                template_id, project_id, launch_spec, target_set_id, schedule_id, scheduled_for,
                 requested_by_user_id, service_principal_id, trigger_kind, status,
                 total_runs, metadata, requested_by_api_token_id
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'queued', $9, $10, $11)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'queued', $10, $11, $12)
             RETURNING {RUN_GROUP_COLUMNS}
             "#
         );
         let group_row = sqlx::query(sqlx::AssertSqlSafe(group_sql))
-            .bind(spec.template_id)
+            .bind(template_id)
+            .bind(project_id)
             .bind(&launch_spec)
             .bind(target_set_id)
             .bind(record.schedule_id)
@@ -2559,18 +2818,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         );
         let mut builder = QueryBuilder::new(sql);
         let mut where_state = WhereState::new();
-        push_uuid_in(
-            &mut builder,
-            &mut where_state,
-            "template_id",
-            &filter.template_id,
-        );
-        let status: Vec<String> = filter
-            .status
-            .iter()
-            .map(|status| status.as_str().to_string())
-            .collect();
-        push_string_in(&mut builder, &mut where_state, "status", &status);
+        push_run_group_list_filters(&mut builder, &mut where_state, filter);
         push_order_by(
             &mut builder,
             PLAYBOOK_RUN_GROUP_COLUMNS,
@@ -2589,12 +2837,22 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .fetch_all(&self.pool)
             .await
             .map_err(classify_sqlx_error_owned)?;
-        // The window function repeats the unpaged match count on every row; an
-        // empty page means there is nothing to count.
+        // A positive offset can skip every match, leaving no window count.
         let total = match rows.first() {
             Some(row) => row.try_get("total_count").map_err(|error| {
                 AppError::Database(format!("Failed to read run group total_count: {error}"))
             })?,
+            None if offset > 0 => {
+                let mut count_builder: QueryBuilder<Postgres> =
+                    QueryBuilder::new("SELECT COUNT(*)::bigint FROM playbook_run_group");
+                let mut count_state = WhereState::new();
+                push_run_group_list_filters(&mut count_builder, &mut count_state, filter);
+                count_builder
+                    .build_query_scalar()
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(classify_sqlx_error_owned)?
+            }
             None => 0,
         };
         let items = rows
@@ -2632,7 +2890,37 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .iter()
             .map(run_from_row)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(RunGroupWithRuns { run_group, runs }))
+        let pre_dispatch_refusal = if run_group.status == PlaybookRunStatus::Failed
+            && run_group.dispatch_id.is_none()
+            && run_group.dispatch_attempt == 0
+        {
+            sqlx::query_scalar::<_, sqlx::types::Json<PlaybookPreDispatchRefusal>>(
+                "SELECT payload->'reason_code' FROM playbook_run_event \
+                 WHERE run_group_id = $1 AND run_id IS NULL AND host IS NULL \
+                   AND event_kind = 'result' AND event_type = $2 \
+                 ORDER BY event_sequence DESC LIMIT 1",
+            )
+            .bind(run_group_id)
+            .bind(PLAYBOOK_PRE_DISPATCH_REFUSAL_EVENT)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(classify_sqlx_error_owned)?
+            .map(|code| code.0)
+        } else {
+            None
+        };
+        Ok(Some(RunGroupWithRuns {
+            run_group,
+            runs,
+            pre_dispatch_refusal,
+        }))
+    }
+
+    async fn get_run_group(
+        &self,
+        run_group_id: Uuid,
+    ) -> Result<Option<PlaybookRunGroup>, AppError> {
+        Self::get_run_group_on_executor(&self.pool, run_group_id).await
     }
 
     async fn request_run_cancel(
@@ -3383,14 +3671,19 @@ impl PlaybookRepository for SqlxPlaybookRepository {
     async fn lease_queued_groups(
         &self,
         record: LeaseQueuedRunsRecord,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<Vec<PlaybookRunGroup>, AppError> {
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('playbook_run_lease'))")
             .execute(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?;
-        let group_sql = format!(
-            r#"
+        let recipient = serde_json::to_value(
+            lock_lease_recipient(&mut tx, queue)
+                .await?
+                .map(|(recipient, _)| recipient),
+        )?;
+        let group_sql = r#"
             WITH active_groups AS (
                 SELECT run_group_id, COUNT(*)::bigint AS active_count
                 FROM playbook_run
@@ -3415,11 +3708,24 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 WHERE run_group.cancel_requested_at IS NULL
                   AND run_group.finished_at IS NULL
                   AND run_group.status IN ('queued', 'leased')
+                  AND COALESCE(run_group.launch_spec -> 'outbound_recipient', 'null'::jsonb) = $7
+                  AND (
+                    $7 = 'null'::jsonb
+                    OR NOT EXISTS (
+                      SELECT 1 FROM playbook_run_group AS busy
+                      WHERE busy.launch_spec -> 'outbound_recipient' = $7
+                        AND busy.finished_at IS NULL
+                        AND (
+                          busy.status IN ('dispatching', 'running')
+                          OR (busy.status = 'leased' AND busy.lease_expires_at > $3)
+                        )
+                    )
+                  )
                   AND (
                     run_group.status = 'queued'
                     OR run_group.lease_expires_at IS NULL
                     OR run_group.lease_expires_at <= $3
-                    OR run_group.lease_owner = $2
+                    OR ($7 = 'null'::jsonb AND run_group.lease_owner = $2)
                   )
                   AND COALESCE(active_groups.active_count, 0) < $6
             ), eligible_groups AS (
@@ -3443,15 +3749,15 @@ impl PlaybookRepository for SqlxPlaybookRepository {
                 RETURNING run_group.*
             )
             SELECT * FROM leased_groups ORDER BY created_at ASC, id ASC
-            "#
-        );
-        let group_rows = sqlx::query(sqlx::AssertSqlSafe(group_sql))
+            "#;
+        let group_rows = sqlx::query(group_sql)
             .bind(record.limit)
             .bind(&record.lease_owner)
             .bind(record.now)
             .bind(record.lease_expires_at)
             .bind(record.max_concurrent_groups)
             .bind(record.max_concurrent_runs_per_group)
+            .bind(recipient)
             .fetch_all(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?;
@@ -3517,9 +3823,41 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         Ok(groups)
     }
 
+    async fn get_outbound_runner_authority(
+        &self,
+        runner_id: Uuid,
+    ) -> Result<Option<OutboundRunnerAuthority>, AppError> {
+        let row = sqlx::query_as::<_, (Uuid, Option<Uuid>, i64, bool, bool, bool)>(
+            "SELECT id, site_id, credential_generation, revoked_at IS NOT NULL,
+                    credential_sha256 IS NOT NULL,
+                    COALESCE(last_seen_protocol_version = $2
+                          AND last_seen_at >= clock_timestamp() - ($3::double precision * interval '1 second')
+                          AND revoked_at IS NULL AND credential_sha256 IS NOT NULL, false)
+               FROM playbook_outbound_runner
+              WHERE id = $1",
+        )
+        .bind(runner_id)
+        .bind(i32::from(RUNNER_CONTRACT_VERSION))
+        .bind(f64::from(HEARTBEAT_MAX_AGE_SECONDS))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(classify_sqlx_error_owned)?;
+        Ok(row.map(
+            |(runner_id, site_id, generation, revoked, enrolled, ready)| OutboundRunnerAuthority {
+                runner_id,
+                site_id,
+                generation,
+                revoked,
+                enrolled,
+                ready,
+            },
+        ))
+    }
+
     async fn start_leased_runs(
         &self,
-        record: StartLeasedRunsRecord,
+        mut record: StartLeasedRunsRecord,
+        queue: RunLeaseQueue<'_>,
     ) -> Result<Vec<StartedRunRecord>, AppError> {
         if record.run_ids.len() != record.job_tokens.len() {
             return Err(AppError::Validation(
@@ -3535,6 +3873,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             AppError::Validation("start batch is too large to validate".to_string())
         })?;
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
+        let recipient = lock_lease_recipient(&mut tx, queue).await?;
 
         let group_sql =
             format!("SELECT {RUN_GROUP_COLUMNS} FROM playbook_run_group WHERE id = $1 FOR UPDATE");
@@ -3549,6 +3888,22 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             ));
         };
         let group = run_group_from_row(&group_row)?;
+        if group.launch_spec.outbound_recipient != recipient.map(|(recipient, _)| recipient) {
+            return Err(AppError::Conflict(
+                "Playbook run group belongs to another runner".into(),
+            ));
+        }
+        if let Some((recipient, valid_until)) = recipient {
+            lock_outbound_site_targets(&mut tx, &group.launch_spec, recipient.site_id).await?;
+            // A wait on the group row must not extend an outbound lease.
+            record.now = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(classify_sqlx_error_owned)?;
+            if record.now > valid_until {
+                return Err(AppError::Auth("TOKEN_INVALID".into()));
+            }
+        }
         if group.lease_owner.as_deref() != Some(record.lease_owner.as_str()) {
             return Err(AppError::Conflict(
                 "Playbook run group is not leased by this worker".to_string(),
@@ -3822,18 +4177,136 @@ impl PlaybookRepository for SqlxPlaybookRepository {
         Ok(started)
     }
 
+    async fn lock_outbound_run(
+        &self,
+        queue: RunLeaseQueue<'_>,
+        check: OutboundRunCheck<'_>,
+    ) -> Result<FencedOutboundRun, AppError> {
+        let pool = self
+            .outbound_fence_pool
+            .as_ref()
+            .ok_or_else(|| AppError::Config("Outbound runner is not configured".into()))?;
+        let mut tx = pool.begin().await.map_err(classify_sqlx_error_owned)?;
+        let (recipient, valid_until) = lock_lease_recipient(&mut tx, queue)
+            .await?
+            .ok_or_else(|| AppError::Auth("TOKEN_INVALID".into()))?;
+        let id = match &check {
+            OutboundRunCheck::Offer(offer) | OutboundRunCheck::Delivery(offer, _) => {
+                offer.run_group_id
+            }
+            OutboundRunCheck::Progress(receipt) => receipt.run_group_id,
+        };
+        let sql = format!(
+            "SELECT {RUN_GROUP_COLUMNS} FROM playbook_run_group
+             WHERE id = $1 AND launch_spec -> 'outbound_recipient' = $2 FOR UPDATE"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(id)
+            .bind(serde_json::to_value(recipient)?)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?
+            .ok_or_else(|| AppError::NotFound("Outbound run group not found".into()))?;
+        let group = run_group_from_row(&row)?;
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        let invalid = || AppError::Conflict("Outbound lease or dispatch no longer matches".into());
+        let offer_matches = |offer: &piping_contracts::outbound_runner::RunOffer| {
+            group.lease_owner.as_deref() == Some(offer.lease_owner.as_str())
+                && group.lease_expires_at.is_some_and(|expires| expires > now)
+                && group.cancel_requested_at.is_none()
+                && group.finished_at.is_none()
+                && group.launch_spec.revision_id == offer.revision_id
+                && group.launch_spec.image == offer.image
+                && group.launch_spec.image_digest == offer.image_digest
+        };
+        let receipt_matches =
+            |receipt: &piping_contracts::playbook_runner::RunnerDispatchReceipt| {
+                group.id == receipt.run_group_id
+                    && group.dispatch_id == Some(receipt.dispatch_id)
+                    && group.dispatch_attempt == receipt.dispatch_attempt
+            };
+        match check {
+            OutboundRunCheck::Offer(offer) => {
+                if group.status != PlaybookRunStatus::Leased || !offer_matches(offer) {
+                    return Err(invalid());
+                }
+                lock_outbound_site_targets(&mut tx, &group.launch_spec, recipient.site_id).await?;
+            }
+            OutboundRunCheck::Delivery(offer, receipt) => {
+                if group.status != PlaybookRunStatus::Dispatching
+                    || !offer_matches(offer)
+                    || !receipt_matches(receipt)
+                {
+                    return Err(invalid());
+                }
+                lock_outbound_site_targets(&mut tx, &group.launch_spec, recipient.site_id).await?;
+            }
+            OutboundRunCheck::Progress(receipt) if !receipt_matches(receipt) => {
+                return Err(invalid());
+            }
+            OutboundRunCheck::Progress(_)
+                if matches!(
+                    group.status,
+                    PlaybookRunStatus::Dispatching | PlaybookRunStatus::Running
+                ) && group.cancel_requested_at.is_none() =>
+            {
+                lock_outbound_site_targets(&mut tx, &group.launch_spec, recipient.site_id).await?;
+            }
+            OutboundRunCheck::Progress(_) => {}
+        }
+        let monotonic_at = tokio::time::Instant::now();
+        let decision_at: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(classify_sqlx_error_owned)?;
+        if decision_at > valid_until {
+            return Err(AppError::Auth("TOKEN_INVALID".into()));
+        }
+        let expires_at = if matches!(
+            group.status,
+            PlaybookRunStatus::Leased | PlaybookRunStatus::Dispatching
+        ) {
+            valid_until.min(group.lease_expires_at.ok_or_else(invalid)?)
+        } else {
+            valid_until
+        };
+        let remaining = (expires_at - decision_at).to_std().map_err(|_| invalid())?;
+        Ok(FencedOutboundRun {
+            group,
+            deadline: monotonic_at + remaining,
+            tx,
+        })
+    }
+
     async fn mark_run_group_running(
         &self,
         run_group_id: Uuid,
         lease_owner: &str,
         now: chrono::DateTime<chrono::Utc>,
+        queue: RunLeaseQueue<'_>,
+        receipt: Option<&piping_contracts::playbook_runner::RunnerDispatchReceipt>,
     ) -> Result<Option<PlaybookRunGroup>, AppError> {
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
+        let recipient = lock_lease_recipient(&mut tx, queue).await?;
+        if receipt.is_some() != recipient.is_some()
+            || receipt.is_some_and(|receipt| receipt.run_group_id != run_group_id)
+        {
+            return Err(AppError::Conflict(
+                "Outbound start receipt is required".into(),
+            ));
+        }
         let group_sql = format!(
             r#"
             UPDATE playbook_run_group
             SET status = 'running', updated_at = $2
             WHERE id = $1 AND lease_owner = $3 AND status = 'dispatching'
+              AND COALESCE(launch_spec -> 'outbound_recipient', 'null'::jsonb) = $4
+              AND cancel_requested_at IS NULL
+              AND ($5::uuid IS NULL OR (dispatch_id = $5 AND dispatch_attempt = $6))
             RETURNING {RUN_GROUP_COLUMNS}
             "#
         );
@@ -3841,6 +4314,11 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             .bind(run_group_id)
             .bind(now)
             .bind(lease_owner)
+            .bind(serde_json::to_value(
+                recipient.map(|(recipient, _)| recipient),
+            )?)
+            .bind(receipt.map(|receipt| receipt.dispatch_id))
+            .bind(receipt.map(|receipt| receipt.dispatch_attempt))
             .fetch_optional(&mut *tx)
             .await
             .map_err(classify_sqlx_error_owned)?
@@ -3849,6 +4327,18 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             return Ok(None);
         };
         let group = run_group_from_row(&group_row)?;
+        if let Some((recipient, valid_until)) = recipient {
+            lock_outbound_site_targets(&mut tx, &group.launch_spec, recipient.site_id).await?;
+            let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(classify_sqlx_error_owned)?;
+            if now > valid_until || group.lease_expires_at.is_none_or(|expires| expires <= now) {
+                return Err(AppError::Conflict(
+                    "Outbound start authority has expired".into(),
+                ));
+            }
+        }
 
         let run_sql = format!(
             r#"
@@ -4103,6 +4593,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
     async fn complete_run_group_batch(
         &self,
         record: CompleteRunGroupBatchRecord,
+        refusal: Option<PlaybookPreDispatchRefusal>,
     ) -> Result<CompletedRunGroupBatchRecord, AppError> {
         let mut tx = self.pool.begin().await.map_err(classify_sqlx_error_owned)?;
         let mut audit_events = Vec::new();
@@ -4111,6 +4602,7 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             &mut audit_events,
             &record,
             AuditEmitterKind::Worker,
+            refusal,
         )
         .await?;
         tx.commit().await.map_err(classify_sqlx_error_owned)?;
@@ -4174,9 +4666,14 @@ impl PlaybookRepository for SqlxPlaybookRepository {
             }
         }
         let mut audit_events = Vec::new();
-        let completed =
-            complete_run_group_batch_tx(&mut tx, &mut audit_events, &record, AuditEmitterKind::Api)
-                .await?;
+        let completed = complete_run_group_batch_tx(
+            &mut tx,
+            &mut audit_events,
+            &record,
+            AuditEmitterKind::Api,
+            None,
+        )
+        .await?;
         tx.commit().await.map_err(classify_sqlx_error_owned)?;
         self.fanout_recorded_events(audit_events);
         Ok(completed)
@@ -4348,24 +4845,45 @@ pub(super) async fn ensure_named_secret_tx(
 /// Reconcile the one canonical SCM-credential binding for a playbook project.
 /// Both the project mutation and this projection run in the same transaction,
 /// so a rejected reference cannot strand a partially-written project or
-/// binding.
+/// binding. `provisioned_by_consumer` distinguishes a credential created with
+/// the project from a named secret the project merely references; the binding
+/// also pins the normalized Git destination from `source`.
 pub(super) async fn reconcile_project_credential_binding_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     project_id: Uuid,
-    credential_secret_id: Option<Uuid>,
+    source: &crate::contexts::playbooks::domain::ProjectSource,
+    provisioned_by_consumer: bool,
 ) -> Result<(), AppError> {
+    let (credential_secret_id, destination) = match source {
+        crate::contexts::playbooks::domain::ProjectSource::Git {
+            url,
+            auth:
+                crate::contexts::playbooks::domain::ProjectAuth::HttpsBasic { secret_id, .. }
+                | crate::contexts::playbooks::domain::ProjectAuth::HttpsBearer { secret_id },
+            ..
+        } => (Some(*secret_id), Some(url.as_str())),
+        _ => (None, None),
+    };
     if let Some(secret_id) = credential_secret_id {
         ensure_named_secret_tx(tx, secret_id).await?;
         sqlx::query(
             r#"
             INSERT INTO secret_usage_binding
                 (consumer_type, consumer_id, field_key,
-                 owner_scope_type, owner_scope_id, secret_id)
-            VALUES ($1, $2, $3, $4, $5, $6)
+                 owner_scope_type, owner_scope_id, secret_id,
+                 provisioned_by_consumer, destination)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (consumer_type, consumer_id, field_key)
             DO UPDATE
             SET owner_scope_type = EXCLUDED.owner_scope_type,
                 owner_scope_id = EXCLUDED.owner_scope_id,
+                provisioned_by_consumer = CASE
+                    WHEN secret_usage_binding.secret_id = EXCLUDED.secret_id
+                     AND secret_usage_binding.destination IS NOT DISTINCT FROM EXCLUDED.destination
+                    THEN secret_usage_binding.provisioned_by_consumer
+                    ELSE EXCLUDED.provisioned_by_consumer
+                END,
+                destination = EXCLUDED.destination,
                 secret_id = EXCLUDED.secret_id,
                 updated_at = now()
             "#,
@@ -4376,6 +4894,8 @@ pub(super) async fn reconcile_project_credential_binding_tx(
         .bind(PLAYBOOK_PROJECT_SCM_CREDENTIAL_CONSUMER_TYPE)
         .bind(project_id)
         .bind(secret_id)
+        .bind(provisioned_by_consumer)
+        .bind(destination)
         .execute(&mut **tx)
         .await
         .map_err(classify_sqlx_error_owned)?;
@@ -4400,9 +4920,115 @@ pub(super) async fn reconcile_project_credential_binding_tx(
 }
 
 /// Remove every secret usage projection owned by a deleted playbook project.
-/// Deleting by consumer rather than a single field prevents a future
-/// project-owned field from permanently blocking a named secret after its
-/// project is gone.
+/// Lock the live recipient before locking a group; rotation and revocation
+/// must not interleave with either acquiring the lease or minting its tokens.
+pub(super) async fn lock_lease_recipient(
+    connection: &mut PgConnection,
+    queue: RunLeaseQueue<'_>,
+) -> Result<Option<(OutboundRecipient, chrono::DateTime<chrono::Utc>)>, AppError> {
+    let RunLeaseQueue::Outbound {
+        runner_id,
+        generation,
+        credential_sha256,
+    } = queue
+    else {
+        return Ok(None);
+    };
+    lock_ready_outbound_runner(connection, runner_id, generation, Some(credential_sha256))
+        .await?
+        .map(Some)
+        .ok_or_else(|| AppError::Auth("TOKEN_INVALID".into()))
+}
+
+pub(super) async fn lock_ready_outbound_runner(
+    connection: &mut PgConnection,
+    runner_id: Uuid,
+    generation: i64,
+    credential_sha256: Option<&str>,
+) -> Result<Option<(OutboundRecipient, chrono::DateTime<chrono::Utc>)>, AppError> {
+    let row = sqlx::query_as::<_, (Uuid, chrono::DateTime<chrono::Utc>)>(
+        "SELECT site_id, last_seen_at FROM playbook_outbound_runner
+         WHERE id = $1 AND credential_generation = $2
+           AND credential_sha256 IS NOT NULL
+           AND ($3::text IS NULL OR credential_sha256 = $3)
+           AND site_id IS NOT NULL AND revoked_at IS NULL
+           AND last_seen_protocol_version = $4
+           AND last_seen_at >= clock_timestamp() - ($5::double precision * interval '1 second')
+         FOR SHARE",
+    )
+    .bind(runner_id)
+    .bind(generation)
+    .bind(credential_sha256)
+    .bind(i32::from(RUNNER_CONTRACT_VERSION))
+    .bind(f64::from(HEARTBEAT_MAX_AGE_SECONDS))
+    .fetch_optional(connection)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    Ok(row.map(|(site_id, last_seen_at)| {
+        (
+            OutboundRecipient {
+                runner_id,
+                site_id,
+                generation,
+            },
+            last_seen_at + chrono::Duration::seconds(i64::from(HEARTBEAT_MAX_AGE_SECONDS)),
+        )
+    }))
+}
+
+async fn lock_outbound_site_targets(
+    connection: &mut PgConnection,
+    spec: &LaunchSpec,
+    site: Uuid,
+) -> Result<(), AppError> {
+    let invalid = || AppError::Conflict("Launch targets left the outbound runner's site".into());
+    if !matches!(spec.inventory, LaunchInventory::Managed { .. }) || spec.targets.is_empty() {
+        return Err(invalid());
+    }
+    // Both arms of the canonical Connection Target projection use its Inventory
+    // row ID as target and source ID. Lock those owners, not mutable labels.
+    let mut ids = spec
+        .targets
+        .iter()
+        .map(|target| {
+            target
+                .target_id
+                .filter(|id| Some(*id) == target.source_id)
+                .ok_or_else(invalid)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    ids.sort_unstable();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(invalid());
+    }
+    let mut scoped = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM dcim_device WHERE site_id = $1 AND id = ANY($2) ORDER BY id FOR SHARE",
+    )
+    .bind(site)
+    .bind(&ids)
+    .fetch_all(&mut *connection)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+    scoped.extend(
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM virtualization_virtualmachine WHERE site_id = $1 AND id = ANY($2)
+             ORDER BY id FOR SHARE",
+        )
+        .bind(site)
+        .bind(&ids)
+        .fetch_all(connection)
+        .await
+        .map_err(classify_sqlx_error_owned)?,
+    );
+    scoped.sort_unstable();
+    if scoped != ids {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Deleting by consumer rather than a single field avoids retaining the binding
+/// after its project is gone, including bindings for future project-owned fields.
 async fn delete_project_usage_bindings_tx(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     project_id: Uuid,

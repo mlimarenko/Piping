@@ -76,6 +76,15 @@ describe("cold content-type catalog in the nested child path", () => {
     );
     expect(cleared.component).toBeNull();
     expect(await contentTypeIdForToken("dcim.powerporttemplate")).toBe("ct-dcim-powerporttemplate");
+    expect(apiMocks.GET).toHaveBeenLastCalledWith("/api/v1/inventory/content-types", {
+      params: { query: { app_label: "dcim", model: "powerporttemplate" } },
+    });
+  });
+
+  it("does not substitute another native type when the requested type is unavailable", async () => {
+    const { contentTypeIdForToken } = await import("./custom-fields-api");
+    apiMocks.GET.mockResolvedValue({ data: [{ id: "region-type", token: "dcim.region" }] });
+    await expect(contentTypeIdForToken("dcim.site")).rejects.toThrow("Unsupported content type");
   });
 
   it("keeps the standalone list read coherent for the same entity", async () => {

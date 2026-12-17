@@ -39,6 +39,56 @@ fn every_inline_operation_response_has_a_description() {
 }
 
 #[test]
+fn ssh_host_key_pin_admin_contract_is_typed_and_omits_raw_keys() {
+    let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
+    let paths = document["paths"]
+        .get("/api/v1/admin/ssh-host-key-pins")
+        .expect("host-pin admin path");
+    for method in ["get", "put", "delete"] {
+        assert!(paths.get(method).is_some(), "missing {method} operation");
+    }
+    assert_eq!(
+        paths["put"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RecordSshHostKeyPinRequest"
+    );
+    assert_eq!(
+        paths["delete"]["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/RemoveSshHostKeyPinRequest"
+    );
+
+    let schemas = &document["components"]["schemas"];
+    let required: std::collections::BTreeSet<&str> =
+        schemas["RecordSshHostKeyPinRequest"]["required"]
+            .as_array()
+            .expect("record request required fields")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+    assert_eq!(
+        required,
+        ["host", "port", "key_type", "known_hosts_line"]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        schemas["SshHostKeyPinMutation"]["properties"]["pin"]["$ref"],
+        "#/components/schemas/SshHostKeyPinView"
+    );
+    assert!(
+        schemas["SshHostKeyPinView"]["properties"]
+            .get("known_hosts_line")
+            .is_none(),
+        "the view must not expose the raw known_hosts line"
+    );
+    assert!(
+        schemas["SshHostKeyPinView"]["properties"]
+            .get("fingerprint")
+            .is_some(),
+        "the view must expose the fingerprint"
+    );
+}
+
+#[test]
 fn target_set_detail_exposes_typed_members() {
     let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
     let schemas = &document["components"]["schemas"];
@@ -103,7 +153,7 @@ fn sync_contract_exposes_typed_targets_and_catalog_resources() {
 
 #[test]
 fn bound_preview_openapi_describes_value_free_wire_reasons() {
-    use piping_backend::contexts::sync::domain::inventory_selection::SelectionReason;
+    use piping_sync::domain::inventory_selection::SelectionReason;
 
     let document = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI serializes");
     let schemas = &document["components"]["schemas"];
@@ -146,7 +196,7 @@ fn bound_preview_openapi_describes_value_free_wire_reasons() {
 
 #[test]
 fn saved_pull_selection_wire_matches_its_openapi_schema() {
-    use piping_backend::contexts::sync::domain::inventory_selection::PullSelection;
+    use piping_sync::domain::inventory_selection::PullSelection;
     use serde_json::{Value, json};
 
     let selection: PullSelection = serde_json::from_str(

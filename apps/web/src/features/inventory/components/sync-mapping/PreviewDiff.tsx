@@ -40,6 +40,7 @@ export default function PreviewDiff(props: Readonly<PreviewDiffProps>) {
   const { scopeKey, can } = usePermissions();
   if (!can("READ", "INVENTORY", "entry")) return <p role="status">{t("sync.mapping.previewDenied")}</p>;
   if (!props.config.provider_id) return <p role="status">{t("sync.mapping.previewChooseProvider")}</p>;
+  if (props.config.selection_numbers_exact === false) return <p role="status">{t("sync.mapping.selection.previewPrecisionUnavailable")}</p>;
   const canExecute = can("EXECUTE", "INVENTORY", "entry");
   const key = JSON.stringify([scopeKey, props.config.id, props.config.provider_id, props.config.direction,
     props.entityMapping.id, props.entityMapping.source_entity]);
@@ -53,11 +54,11 @@ function SamplePreview({ config, entityMapping, fieldMapping, canExecute }: Read
   const [pasting, setPasting] = useState(false);
   const [text, setText] = useState("");
   const [invalid, setInvalid] = useState(false);
-  const { name, target, direction, conflict_mode, provider_id } = config;
+  const { name, target, direction, conflict_mode, provider_id, selection } = config;
   const input = useMemo<PreviewInput | null>(() => pasting || (choice.kind === "source" && !canExecute) ? null : ({
-    draft: sampleMappingDraft({ name, target, direction, conflict_mode, provider_id }, entityMapping),
+    draft: sampleMappingDraft({ name, target, direction, conflict_mode, provider_id, selection }, entityMapping),
     choice, model: entityMapping.source_entity, field: fieldMapping,
-  }), [pasting, choice, canExecute, name, target, direction, conflict_mode, provider_id, entityMapping, fieldMapping]);
+  }), [pasting, choice, canExecute, name, target, direction, conflict_mode, provider_id, selection, entityMapping, fieldMapping]);
   const [reply, setReply] = useState<PreviewReply | null>(null);
 
   useEffect(() => {

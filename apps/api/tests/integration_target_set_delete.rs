@@ -30,7 +30,7 @@ async fn migrated_pool() -> TestResult<PgPool> {
     std::env::var("PIPING_DATABASE__URL")
         .map_err(|_| "PIPING_DATABASE__URL must be set for ignored target-set delete tests")?;
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .map_err(|error| format!("run migrations: {error}"))?;
     Ok(pool)
@@ -107,6 +107,7 @@ async fn delete_target_set_reports_every_reference_without_cascading_assignments
     .await?;
     let schedule = repository
         .create_schedule(CreateScheduleRecord {
+            outbound_runner: None,
             overrides: Default::default(),
             template_id: workspace.template.id,
             targets: ScheduleTargets::Dynamic {
@@ -309,6 +310,7 @@ fn schedule_record(
     targets: ScheduleTargets,
 ) -> CreateScheduleRecord {
     CreateScheduleRecord {
+        outbound_runner: None,
         overrides: Default::default(),
         template_id,
         targets,
@@ -437,6 +439,7 @@ async fn deleted_target_set_rejects_new_managed_and_schedule_references() -> Tes
 
     let update_error = repository
         .update_schedule(UpdateScheduleRecord {
+            outbound_runner: None,
             overrides: None,
             id: existing_schedule.id,
             targets: Some(ScheduleTargets::Dynamic {
@@ -674,6 +677,7 @@ async fn concurrent_dynamic_schedule_update_and_delete_never_both_commit() -> Te
     let writer = tokio::spawn(async move {
         writer_repository
             .update_schedule(UpdateScheduleRecord {
+                outbound_runner: None,
                 overrides: None,
                 id: schedule_id,
                 targets: Some(ScheduleTargets::Dynamic {

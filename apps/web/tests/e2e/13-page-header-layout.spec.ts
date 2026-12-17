@@ -1,10 +1,29 @@
 import type { Page } from "@playwright/test";
 
-import { expect, test, expectRoutedPage } from "./fixtures";
+import { expect, test, expectEditorActionSize, expectRoutedPage } from "./fixtures";
+
+test("only overflowing tables add a keyboard stop for horizontal scrolling", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto("/inventory/dataflows/groups?lang=ru");
+  const viewport = page.locator("[data-table-scroll-viewport]");
+  await expect(viewport).toHaveAccessibleName("Горизонтальная прокрутка таблицы");
+  await page.locator("[data-column-settings-trigger]").press("Tab");
+  await expect(viewport).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(() => viewport.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await page.keyboard.press("Tab");
+  await expect(viewport).not.toBeFocused();
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  // Without overflow the viewport is programmatically focusable (-1) for focus
+  // recovery, but it is not a keyboard tab stop.
+  await expect(viewport).toHaveAttribute("tabindex", "-1");
+  await expect(viewport).not.toHaveAttribute("aria-label");
+});
 
 test("empty table content stays inside the narrow scroll viewport", async ({ appPage: page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto("/inventory/sync/mappings");
+  await page.goto("/inventory/resources?entity=Devices&q=no-such-demo-device");
   const viewport = page.locator("[data-table-scroll-viewport]");
   const content = viewport.locator("td > div").first();
   await expect(content.getByRole("button")).toBeVisible();
@@ -42,9 +61,7 @@ test("empty table content stays inside the narrow scroll viewport", async ({ app
  * source — and asserts the same geometry predicate goes false, which is what
  * makes each hunk load-bearing rather than incidentally present.
  *
- * Every stress case waits for the real badge element: on
- * `/inventory/custom-fields` it renders only after the definitions query
- * resolves, so measuring before it appears would race.
+ * Wait for the count, not the space reserved before it arrives.
  */
 
 // The Russian inventory title reproduces the mobile clipping reported in PWA-66.
@@ -72,34 +89,38 @@ test.describe("shared editor foundation", () => {
         await page.evaluate(scale => { document.documentElement.style.fontSize = `${16 * scale}px`; }, scale);
         const sizes = await editor.evaluate(element => {
           const input = element.querySelector("input")!;
-           const heading = document.querySelector('[data-slot="app-header"] h1')!;
+          const heading = document.querySelector('[data-slot="app-header"] h1')!;
           const label = element.querySelector("label")!;
           const footer = element.querySelector("footer")!;
-          const action = footer.querySelector("button")!;
           const fields = element.querySelector('[data-slot="form-section-content"]')!;
           const main = element.closest("main")!;
           return {
             body: Number.parseFloat(getComputedStyle(document.body).fontSize),
+            bodyLine: Number.parseFloat(getComputedStyle(document.body).lineHeight),
             heading: Number.parseFloat(getComputedStyle(heading).fontSize),
             input: Number.parseFloat(getComputedStyle(input).fontSize),
             label: Number.parseFloat(getComputedStyle(label).fontSize),
-            actionHeight: action.getBoundingClientRect().height,
+            inputHeight: input.getBoundingClientRect().height,
             footerGap: footer.getBoundingClientRect().top - fields.getBoundingClientRect().bottom,
             editorWidth: element.getBoundingClientRect().width,
+            mainWidth: main.getBoundingClientRect().width,
             editorHeight: element.getBoundingClientRect().height,
             mainHeight: main.getBoundingClientRect().height,
             scrollWidth: main.scrollWidth,
             clientWidth: main.clientWidth,
           };
         });
-        expect(sizes.body).toBeCloseTo(15 * scale);
-         expect(sizes.heading).toBeCloseTo(16 * scale);
-        expect(sizes.input).toBeCloseTo((viewport.width < 768 ? 16 : 15) * scale);
-        expect(sizes.label).toBeCloseTo(15 * scale);
-        expect(sizes.actionHeight).toBeCloseTo(36 * scale);
+        expect(sizes.body).toBeCloseTo(14 * scale);
+        expect(sizes.bodyLine).toBeCloseTo(20 * scale);
+        expect(sizes.heading).toBeCloseTo(16 * scale);
+        expect(sizes.input).toBeCloseTo((viewport.width < 768 ? 16 : 14) * scale);
+        expect(sizes.label).toBeCloseTo(sizes.body);
+        expect(sizes.inputHeight).toBeCloseTo((viewport.width < 768 ? 44 : 36) * scale);
+        await expectEditorActionSize(editor.locator("footer button").first());
         expect(sizes.footerGap).toBeGreaterThanOrEqual(0);
         expect(sizes.footerGap).toBeLessThanOrEqual(32 * scale);
-        expect(sizes.editorWidth).toBeLessThanOrEqual(960);
+        const gutter = viewport.width < 640 ? 12 : 16 * scale;
+        expect(sizes.editorWidth).toBeCloseTo(sizes.mainWidth - 2 * gutter);
         expect(sizes.scrollWidth).toBeLessThanOrEqual(sizes.clientWidth + 1);
         if (viewport.label === "desktop") expect(sizes.editorHeight).toBeLessThan(sizes.mainHeight);
         await name.fill("Foundation check");
@@ -112,6 +133,19 @@ test.describe("shared editor foundation", () => {
   }
 });
 
+test("keeps portal tools with the title when monitoring actions need their own row", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 1000, height: 700 });
+  await page.goto("/observability?tab=inspector-metrics&view=alerts&lang=ru");
+  const header = page.getByRole("banner");
+  const create = header.getByRole("button", { name: "Новый источник алертов" });
+  await expect(create).toBeVisible();
+  const title = await header.getByRole("heading", { level: 1 }).boundingBox();
+  const tools = await header.locator('[data-slot="top-bar-tools"]').boundingBox();
+  expect(tools!.y).toBeLessThan(title!.y + title!.height);
+  expect(tools!.y + tools!.height).toBeGreaterThan(title!.y);
+  expect((await create.boundingBox())!.y).toBeGreaterThanOrEqual(tools!.y + tools!.height);
+});
+
 test("mobile navigation contains its sidebar and restores toggle focus", async ({ appPage: page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/inventory/resources");
@@ -122,6 +156,7 @@ test("mobile navigation contains its sidebar and restores toggle focus", async (
     await toggle.click();
     const drawer = page.getByRole("dialog");
     await expect(drawer).toBeVisible();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
     await expect.poll(() => drawer.evaluate(element => {
       const sidebar = element.querySelector("aside")!;
       return sidebar.getBoundingClientRect().right - element.getBoundingClientRect().right;
@@ -132,7 +167,78 @@ test("mobile navigation contains its sidebar and restores toggle focus", async (
     await page.keyboard.press("Escape");
     await expect(drawer).toBeHidden();
     await expect(toggle).toBeFocused();
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
   }
+});
+
+test("keeps help beside the page title and identifies the demo at 320px", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto("/observability?lang=ru");
+  await expectRoutedPage(page);
+  const chrome = page.locator('[data-slot="page-chrome"]');
+  const title = chrome.getByRole("heading", { name: "Наблюдаемость", exact: true });
+  const help = chrome.getByRole("button");
+  await expect(help).toBeVisible();
+  const titleRect = await title.boundingBox();
+  const helpRect = await help.boundingBox();
+  expect(titleRect).not.toBeNull();
+  expect(helpRect).not.toBeNull();
+  expect(helpRect!.y).toBeLessThan(titleRect!.y + titleRect!.height);
+  expect(helpRect!.y + helpRect!.height).toBeGreaterThan(titleRect!.y);
+  const tools = await page.locator('[data-slot="top-bar-tools"]').boundingBox();
+  expect(tools!.y).toBeLessThan(titleRect!.y + titleRect!.height);
+  expect(tools!.y + tools!.height).toBeGreaterThan(titleRect!.y);
+
+  await page.locator("#mobile-navigation-toggle").press("Tab");
+  await expect(help).toBeFocused();
+  await expect(help).toHaveCSS("outline-width", "1px");
+  await help.press("Enter");
+  await expect(page.getByRole("dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(help).toBeFocused();
+
+  const footer = page.getByRole("contentinfo");
+  await expect(footer.getByText("Демо", { exact: true })).toBeVisible();
+  const copyright = footer.getByRole("link", { name: /^© \d{4} Piping$/ });
+  expect(await copyright.evaluate(link => {
+    const text = document.createRange();
+    text.selectNodeContents(link);
+    return text.getClientRects().length;
+  })).toBe(1);
+  await footer.getByRole("link", { name: "API", exact: true }).press("Enter");
+  await expect(page).toHaveURL(/\/api-docs(?:\?|$)/);
+});
+
+test("editor footer leaves the form visible at 200% text on a phone", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.goto("/inventory/templates/new?lang=ru");
+  await expectRoutedPage(page);
+  const editor = page.getByTestId("entity-editor-page");
+  const footer = editor.locator("footer");
+  await expect(editor.locator("#meta-name")).toBeVisible();
+  await page.evaluate(() => { document.documentElement.style.fontSize = "32px"; });
+
+  // Large text makes the footer too tall to overlay the scrollport: it must move
+  // into the document flow so tabs and focused fields stay uncovered.
+  await expect(footer).toHaveCSS("position", "static");
+  await editor.locator("#meta-name").fill("Черновик");
+  await page.evaluate(() => { document.getElementById("main-content")!.scrollTop = 0; });
+  const gap = await page.evaluate(() => {
+    const banner = document.querySelector('[data-slot="entity-editor-page"] > output')!;
+    const tabs = document.querySelector('[data-slot="entity-editor-page"] [role="tablist"]')!;
+    return tabs.getBoundingClientRect().top - banner.getBoundingClientRect().bottom;
+  });
+  expect(gap).toBeGreaterThanOrEqual(8);
+
+  // Standard text keeps the sticky footer and reserves its height, so the
+  // browser scrolls a focused field above the buttons instead of behind them.
+  await page.evaluate(() => { document.documentElement.style.fontSize = "16px"; });
+  await expect(footer).toHaveCSS("position", "sticky");
+  await expect.poll(() => page.evaluate(() => {
+    const main = document.getElementById("main-content") as HTMLElement;
+    return Number.parseFloat(main.style.scrollPaddingBottom);
+  })).toBeGreaterThan(0);
 });
 
 test.describe("long embedded editor viewport", () => {
@@ -146,7 +252,7 @@ test.describe("long embedded editor viewport", () => {
       await page.setViewportSize(viewport);
       await page.goto("/inventory/custom-fields");
       await expectRoutedPage(page);
-       const invoker = page.locator('[data-slot="app-header"] [data-slot="page-actions"] button').filter({ hasText: /new field|новое поле/i });
+       const invoker = page.locator('[data-slot="app-header"] [data-page-actions] button').filter({ hasText: /new field|новое поле/i });
       await invoker.click();
       const host = page.locator("[data-entity-editor-host]");
        await expect(host.getByRole("heading", { level: 2, name: /create custom field|создать пользовательское поле/i })).toBeVisible();
@@ -192,7 +298,7 @@ test.describe("long embedded editor viewport", () => {
       await cancel.scrollIntoViewIfNeeded();
       await expect(cancel).toBeInViewport({ ratio: 1 });
       for (const action of await host.locator("footer").getByRole("button").all()) {
-        expect((await action.boundingBox())?.height, "primary editor actions use the standard control height").toBe(36);
+        await expectEditorActionSize(action);
       }
       await expect(host.locator("footer").getByRole("button", { name: /^(create|создать)$/i })).toBeInViewport({ ratio: 1 });
       expect(await invoker.evaluate(element => element.closest("[inert]") !== null)).toBe(true);
@@ -258,8 +364,8 @@ interface ClassSnapshot {
 async function waitForHeaderReady(page: Page): Promise<void> {
   const heading = page.getByRole("heading", { level: 1 }).first();
   await expect(heading).toBeVisible();
-  await expect(page.locator('[data-slot="page-chrome-badge"]')).toBeVisible();
-  await expect(page.locator('[data-slot="app-header"] [data-slot="page-actions"] button').first()).toBeVisible();
+  await expect(page.locator('[data-slot="page-chrome-badge"]')).toHaveText(/\d/);
+  await expect(page.locator('[data-slot="app-header"] [data-page-actions] button').first()).toBeVisible();
 }
 
 /** Overwrite the real header with a worst-case payload and clone action controls to force wrap. */
@@ -269,11 +375,11 @@ function stressHeader(page: Page): Promise<void> {
       const h1 = document.querySelector("h1");
       if (!h1) throw new Error("Global page title not found");
       const root = h1.closest('[data-slot="app-header"]');
-      const actions = root?.querySelector('[data-slot="page-actions"]');
+      const actions = root?.querySelector('[data-page-actions]');
       if (!actions) throw new Error("Global page actions not found");
 
       h1.textContent = longTitle;
-      const badgeEl = h1.nextElementSibling;
+      const badgeEl = root?.querySelector('[data-slot="page-chrome-badge"]');
       if (badgeEl) badgeEl.textContent = longBadge;
 
       const originals = Array.from(actions.querySelectorAll("button"));
@@ -305,7 +411,7 @@ function readGeometry(page: Page): Promise<HeaderGeometry> {
     const h1 = document.querySelector("h1");
     if (!h1) throw new Error("Global page title not found");
     const root = h1.closest<HTMLElement>('[data-slot="app-header"]');
-    const actions = root?.querySelector('[data-slot="page-actions"]');
+    const actions = root?.querySelector('[data-page-actions]');
     if (!root || !actions) throw new Error("Global page chrome not found");
 
     // One rect per rendered line box: the decisive "did it wrap or clip" signal.
@@ -314,8 +420,8 @@ function readGeometry(page: Page): Promise<HeaderGeometry> {
     const lineBottoms = Array.from(range.getClientRects(), (rect) => rect.bottom);
     const titleRect = toRect(h1);
 
-    const badgeEl = h1.nextElementSibling;
-    const badge = badgeEl?.matches('[data-slot="page-chrome-badge"]') ? toRect(badgeEl) : null;
+    const badgeEl = root.querySelector('[data-slot="page-chrome-badge"]');
+    const badge = badgeEl ? toRect(badgeEl) : null;
 
     const actionRects = Array.from(actions.querySelectorAll("button"), toRect);
     const header = toRect(root);
@@ -360,9 +466,9 @@ function snapshotClasses(page: Page): Promise<ClassSnapshot> {
   return page.evaluate((): ClassSnapshot => {
     const h1 = document.querySelector("h1");
     if (!h1) throw new Error("Global page title not found");
-    const titleRow = h1.parentElement;
+    const titleRow = h1.closest<HTMLElement>('[data-slot="page-chrome"]');
     const root = h1.closest('[data-slot="app-header"]');
-    const actions = root?.querySelector('[data-slot="page-actions"]');
+    const actions = root?.querySelector('[data-page-actions]');
     if (!titleRow || !actions) throw new Error("Global page chrome not found");
     return { title: h1.className, titleRow: titleRow.className, actions: actions.className };
   });
@@ -373,17 +479,16 @@ function applyLegacyHunk(page: Page, hunk: Hunk): Promise<void> {
   return page.evaluate((target: Hunk) => {
     const h1 = document.querySelector("h1");
     if (!h1) throw new Error("Global page title not found");
-    const titleRow = h1.parentElement;
+    const titleRow = h1.closest<HTMLElement>('[data-slot="page-chrome"]');
     const root = h1.closest('[data-slot="app-header"]');
-    const actions = root?.querySelector('[data-slot="page-actions"]');
+    const actions = root?.querySelector('[data-page-actions]');
     if (!titleRow || !actions) throw new Error("Global page chrome not found");
 
     if (target === "title") {
       h1.classList.remove("min-w-0", "break-words");
       h1.classList.add("truncate");
     } else if (target === "titleRow") {
-      titleRow.classList.remove("flex-wrap");
-      titleRow.classList.add("flex-nowrap");
+      titleRow.className = "flex min-w-0 flex-nowrap items-center gap-2";
     } else {
       actions.className = "flex shrink-0 items-center gap-2";
     }
@@ -394,9 +499,9 @@ function restoreClasses(page: Page, snapshot: ClassSnapshot): Promise<void> {
   return page.evaluate((classes: ClassSnapshot) => {
     const h1 = document.querySelector("h1");
     if (!h1) throw new Error("Global page title not found");
-    const titleRow = h1.parentElement;
+    const titleRow = h1.closest<HTMLElement>('[data-slot="page-chrome"]');
     const root = h1.closest('[data-slot="app-header"]');
-    const actions = root?.querySelector('[data-slot="page-actions"]');
+    const actions = root?.querySelector('[data-page-actions]');
     if (!titleRow || !actions) throw new Error("Global page chrome not found");
     h1.className = classes.title;
     titleRow.className = classes.titleRow;

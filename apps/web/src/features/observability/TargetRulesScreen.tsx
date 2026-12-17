@@ -157,7 +157,7 @@ export default function TargetRulesScreen() {
         data={rules.data?.items ?? []}
         getRowKey={(rule) => rule.id}
         loading={rules.isPending || rules.isFetching}
-        error={rules.isError ? t("observability.targetRules.loadFailed") : undefined}
+        error={rules.isError} errorDescription={t("observability.targetRules.loadFailed")}
         onRetry={() => rules.refetch()}
         emptyState={
           <p className="p-4 text-sm text-muted-foreground">{t("observability.targetRules.empty")}</p>

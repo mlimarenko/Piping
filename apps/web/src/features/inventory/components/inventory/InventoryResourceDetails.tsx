@@ -12,6 +12,7 @@ import { formatInventoryValue, humanizeKey, snakeKey } from "./inventoryRawField
 import InventoryRelatedValues from "./InventoryRelatedValues";
 import EntityOptionLabel from "@/shared/ui-shared/EntityOptionLabel";
 import EntityRef from "@/shared/ui-shared/EntityRef";
+import { InspectorCopyButton } from "@/shared/ui-shared/InspectorAction";
 import {
   inventoryRelationKey,
   useInventoryRelationLabels,
@@ -32,6 +33,13 @@ function publicValue(value: unknown): unknown {
 export function inventoryDetailText(value: unknown): ReactNode {
   const formatted = formatInventoryValue(publicValue(value));
   return <span className="whitespace-pre-wrap break-words">{formatted.isEmpty ? "—" : formatted.value}</span>;
+}
+
+export interface InventoryDetailField {
+  /** Stable source key (form field, relation or response key) for de-duplication. */
+  key: string;
+  label: string;
+  value: ReactNode;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -63,10 +71,15 @@ function relationContent(label: string | undefined, saved: unknown, id: string |
 }
 
 /** Full saved-field projection, not the compact inspector's omit set. */
-export function useInventoryDetailFields(entity: InventoryEntityKey, { resource, raw }: ResourceWithRaw) {
+export function useInventoryDetailFields(entity: InventoryEntityKey, { resource, raw }: ResourceWithRaw): InventoryDetailField[] {
   const { t } = useTranslation();
   const consumed = new Set([...CUSTOM_CARRIERS, "local_context_data", "localContextData", "name", "collected_host_fields"]);
-  const fields: { label: string; value: ReactNode }[] = [{ label: "ID", value: resource.id }];
+  const fields: InventoryDetailField[] = [{ key: "id", label: "ID", value: (
+    <span className="group/inspector-row inline-flex min-w-0 max-w-full items-center gap-1">
+      <span className="break-all font-mono text-xs">{resource.id}</span>
+      <InspectorCopyButton value={resource.id} />
+    </span>
+  ) }];
   consumed.add("id");
 
   const rawEntities = useMemo(() => rawRelationEntities(entity), [entity]);
@@ -172,7 +185,7 @@ export function useInventoryDetailFields(entity: InventoryEntityKey, { resource,
         return href ? <Link key={index} to={href} className="break-words text-primary underline">{content}</Link> : <span key={index}>{content}</span>;
       })}</span>;
     }
-    fields.push({ label, value });
+    fields.push({ key: field.key, label, value });
     consumed.add(key);
     consumed.add(field.key);
     if (field.type === "related") consumed.add(`${key}_name`);
@@ -186,6 +199,7 @@ export function useInventoryDetailFields(entity: InventoryEntityKey, { resource,
     if (consumed.has(key)) continue;
     if (key === "tags" && Array.isArray(value) && value.every(item => typeof item === "string")) {
       fields.push({
+        key,
         label: t("inventory.resources.fields.tags", { defaultValue: "Tags" }),
         value: <InventoryRelatedValues entity="Tags" ids={value} />,
       });
@@ -197,19 +211,20 @@ export function useInventoryDetailFields(entity: InventoryEntityKey, { resource,
         // A response-only FK with no known tab still belongs to the complete
         // field set; keep it visible as an explicit unknown reference, never a
         // bare UUID.
-        fields.push({ label: humanizeKey(key), value: <EntityRef id={value} /> });
+        fields.push({ key, label: humanizeKey(key), value: <EntityRef id={value} /> });
         continue;
       }
       const resolved = relationLabels.get(inventoryRelationKey(related, value));
       const href = inventoryResourceDetailHref(related, value);
       const content = resolved ? inventoryDetailText(resolved) : <EntityRef id={value} />;
       fields.push({
+        key,
         label: humanizeKey(key),
         value: href ? <Link to={href} className="break-words text-primary underline">{content}</Link> : content,
       });
       continue;
     }
-    fields.push({ label: humanizeKey(key), value: inventoryDetailText(value) });
+    fields.push({ key, label: humanizeKey(key), value: inventoryDetailText(value) });
   }
   return fields;
 }

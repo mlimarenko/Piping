@@ -5,5 +5,5 @@ pub mod persistence;
 pub use crypto::{decrypt_secret, encrypt_secret};
 pub use persistence::{
     DbSecretStore, NamedSecretIdentity, NamedSecretIdentitySearch, SecretRepository,
-    SecretScopeSecrets, SqlxSecretRepository,
+    SecretScopeSecrets, SqlxSecretRepository, create_named_secret_with_value_in_transaction,
 };

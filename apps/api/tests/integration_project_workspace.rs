@@ -35,6 +35,7 @@ fn create_record(source: ProjectSource) -> CreateProjectRecord {
         name: format!("workspace-proof-{}", Uuid::now_v7()),
         description: None,
         source,
+        new_credential: None,
         user_id: None,
     }
 }
@@ -49,7 +50,9 @@ async fn changing_git_reference_invalidates_current_but_preserves_fixed_revision
         reference: reference.to_string(),
         auth: ProjectAuth::Anonymous,
     };
-    let project = repo.create_project(create_record(source("main"))).await?;
+    let project = repo
+        .create_project(create_record(source("main")), None)
+        .await?;
     let revision = repo
         .import_project_revision(
             project.id,
@@ -85,7 +88,7 @@ async fn revisions_preserve_binary_modes_and_reject_stale_or_partial_edits() -> 
     let pool = common::build_test_db_pool().await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let project = repo
-        .create_project(create_record(ProjectSource::Editable))
+        .create_project(create_record(ProjectSource::Editable), None)
         .await?;
     let base = project
         .current_revision_id
@@ -180,7 +183,7 @@ async fn concurrent_revision_writers_have_one_winner() -> TestResult {
     let pool = common::build_test_db_pool().await?;
     let repo = SqlxPlaybookRepository::new(pool);
     let project = repo
-        .create_project(create_record(ProjectSource::Editable))
+        .create_project(create_record(ProjectSource::Editable), None)
         .await?;
     let base = project
         .current_revision_id
@@ -231,11 +234,14 @@ async fn acquired_git_tree_is_read_only_and_fork_is_independently_editable() -> 
     let pool = common::build_test_db_pool().await?;
     let repo = SqlxPlaybookRepository::new(pool);
     let project = repo
-        .create_project(create_record(ProjectSource::Git {
-            url: "https://example.invalid/project.git".to_string(),
-            reference: "main".to_string(),
-            auth: ProjectAuth::Anonymous,
-        }))
+        .create_project(
+            create_record(ProjectSource::Git {
+                url: "https://example.invalid/project.git".to_string(),
+                reference: "main".to_string(),
+                auth: ProjectAuth::Anonymous,
+            }),
+            None,
+        )
         .await?;
     assert!(project.current_revision_id.is_none());
     // Controlled acquisition result: this test performs no Git operation.
@@ -304,11 +310,14 @@ async fn git_import_rejects_source_change_even_without_an_existing_revision() ->
     let pool = common::build_test_db_pool().await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let project = repo
-        .create_project(create_record(ProjectSource::Git {
-            url: "https://example.invalid/first.git".into(),
-            reference: "main".into(),
-            auth: ProjectAuth::Anonymous,
-        }))
+        .create_project(
+            create_record(ProjectSource::Git {
+                url: "https://example.invalid/first.git".into(),
+                reference: "main".into(),
+                auth: ProjectAuth::Anonymous,
+            }),
+            None,
+        )
         .await?;
     // Advance deterministically while both old/new sources have no revision.
     sqlx::query("UPDATE playbook_project SET source=jsonb_set(source,'{url}','\"https://example.invalid/second.git\"'), updated_at=updated_at+interval '1 second' WHERE id=$1")
@@ -369,7 +378,9 @@ fn snapshot_digest(entries: &[ProjectEntry]) -> String {
 async fn git_project_with_environment(
     repo: &SqlxPlaybookRepository,
 ) -> Result<(piping_backend::contexts::playbooks::domain::Project, Uuid), TestError> {
-    let project = repo.create_project(create_record(git_source())).await?;
+    let project = repo
+        .create_project(create_record(git_source()), None)
+        .await?;
     let environment = repo
         .create_execution_environment(CreateExecutionEnvironmentRecord {
             name: format!("git-version-environment-{}", Uuid::now_v7()),
@@ -425,7 +436,7 @@ fn git_template(
 async fn git_promotion_rejects_an_incompatible_current_job_and_keeps_the_stored_revision()
 -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let (project, environment_id) = git_project_with_environment(&repo).await?;
     let first_entries = vec![
@@ -581,7 +592,7 @@ async fn git_promotion_rejects_an_incompatible_current_job_and_keeps_the_stored_
 #[ignore = "requires an isolated migrated PostgreSQL fixture"]
 async fn concurrent_git_imports_leave_one_revision_with_its_own_commit_and_tree() -> TestResult {
     let pool = common::build_test_db_pool().await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool);
     let (project, environment_id) = git_project_with_environment(&repo).await?;
     let first = repo
@@ -666,7 +677,7 @@ async fn template_write_waits_for_the_project_lock_a_promotion_holds() -> TestRe
         .acquire_timeout(Duration::from_secs(30))
         .connect(&url)
         .await?;
-    piping_backend::storage::database::migrations::run_migrations(&pool).await?;
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool).await?;
     let repo = SqlxPlaybookRepository::new(pool.clone());
     let (project, environment_id) = git_project_with_environment(&repo).await?;
     repo.import_project_revision(

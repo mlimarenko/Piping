@@ -73,7 +73,7 @@ describe("TemplateEditorPage capabilities", () => {
     api.updateTemplate.mockResolvedValue({});
     renderEditor("/inventory/templates/tpl-1/edit", true);
     selectTab(await screen.findByRole("tab", { name: /^Variables/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /role.*Role choice/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Role choice.*\{\{role\}\}/i }));
     const input = screen.getByRole("textbox", { name: "Default" });
     if (action === "repair") {
       fireEvent.change(input, { target: { value: "{" } });
@@ -104,7 +104,7 @@ describe("TemplateEditorPage capabilities", () => {
     api.updateTemplate.mockResolvedValue({});
     renderEditor("/inventory/templates/tpl-1/edit", true);
     selectTab(await screen.findByRole("tab", { name: /^Variables/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /type.*Type choice/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Type choice.*\{\{type\}\}/i }));
     const input = screen.getByRole("textbox", { name: "Default" });
     expect(input).toHaveValue(JSON.stringify(selected));
     if (action === "preserve") {
@@ -130,7 +130,7 @@ describe("TemplateEditorPage capabilities", () => {
     api.updateTemplate.mockResolvedValue({});
     renderEditor("/inventory/templates/tpl-1/edit", true);
     selectTab(await screen.findByRole("tab", { name: /^Variables/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /role.*Role choice/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Role choice.*\{\{role\}\}/i }));
     const selector = screen.getByRole("combobox", { name: "Inventory object" });
     expect(selector).toBeDisabled();
     expect(selector).toHaveTextContent("Device Role");
@@ -188,7 +188,7 @@ describe("TemplateEditorPage capabilities", () => {
     fireEvent.click(screen.getByRole("button", { name: /Continue editing/i }));
     expect(screen.getByRole("textbox", { name: /Name/ })).toHaveValue("Draft");
     fireEvent.click(screen.getByRole("button", { name: /Back to/i }));
-    fireEvent.click(screen.getByRole("button", { name: /^Discard/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(await screen.findByText("template-list")).toBeInTheDocument();
     expect(api.createTemplate).not.toHaveBeenCalled();
   });
@@ -240,7 +240,7 @@ describe("TemplateEditorPage capabilities", () => {
     api.getTemplate.mockResolvedValue(orderedTemplate());
     renderEditor("/inventory/templates/tpl-1/edit", true);
     selectTab(await screen.findByRole("tab", { name: /^Variables/ }));
-    fireEvent.click(screen.getByRole("button", { name: /notes.*Notes/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Notes.*\{\{notes\}\}/ }));
     selectTab(screen.getByRole("tab", { name: /^Steps/ }));
     expect(screen.queryByText("You have unsaved changes")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Back to/ }));
@@ -336,7 +336,7 @@ describe("TemplateEditorPage capabilities", () => {
     api.updateTemplate.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
     renderEditor("/inventory/templates/tpl-1/edit", true);
     selectTab(await screen.findByRole("tab", { name: /^Variables/ }));
-    fireEvent.click(screen.getByRole("button", { name: /notes.*Notes/ }));
+    fireEvent.click(screen.getByRole("button", { name: /^Notes.*\{\{notes\}\}/ }));
     fireEvent.change(screen.getByRole("textbox", { name: "Default" }), { target: { value: "Unsaved notes" } });
     fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
     await waitFor(() => expect(screen.getByRole("button", { name: "Move up: Notes" })).toBeDisabled());

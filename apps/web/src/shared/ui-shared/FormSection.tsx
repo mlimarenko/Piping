@@ -4,6 +4,8 @@ import { cn } from "@/shared/lib/utils";
 import FormGrid from "./FormGrid";
 import SurfaceCard, { SurfaceCardContent, SurfaceCardHeader } from "./SurfaceCard";
 
+const sectionPadding = "max-sm:p-[min(0.75rem,12px)]";
+
 export interface FormSectionProps {
   title?: ReactNode;
   description?: ReactNode;
@@ -44,7 +46,7 @@ const FormSection = ({
   return (
     <SurfaceCard data-slot="form-section" className={cn("min-w-0", className)}>
       {(title || description || action) && (
-        <SurfaceCardHeader data-slot="form-section-header" description={description} actions={action}
+        <SurfaceCardHeader data-slot="form-section-header" className={sectionPadding} description={description} actions={action}
           title={title ? <>
                 {title}
                 {required && (
@@ -57,7 +59,7 @@ const FormSection = ({
                 )}
           </> : undefined} />
       )}
-      <SurfaceCardContent data-slot="form-section-content" className={fieldGrid ? undefined : contentClassName}>
+      <SurfaceCardContent data-slot="form-section-content" className={cn(sectionPadding, !fieldGrid && contentClassName)}>
         {fieldGrid ? <FormGrid className={contentClassName}>{children}</FormGrid> : children}
       </SurfaceCardContent>
     </SurfaceCard>

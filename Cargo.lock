@@ -3054,6 +3054,7 @@ dependencies = [
  "piping-contracts",
  "piping-inventory-domain",
  "piping-monitoring",
+ "piping-sync",
  "png",
  "redis",
  "regex",
@@ -3093,6 +3094,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "url",
  "uuid",
 ]
 
@@ -3106,6 +3108,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "config",
+ "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
  "jsonschema",
@@ -3155,6 +3158,39 @@ dependencies = [
  "sha2 0.11.1",
  "sqlx",
  "tokio",
+ "url",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "piping-sync"
+version = "1.0.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "hex",
+ "hmac 0.13.0",
+ "jsonschema",
+ "libc",
+ "openssl",
+ "piping-inventory-domain",
+ "redis",
+ "regex",
+ "reqwest 0.13.5",
+ "saffron",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2 0.11.1",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "url",
  "utoipa",
  "uuid",

@@ -1,4 +1,4 @@
-import { expect, expectRoutedPage, test } from "./fixtures";
+import { captureLayoutThemes, expect, expectRoutedPage, test } from "./fixtures";
 
 const spec = {
   openapi: "3.1.0",
@@ -21,7 +21,7 @@ const spec = {
 
 for (const viewport of [
   { name: "desktop light", width: 1440, height: 900, theme: "light" },
-  { name: "mobile dark", width: 390, height: 844, theme: "dark" },
+  { name: "mobile dark", width: 320, height: 650, theme: "dark" },
 ]) {
   test(`API documentation preserves metadata below the sole application heading: ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize(viewport);
@@ -57,10 +57,26 @@ for (const viewport of [
     await expect(page.getByText("Control plane API", { exact: true })).toBeVisible();
     await expect(page.getByText("inventory", { exact: true })).toBeVisible();
     const operation = page.getByRole("button", { name: /GET \/devices List devices/i });
+    const section = page.locator(".opblock-tag .expand-operation").first();
+    const size = viewport.width === 320 ? 44 : 32;
+    await expect(section).toHaveCSS("width", `${size}px`);
+    await expect(section).toHaveCSS("height", `${size}px`);
+    await section.click({ position: { x: 4, y: 12 } });
+    await expect(section).toHaveAttribute("aria-expanded", "false");
+    await expect(operation).toBeHidden();
+    await section.press("Enter");
+    await expect(section).toBeFocused();
+    await expect(section).toHaveCSS("outline-color", await infoHeading.evaluate(el => getComputedStyle(el).color));
     await expect(operation).toHaveAttribute("aria-expanded", "false");
-    await operation.click();
+    await operation.press("Enter");
     await expect(operation).toHaveAttribute("aria-expanded", "true");
+    await expect(operation).toBeFocused();
+    await expect(operation).toHaveCSS("outline-style", "solid");
+    await expect(operation).toHaveCSS("outline-width", "1px");
+    await expect(operation).toHaveCSS("outline-offset", "-1px");
+    await expect(operation).toHaveCSS("box-shadow", "none");
     await expect(page.getByText("Device list", { exact: true })).toBeVisible();
+    await captureLayoutThemes(page, process.env.PIPING_UI_PROOF_DIR, `api-docs-focus-${viewport.width}`);
     await expect(page.getByRole("link", { name: /piping.openapi.yaml/ }))
       .toHaveAttribute("href", /\/api\/v1\/openapi\/piping.openapi.yaml$/);
     for (const [name, href] of [

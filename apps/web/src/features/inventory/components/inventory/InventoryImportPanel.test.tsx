@@ -29,7 +29,7 @@ describe("InventoryImportPanel", () => {
     vi.clearAllMocks();
   });
 
-  it("preflights CSV, blocks apply when diagnostics exist, and preserves draft on error", async () => {
+  it("uses the chosen entity, format and mode in the preflight payload and applies the plan", async () => {
     mocks.preflightInventoryImport.mockResolvedValueOnce({
       id: "plan-1",
       entity_type: "sites",
@@ -63,9 +63,19 @@ describe("InventoryImportPanel", () => {
     });
 
     mount();
+    fireEvent.keyDown(screen.getByLabelText("Entity type"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "Devices" }));
+    fireEvent.keyDown(screen.getByLabelText("Source format"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "YAML" }));
+    fireEvent.keyDown(screen.getByLabelText("Import mode"), { key: "ArrowDown" });
+    fireEvent.click(screen.getByRole("option", { name: "Update" }));
     const editor = screen.getByLabelText("Import content");
     fireEvent.change(editor, { target: { value: "name,status\nDC-1,active\n" } });
     fireEvent.click(screen.getByRole("button", { name: "Preflight Plan" }));
+    await waitFor(() => expect(mocks.preflightInventoryImport).toHaveBeenCalledWith({
+      entity_type: "devices", source_format: "yaml", mode: "update",
+      content: "name,status\nDC-1,active\n", column_mapping: {},
+    }));
 
     await waitFor(() => expect(screen.getByText(/Valid: 1 \/ 1/)).toBeInTheDocument());
     const applyBtn = screen.getByRole("button", { name: "Apply Plan" });

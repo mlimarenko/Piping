@@ -4,6 +4,7 @@ import type { ComponentProps } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import "@/shared/i18n";
+import { AllPermissions } from "@/test/permissions";
 import type { ConnectionTarget, Paginated } from "@/shared/api/types";
 import type { Uuid } from "@/shared/lib/ids";
 import HostMultiSelectPicker from "./HostMultiSelectPicker";
@@ -46,7 +47,9 @@ function renderPicker(over: Partial<ComponentProps<typeof HostMultiSelectPicker>
   });
   const view = render(
     <QueryClientProvider client={queryClient}>
-      <HostMultiSelectPicker selected={over.selected ?? []} onChange={over.onChange ?? onChange} />
+      <AllPermissions>
+        <HostMultiSelectPicker selected={over.selected ?? []} onChange={over.onChange ?? onChange} explicitOnly={over.explicitOnly} />
+      </AllPermissions>
     </QueryClientProvider>,
   );
   return { ...view, onChange };
@@ -78,14 +81,16 @@ describe("host picker server search", () => {
     await waitFor(() =>
       expect(api.listConnectionTargetPage).toHaveBeenCalledWith(
         expect.objectContaining({ search: "edge-250", offset: 0 }),
+        expect.any(AbortSignal),
       ),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
 
     expect(await screen.findByText("edge-250")).toBeInTheDocument();
     expect(api.listConnectionTargetPage).toHaveBeenCalledWith(
       expect.objectContaining({ offset: 50, limit: 50 }),
+      expect.any(AbortSignal),
     );
   });
 

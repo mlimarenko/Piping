@@ -9,8 +9,8 @@ import PageState from "@/shared/ui-shared/PageState";
 import { useUnsavedChangesGuard } from "@/shared/ui-shared/useUnsavedChangesGuard";
 import { Badge } from "@/shared/ui-primitives/badge";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
-import { Input } from "@/shared/ui-primitives/input";
 import { Button } from "@/shared/ui-primitives/button";
+import { Input } from "@/shared/ui-primitives/input";
 import { SETTINGS_FOCUS_PARAM } from "@/shared/settings/navigation";
 import {
   SD_CUSTOM_FIELD_MAX_COUNT,

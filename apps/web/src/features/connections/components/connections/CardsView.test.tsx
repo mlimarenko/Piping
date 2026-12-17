@@ -4,6 +4,7 @@ import { afterEach, beforeEach, vi } from "vitest";
 import "@/shared/i18n";
 import CardsView from "./CardsView";
 import { DEFAULT_TREE_CONFIG } from "@/shared/settings/treeConfig";
+import { HOST_PLAYBOOK_ACTIONS_SETTING } from "@/shared/settings/registry";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { testUuid } from "@/test/ids";
 
@@ -31,6 +32,11 @@ const useConnectionLaunchOptionsMock = vi.fn<
 >();
 const playbookApiMock = vi.hoisted(() => ({
   getTargetPlaybookAssignments: vi.fn(),
+}));
+
+const settingsApiMock = vi.hoisted(() => ({ fetchEffectiveSetting: vi.fn() }));
+vi.mock("@/shared/settings/api", () => ({
+  fetchEffectiveSetting: settingsApiMock.fetchEffectiveSetting,
 }));
 
 vi.mock("@/features/connections/hooks", () => ({
@@ -89,11 +95,12 @@ function renderCards(props?: Partial<Parameters<typeof CardsView>[0]>) {
   );
   const view = render(content());
 
-  return { onSelectHost, onConnect, rerenderCards: (overrides: typeof props) => view.rerender(content(overrides)) };
+  return { client, onSelectHost, onConnect, rerenderCards: (overrides: typeof props) => view.rerender(content(overrides)) };
 }
 
 describe("CardsView", () => {
   beforeEach(() => {
+    settingsApiMock.fetchEffectiveSetting.mockImplementation((key: string) => Promise.resolve({ key, source: "unset" }));
     playbookApiMock.getTargetPlaybookAssignments.mockReset();
     playbookApiMock.getTargetPlaybookAssignments.mockResolvedValue({ target: {}, items: [] });
     useConnectionLaunchOptionsMock.mockImplementation((_hostId, options) => ({
@@ -221,6 +228,16 @@ describe("CardsView", () => {
     expect(onSelectHost).not.toHaveBeenCalled();
   });
 
+  it("hides only the card's playbook actions, without loading assignments for the host", async () => {
+    settingsApiMock.fetchEffectiveSetting.mockResolvedValue({ key: HOST_PLAYBOOK_ACTIONS_SETTING, source: "user", value: "hide" });
+    const { client } = renderCards({ quickAccessConfig: { ...DEFAULT_TREE_CONFIG.quickAccess, protocols: ["ssh", "playbook"] }, onPlaybookQuickAction: vi.fn() });
+    await waitFor(() => expect(client.getQueryData(["settings", "effective", HOST_PLAYBOOK_ACTIONS_SETTING])).toMatchObject({ value: "hide" }));
+    fireEvent.pointerEnter(screen.getByTestId("host-card-host-1"));
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Connect" }), { button: 0, ctrlKey: false });
+    expect(await screen.findByRole("menuitem", { name: /SSH.*root/i })).toBeVisible();
+    expect(playbookApiMock.getTargetPlaybookAssignments).not.toHaveBeenCalled();
+  });
+
   it("drops quick-access intent when the pointer leaves without focus", async () => {
     renderCards();
     const card = screen.getByTestId("host-card-host-1");
@@ -300,10 +317,11 @@ describe("CardsView", () => {
             name: "Collect inventory",
             quick_action_enabled: true,
             enabled: true,
+            visible: true,
             executable: true,
             job_template_id: "job-1",
           },
-          job_template: { id: "job-1", name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } },
+          job_template: { id: "job-1", enabled: true, name: "Linux inventory", inventory: { kind: "managed", target_set_id: "set-1" } },
         },
       ],
     });
@@ -316,19 +334,23 @@ describe("CardsView", () => {
     });
 
     fireEvent.pointerEnter(screen.getByTestId("host-card-host-1"));
-    fireEvent.pointerDown(await screen.findByRole("button", { name: "Quick actions" }), { button: 0, ctrlKey: false });
+    const opener = await screen.findByRole("button", { name: "Quick actions" });
+    fireEvent.pointerDown(opener, { button: 0, ctrlKey: false });
     const button = await screen.findByRole("menuitem", {
       name: "Playbook · Collect inventory",
     });
     fireEvent.click(button);
 
-    expect(playbookApiMock.getTargetPlaybookAssignments).toHaveBeenCalledWith("host-1", 20, expect.any(AbortSignal));
+    expect(playbookApiMock.getTargetPlaybookAssignments).toHaveBeenCalledWith("host-1", undefined, expect.any(AbortSignal));
     expect(onPlaybookQuickAction).toHaveBeenCalledWith(
       host,
       expect.objectContaining({
         assignment: expect.objectContaining({ id: "assignment-1" }),
       }),
+      expect.any(Function),
     );
+    const resolveOpener = onPlaybookQuickAction.mock.lastCall?.[2] as () => HTMLElement | null;
+    expect(resolveOpener()).toBe(opener);
     expect(onConnect).not.toHaveBeenCalled();
   });
 

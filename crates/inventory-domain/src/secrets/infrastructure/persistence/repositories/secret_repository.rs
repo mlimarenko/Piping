@@ -11,9 +11,10 @@ use crate::secrets::application::{
     ApplySecretFieldIntentInput, SecretFieldIntentService, SecretFieldState,
 };
 use crate::secrets::domain::{
-    NamedSecretSummary, ResolvedCredential, SECRET_KIND_NAMED, SecretBinding, SecretUsageBinding,
-    SecretVariable, validate_named_secret_key,
+    NamedSecretSummary, ResolvedCredential, ResolvedCredentialRevision, SECRET_KIND_NAMED,
+    SecretBinding, SecretUsageBinding, SecretVariable, validate_named_secret_key,
 };
+use crate::secrets::infrastructure::crypto::encrypt_secret;
 
 /// Upper bound of one named-secret identity fetch: the validated portal-search
 /// page window, so no source selects more rows than the merge asks for.
@@ -33,6 +34,58 @@ fn normalize_optional_description(description: Option<&str>) -> Option<String> {
 pub struct SecretScopeSecrets {
     pub variables: Vec<SecretVariable>,
     pub bindings: Vec<SecretBinding>,
+}
+
+/// Creates a named secret together with its encrypted value on the caller's
+/// transaction.
+///
+/// The caller owns the transaction and any consumer row that will reference the
+/// returned id, so a failure in either part rolls back both. Validation,
+/// metadata defaults and encryption are the same primitives used by
+/// [`SecretRepository::create_named`] and the write-only value route; this
+/// helper only removes the intermediate state in which a named secret exists
+/// without the value its consumer already committed to.
+pub async fn create_named_secret_with_value_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    key: &str,
+    description: Option<&str>,
+    created_by: Option<Uuid>,
+    value: &str,
+) -> Result<Uuid, AppError> {
+    let key = validate_named_secret_key(key)?;
+    let description = normalize_optional_description(description);
+    let secret_id = Uuid::now_v7();
+
+    sqlx::query(
+        r#"
+        INSERT INTO secrets_variable
+            (id, key, is_masked, is_protected, kind, description, retire_with_field_usage, created_by)
+        VALUES ($1, $2, true, false, $3, $4, false, $5)
+        "#,
+    )
+    .bind(secret_id)
+    .bind(&key)
+    .bind(SECRET_KIND_NAMED)
+    .bind(description.as_deref())
+    .bind(created_by)
+    .execute(&mut **transaction)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    let encrypted = encrypt_secret(value)?;
+    sqlx::query(
+        r#"
+        INSERT INTO secrets_store (secret_id, encrypted_value)
+        VALUES ($1, $2)
+        "#,
+    )
+    .bind(secret_id)
+    .bind(encrypted)
+    .execute(&mut **transaction)
+    .await
+    .map_err(classify_sqlx_error_owned)?;
+
+    Ok(secret_id)
 }
 
 /// Establishes catalog → sorted owner lock order before any native row write.
@@ -60,6 +113,29 @@ pub(crate) async fn lock_field_owner_scopes(
     owners.dedup();
     for (owner_scope_type, owner_scope_id) in owners {
         super::secret_field_lifecycle::lock_field_owner_scope(
+            transaction,
+            owner_scope_type,
+            owner_scope_id,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Nonwaiting form of [`lock_field_owner_scopes`] with the same keys and order.
+///
+/// A busy catalog or owner returns the canonical Conflict; the caller keeps its
+/// connection for work it must not block.
+pub(crate) async fn try_lock_field_owner_scopes(
+    transaction: &mut sqlx::Transaction<'_, Postgres>,
+    owner_scopes: &[(&str, Uuid)],
+) -> Result<(), AppError> {
+    crate::custom_fields::infrastructure::persistence::repositories::custom_field_definition_repository::try_lock_field_catalog_for_usage(transaction).await?;
+    let mut owners: Vec<(&str, Uuid)> = owner_scopes.to_vec();
+    owners.sort_unstable();
+    owners.dedup();
+    for (owner_scope_type, owner_scope_id) in owners {
+        super::secret_field_lifecycle::try_lock_field_owner_scope(
             transaction,
             owner_scope_type,
             owner_scope_id,
@@ -143,6 +219,18 @@ pub trait SecretRepository: Send + Sync {
     ) -> Result<(), AppError> {
         lock_field_owner_scopes(transaction, owner_scopes).await
     }
+    /// Nonwaiting form of [`Self::lock_field_owners_in_transaction`] with the
+    /// same catalog and sorted owner keys.
+    ///
+    /// A caller that must not consume a connection waiting for a busy owner uses
+    /// this; a busy key is the canonical Conflict, never a timeout.
+    async fn try_lock_field_owners_in_transaction(
+        &self,
+        transaction: &mut sqlx::Transaction<'_, Postgres>,
+        owner_scopes: &[(&str, Uuid)],
+    ) -> Result<(), AppError> {
+        try_lock_field_owner_scopes(transaction, owner_scopes).await
+    }
     /// Takes the identity row a user's field secrets belong to, under lock.
     ///
     /// It is the step between the owner advisory and the consumer row in the
@@ -222,6 +310,17 @@ pub trait SecretRepository: Send + Sync {
         consumer_id: Uuid,
         field_key: &str,
     ) -> Result<Option<ResolvedCredential>, AppError>;
+    /// Resolve only the binding and ciphertext revision of a consumer field.
+    ///
+    /// The statement is the same as [`Self::resolve_consumer_credential`], but
+    /// the value is never decrypted: a caller that compares which stored
+    /// credential a decision used does not receive the secret.
+    async fn resolve_consumer_credential_revision(
+        &self,
+        consumer_type: &str,
+        consumer_id: Uuid,
+        field_key: &str,
+    ) -> Result<Option<ResolvedCredentialRevision>, AppError>;
     /// Revalidate a resolution inside the caller's transaction.
     ///
     /// The binding and the stored row stay share-locked until that transaction
@@ -298,6 +397,23 @@ impl SqlxSecretRepository {
         .await
     }
 
+    /// Resolve a consumer credential's binding and revision without decrypting
+    /// its value, in the caller's database snapshot.
+    pub async fn read_consumer_credential_revision_on(
+        connection: &mut PgConnection,
+        consumer_type: &str,
+        consumer_id: Uuid,
+        field_key: &str,
+    ) -> Result<Option<ResolvedCredentialRevision>, AppError> {
+        super::secret_field_lifecycle::resolve_field_credential_revision(
+            connection,
+            consumer_type,
+            consumer_id,
+            field_key,
+        )
+        .await
+    }
+
     /// Ranked, bounded identity page of named secrets, with the count of every
     /// key match.
     ///
@@ -362,6 +478,14 @@ impl SqlxSecretRepository {
         Self::load_usage_bindings(&mut **transaction, consumer_type, consumer_id).await
     }
 
+    pub async fn lock_usage_bindings_for_consumer(
+        connection: &mut PgConnection,
+        consumer_type: &str,
+        consumer_id: Uuid,
+    ) -> Result<Vec<SecretUsageBinding>, AppError> {
+        Self::read_usage_bindings(connection, consumer_type, consumer_id, true).await
+    }
+
     async fn load_usage_bindings<'e, E>(
         executor: E,
         consumer_type: &'e str,
@@ -370,18 +494,36 @@ impl SqlxSecretRepository {
     where
         E: sqlx::Executor<'e, Database = Postgres>,
     {
-        let rows = sqlx::query(
-            "SELECT id, consumer_type, consumer_id, field_key, owner_scope_type, owner_scope_id, secret_id \
-             FROM secret_usage_binding WHERE consumer_type = $1 AND consumer_id = $2 \
-             ORDER BY field_key, id",
-        )
-        .bind(consumer_type)
-        .bind(consumer_id)
-        .fetch_all(executor)
-        .await
-        .map_err(|error| AppError::Database(format!(
-            "Failed to list secret usage bindings for {consumer_type}:{consumer_id}: {error}"
-        )))?;
+        Self::read_usage_bindings(executor, consumer_type, consumer_id, false).await
+    }
+
+    async fn read_usage_bindings<'e>(
+        executor: impl sqlx::Executor<'e, Database = Postgres>,
+        consumer_type: &str,
+        consumer_id: Uuid,
+        locked: bool,
+    ) -> Result<Vec<SecretUsageBinding>, AppError> {
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT id, consumer_type, consumer_id, field_key, owner_scope_type, owner_scope_id, \
+             secret_id FROM secret_usage_binding WHERE consumer_type = ",
+        );
+        query
+            .push_bind(consumer_type.to_owned())
+            .push(" AND consumer_id = ")
+            .push_bind(consumer_id)
+            .push(" ORDER BY field_key, id");
+        if locked {
+            query.push(" FOR SHARE NOWAIT");
+        }
+        let rows = query.build().fetch_all(executor).await.map_err(|error| {
+            if locked {
+                crate::errors::classify_sqlx_nowait_error(error)
+            } else {
+                AppError::Database(format!(
+                    "Failed to list secret usage bindings for {consumer_type}:{consumer_id}: {error}"
+                ))
+            }
+        })?;
         rows.iter().map(Self::parse_usage_binding_row).collect()
     }
 
@@ -1233,6 +1375,22 @@ impl SecretRepository for SqlxSecretRepository {
         let mut connection = self.pool.acquire().await?;
         Self::read_consumer_credential_on(&mut connection, consumer_type, consumer_id, field_key)
             .await
+    }
+
+    async fn resolve_consumer_credential_revision(
+        &self,
+        consumer_type: &str,
+        consumer_id: Uuid,
+        field_key: &str,
+    ) -> Result<Option<ResolvedCredentialRevision>, AppError> {
+        let mut connection = self.pool.acquire().await?;
+        Self::read_consumer_credential_revision_on(
+            &mut connection,
+            consumer_type,
+            consumer_id,
+            field_key,
+        )
+        .await
     }
 
     async fn revalidate_consumer_credential(

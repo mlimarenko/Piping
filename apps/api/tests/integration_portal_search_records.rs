@@ -630,14 +630,18 @@ async fn mapping_hit_opens_the_matching_version() -> TestResult {
     )
     .await?;
     let logical = Uuid::now_v7();
-    for (version, name) in [(1_i32, old_name.as_str()), (2, new_name.as_str())] {
+    for (version, status, name) in [
+        (1_i32, "draft", old_name.as_str()),
+        (2, "active", new_name.as_str()),
+    ] {
         sqlx::query(
-            "INSERT INTO mapping_configurations (logical_id, version_id, name, source_provider_id, status, direction, conflict_mode) VALUES ($1,$2,$3,$4,'active','pull','source_wins')",
+            "INSERT INTO mapping_configurations (logical_id, version_id, name, source_provider_id, status, direction, conflict_mode) VALUES ($1,$2,$3,$4,$5,'pull','source_wins')",
         )
         .bind(logical)
         .bind(version)
         .bind(name)
         .bind(provider)
+        .bind(status)
         .execute(&pool)
         .await?;
     }

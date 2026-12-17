@@ -1,16 +1,21 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ElementType } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type ElementType, type KeyboardEvent } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { SlidersHorizontal, X } from "lucide-react";
+import { SlidersHorizontal } from "lucide-react";
 import { visibleNavigation } from "@/app/navigation";
 import type { components } from "@/shared/api/schema.gen";
 import { API_BASE_URL, fetchWithSession } from "@/shared/api/client";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { Button } from "@/shared/ui-primitives/button";
-import { DialogContent, DialogTitle } from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
+import { DialogTitle } from "@/shared/ui-primitives/dialog";
+import { ScrollableDialogBody, ScrollableDialogContent, ScrollableDialogHeader } from "@/shared/ui-primitives/scrollable-dialog";
+import FilterSelect from "@/shared/ui-shared/FilterSelect";
+import { SearchClearButton } from "@/shared/ui-shared/SearchInput";
 import { Command, CommandGroup, CommandInput, CommandList } from "@/shared/ui-primitives/command";
 import { parseAccountSettingsSection, settingDestinationHref, type SettingDestination } from "@/shared/settings/navigation";
 import { SEARCH_QUERY_MAX_CHARS, searchQueryTokens } from "@/shared/search/query";
+import { useUrlInput } from "@/shared/search/useSearchParam";
 import { DEFAULT_PAGE_ICON, GlobalSearchRow } from "./GlobalSearchRow";
 import { RESULT_CATEGORY_ICONS, SETTING_CATEGORY_ICONS } from "./searchRowIcons";
 import { buildSearchMetadata, matchSearchMetadata, type SearchMetadataEntry } from "./navigation";
@@ -23,6 +28,11 @@ const SEARCH_CATEGORIES = "inventory,access,integrations,automation,monitoring";
 const SEARCH_LIMIT = 50;
 const MAX_OFFSET = 10_000;
 const DEBOUNCE_MS = 250;
+
+// Only the query should drive cmdk. Native controls and links own their keys.
+function keepControlKeys(event: KeyboardEvent) {
+  if (event.key !== "Escape" && event.key !== "Tab") event.stopPropagation();
+}
 
 type Phase = "idle" | "loading" | "ready" | "error";
 type InventoryListField = components["schemas"]["InventoryListField"];
@@ -66,18 +76,25 @@ export type GlobalSearchDialogContract = Pick<GlobalSearchDialogProps, "open" | 
 export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, resolveDestination, inventoryTypeOptions, loadInventoryFields, connectionsHref, recordKindLabels }: GlobalSearchDialogProps) {
   const { t, i18n } = useTranslation();
   const permissions = usePermissions();
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
   const location = useLocation();
   const navigate = useNavigate();
 
-  const q = params.get(GLOBAL_SEARCH_PARAMS.query) ?? "";
+  const [q, updateQuery] = useUrlInput(params.get(GLOBAL_SEARCH_PARAMS.query) ?? "", next => {
+    writeParams(nextParams => {
+      if (next) nextParams.set(GLOBAL_SEARCH_PARAMS.query, next);
+      else nextParams.delete(GLOBAL_SEARCH_PARAMS.query);
+      nextParams.delete(GLOBAL_SEARCH_PARAMS.offset);
+    }, true);
+  });
   const rawOffset = Number(params.get(GLOBAL_SEARCH_PARAMS.offset));
   const offset = Number.isSafeInteger(rawOffset) ? Math.min(MAX_OFFSET, Math.max(0, rawOffset)) : 0;
   const contextParam = params.get(GLOBAL_SEARCH_PARAMS.type) ?? "";
   const context = inventoryTypeOptions.find((option) => option.token === contextParam)?.token ?? "";
   const field = params.get(GLOBAL_SEARCH_PARAMS.field) ?? "";
   const op = params.get(GLOBAL_SEARCH_PARAMS.operator) ?? "eq";
-  const value = params.get(GLOBAL_SEARCH_PARAMS.value) ?? "";
+  const [value, changeTextValue] = useUrlInput(params.get(GLOBAL_SEARCH_PARAMS.value) ?? "",
+    next => updateFilter({ [GLOBAL_SEARCH_PARAMS.value]: next }, true));
   // Filters stay behind one collapsed disclosure. The URL always keeps their
   // values, and a reload that already carries a filter opens the panel instead
   // of filtering the list invisibly.
@@ -87,7 +104,8 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   const [response, setResponse] = useState<SearchResponse | null>(null);
   const [completedKey, setCompletedKey] = useState("");
   const [retry, setRetry] = useState(0);
-  const [metadata, setMetadata] = useState<{ scopeKey: string; context: string; fields: InventoryListField[] } | null>(null);
+  const [metadata, setMetadata] = useState<{ scopeKey: string; context: string; fields: InventoryListField[] | null } | null>(null);
+  const [fieldsRetry, setFieldsRetry] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(open && hasFilterParams);
   const inputRef = useRef<HTMLInputElement>(null);
   const filtersId = useId();
@@ -108,16 +126,8 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
     const next = new URLSearchParams(paramsRef.current);
     mutate(next);
     paramsRef.current = next;
-    setParams(next, { replace });
-  }, [setParams]);
-
-  function updateQuery(next: string) {
-    writeParams((nextParams) => {
-      if (next) nextParams.set(GLOBAL_SEARCH_PARAMS.query, next);
-      else nextParams.delete(GLOBAL_SEARCH_PARAMS.query);
-      nextParams.delete(GLOBAL_SEARCH_PARAMS.offset);
-    }, true);
-  }
+    void navigate({ pathname: location.pathname, search: next.toString(), hash: location.hash }, { replace });
+  }, [navigate, location.pathname, location.hash]);
 
   function updateFilter(changes: Record<string, string>, replace = false) {
     writeParams((nextParams) => {
@@ -130,6 +140,7 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   }
 
   function page(next: number) {
+    inputRef.current?.focus();
     writeParams((nextParams) => {
       if (next) nextParams.set(GLOBAL_SEARCH_PARAMS.offset, String(next));
       else nextParams.delete(GLOBAL_SEARCH_PARAMS.offset);
@@ -149,8 +160,9 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   }
 
   const scopeKey = permissions.scopeKey;
-  const fields = metadata?.scopeKey === scopeKey && metadata.context === context ? metadata.fields : [];
-  const selected = fields.find((item) => item.field === field && item.filter_operators?.length);
+  const fields = metadata?.scopeKey === scopeKey && metadata.context === context ? metadata.fields : undefined;
+  const filterable = fields?.filter(item => item.filter_operators?.length) ?? [];
+  const selected = filterable.find(item => item.field === field);
   const operators = selected?.filter_operators ?? [];
   const numeric = selected && ["number", "integer", "float", "decimal"].includes(selected.value_type);
   const boolean = selected?.value_type === "boolean";
@@ -168,7 +180,7 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   // new scope answers. Per-row policy stays server-side; this mirrors the scope
   // the client last observed, not a real-time revocation feed.
   const requestKey = JSON.stringify([q, filters, context, offset, retry, scopeKey]);
-  const visiblePhase: Phase = idle ? "idle" : completedKey === requestKey ? phase : "loading";
+  const visiblePhase: Phase = idle || (field && fields === null) ? "idle" : completedKey === requestKey ? phase : "loading";
 
   const metadataEntries = useMemo(
     () => buildSearchMetadata({ permissions, translate: (key) => t(key) }),
@@ -234,9 +246,9 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
     let active = true;
     void loadInventoryFields(context)
       .then((data) => { if (active) applyMetadata(scopeKey, context, data.fields); })
-      .catch(() => { if (active) applyMetadata(scopeKey, context, []); });
+      .catch(() => { if (active) setMetadata({ scopeKey, context, fields: null }); });
     return () => { active = false; };
-  }, [context, open, applyMetadata, loadInventoryFields, scopeKey]);
+  }, [context, open, applyMetadata, loadInventoryFields, scopeKey, fieldsRetry]);
 
   useEffect(() => {
     if (!open || idle) return;
@@ -384,17 +396,16 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   function resultRow(item: SearchResult) {
     const href = resultHref(item);
     const value = resultValue(item);
-    const connectionTarget = item.identity.kind === "inventory" ? item.identity.connection_target_id : null;
-    const details = item.identity.kind === "inventory"
-      ? <SearchHitDetails hit={{ path: item.identity.path, matches: item.matches }} />
-      : item.matches.length > 0 ? <SearchHitDetails hit={{ matches: item.matches }} /> : undefined;
+    const title = resultLabel(item);
+    const inventory = item.identity.kind === "inventory" ? item.identity : null;
+    const connectionTarget = inventory?.connection_target_id;
     return <GlobalSearchRow
       key={value}
       icon={RESULT_CATEGORY_ICONS[item.category]}
-      title={resultLabel(item)}
+      title={title}
       kind={resultKind(item)}
       href={href}
-      details={details}
+      details={<SearchHitDetails title={title} query={q} hit={{ path: inventory?.path, matches: item.matches }} />}
       action={connectionTarget ? { href: connectionsHref(connectionTarget), label: t("globalSearch.showInConnections") } : null}
       unavailable={href ? undefined : t("globalSearch.unavailableResult")}
       query={q}
@@ -409,7 +420,7 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   const returningCategories = categories.filter((category) => category.status === "ok");
   const backendRowCount = returningCategories.reduce((count, category) => count + category.items.length, 0);
   const localCount = navigationEntries.length + settingEntries.length;
-  const filterCount = [context, field, value].filter(Boolean).length;
+  const filterCount = Number(!!context) + Number(!!field);
   const partial = visiblePhase === "ready" && returningCategories.length > 0 && unavailableCategories.length > 0;
   const fullyUnavailable = visiblePhase === "ready" && returningCategories.length === 0 && unavailableCategories.length > 0;
   // Portal pages and settings are rows of their own: an empty, partial or failed
@@ -420,46 +431,68 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
   const showPager = visiblePhase === "ready" && returningCategories.length > 0 && (hasMore || offset > 0);
   const hasGroups = localCount > 0 || categories.some((category) => category.status === "unavailable" || category.items.length > 0);
 
-  return <DialogContent description={t("globalSearch.description")} className="flex max-h-[85dvh] max-w-xl flex-col gap-2 overflow-hidden p-0 sm:p-0" onCloseAutoFocus={onCloseAutoFocus}>
-      <DialogTitle className="px-3 pt-3 pr-12 text-base leading-tight">{t("globalSearch.title")}</DialogTitle>
-      <Command label={t("globalSearch.title")} shouldFilter={false}>
-        {/* The query is the primary control. The clear action lives inside the
-            field, keeps the caret there and never takes focus away from typing. */}
-        <div className="relative">
-          <CommandInput ref={inputRef} aria-label={t("globalSearch.query")} placeholder={t("globalSearch.query")} value={q} maxLength={SEARCH_QUERY_MAX_CHARS} onValueChange={updateQuery} className="pr-11" />
-          {q && <Button type="button" variant="ghost" size="icon-sm" aria-label={t("globalSearch.clear")} className="absolute right-1 top-1/2 -translate-y-1/2 max-md:size-11 pointer-coarse:size-11" onMouseDown={(event) => event.preventDefault()} onClick={() => { updateQuery(""); inputRef.current?.focus(); }}><X className="size-4" /></Button>}
-        </div>
-        <div className="flex items-center border-b px-2 py-1">
-          <Button type="button" variant="ghost" size="sm" aria-expanded={filtersOpen} aria-controls={filtersId} onClick={() => setFiltersOpen((current) => !current)}>
-            <SlidersHorizontal className="size-4" />
+  function changeType(type: string, replace = false) {
+    updateFilter({ [GLOBAL_SEARCH_PARAMS.type]: type, [GLOBAL_SEARCH_PARAMS.field]: "", [GLOBAL_SEARCH_PARAMS.operator]: "", [GLOBAL_SEARCH_PARAMS.value]: "" }, replace);
+  }
+
+  return <ScrollableDialogContent description={t("globalSearch.description")} className="max-w-xl" onCloseAutoFocus={onCloseAutoFocus}>
+    <ScrollableDialogHeader className="justify-center border-0">
+      <DialogTitle className="text-base">{t("globalSearch.title")}</DialogTitle>
+    </ScrollableDialogHeader>
+    <Command label={t("globalSearch.title")} shouldFilter={false} className="h-auto min-h-0 overflow-visible rounded-none bg-transparent @max-[16rem]/dialog:flex-none">
+      <div className="relative shrink-0">
+        <CommandInput ref={inputRef} placeholder={t("globalSearch.query")} value={q} maxLength={SEARCH_QUERY_MAX_CHARS} onValueChange={updateQuery} className={q ? "pr-[44px]" : undefined} />
+        {q && <SearchClearButton label={t("globalSearch.clear")} onKeyDown={keepControlKeys}
+          onClear={() => { inputRef.current?.focus({ preventScroll: true }); updateQuery(""); }} />}
+      </div>
+      <ScrollableDialogBody className="flex-auto p-0 sm:px-0" onKeyDown={keepControlKeys}>
+        <div className="flex flex-wrap items-center justify-between gap-1 px-2 py-1">
+          <Button type="button" variant="ghost" size="sm" className="gap-[8px] px-[8px]" aria-expanded={filtersOpen} aria-controls={filtersId} onClick={() => setFiltersOpen((current) => !current)}>
+            <SlidersHorizontal className="size-4 @max-[16rem]/dialog:hidden" />
             {t("globalSearch.filters")}
             {filterCount > 0 && <span aria-hidden className="rounded-sm bg-accent px-1.5 text-xs font-medium text-accent-foreground">{filterCount}</span>}
           </Button>
+          {filterCount > 0 && <Button type="button" variant="ghost" size="sm" className="h-auto max-w-full whitespace-normal" onClick={() => { changeType("", true); inputRef.current?.focus(); }}>{t("globalSearch.resetFilters")}</Button>}
         </div>
-        <div id={filtersId} hidden={!filtersOpen} className="max-h-56 overflow-y-auto overscroll-contain border-b p-2">
-          <div className="flex flex-wrap gap-2">
-            <select aria-label={t("globalSearch.type")} value={context} onChange={(event) => updateFilter({ [GLOBAL_SEARCH_PARAMS.type]: event.target.value, [GLOBAL_SEARCH_PARAMS.field]: "", [GLOBAL_SEARCH_PARAMS.operator]: "", [GLOBAL_SEARCH_PARAMS.value]: "" })} className="rounded border bg-background p-1 text-sm">
-              <option value="">{t("globalSearch.allTypes")}</option>
-              {inventoryTypeOptions.map((option) => <option key={option.token} value={option.token}>{t(option.labelKey)}</option>)}
-            </select>
-            <select aria-label={t("globalSearch.field")} value={selected ? field : ""} onChange={(event) => updateFilter({ [GLOBAL_SEARCH_PARAMS.field]: event.target.value, [GLOBAL_SEARCH_PARAMS.operator]: fields.find((item) => item.field === event.target.value)?.filter_operators?.[0] ?? "", [GLOBAL_SEARCH_PARAMS.value]: "" })} className="rounded border bg-background p-1 text-sm">
-              <option value="">{t("globalSearch.noFilter")}</option>
-              {fields.filter((item) => item.filter_operators?.length).map((item) => <option key={item.field} value={item.field}>{item.label || t(item.label_key)}</option>)}
-            </select>
-            {selected && <><select aria-label={t("globalSearch.operator")} value={op} onChange={(event) => updateFilter({ [GLOBAL_SEARCH_PARAMS.operator]: event.target.value })} className="rounded border bg-background p-1 text-sm">{operators.map((item) => <option key={item} value={item}>{item}</option>)}</select>{boolean ? <select aria-label={t("globalSearch.value")} value={value} onChange={(event) => updateFilter({ [GLOBAL_SEARCH_PARAMS.value]: event.target.value })} className="rounded border bg-background p-1 text-sm"><option value="">—</option><option value="true">{t("yes")}</option><option value="false">{t("no")}</option></select> : <input aria-label={t("globalSearch.value")} type={numeric ? "number" : date ? "date" : datetime ? "datetime-local" : "text"} value={value} onChange={(event) => updateFilter({ [GLOBAL_SEARCH_PARAMS.value]: event.target.value }, true)} className="min-w-0 rounded border bg-background p-1 text-sm" />}</>}
-            <Button type="button" variant="ghost" size="sm" disabled={filterCount === 0} onClick={() => updateFilter({ [GLOBAL_SEARCH_PARAMS.type]: "", [GLOBAL_SEARCH_PARAMS.field]: "", [GLOBAL_SEARCH_PARAMS.operator]: "", [GLOBAL_SEARCH_PARAMS.value]: "" }, true)}>{t("globalSearch.resetFilters")}</Button>
+        <div id={filtersId} hidden={!filtersOpen}>
+          <div className="grid grid-cols-1 items-end gap-3 px-3 pb-3 @min-[29rem]/dialog:grid-cols-2">
+            <FilterSelect label={t("globalSearch.type")} value={context} onChange={changeType}
+              emptyLabel={t("globalSearch.allTypes")} options={inventoryTypeOptions.map(item => ({ value: item.token, label: t(item.labelKey) }))} />
+            {context && fields === undefined && <p role="status" className="text-sm text-muted-foreground">{t("loading")}</p>}
+            {filterable.length > 0 && <FilterSelect label={t("globalSearch.field")} value={selected ? field : ""} onChange={next => updateFilter({
+              [GLOBAL_SEARCH_PARAMS.field]: next,
+              [GLOBAL_SEARCH_PARAMS.operator]: filterable.find(item => item.field === next)?.filter_operators?.[0] ?? "",
+              [GLOBAL_SEARCH_PARAMS.value]: "",
+            })} emptyLabel={t("globalSearch.noFilter")} options={filterable.map(item => ({ value: item.field, label: item.label || t(item.label_key) }))} />}
+            {selected && <>
+              <FilterSelect label={t("globalSearch.operator")} value={op} onChange={next => updateFilter({ [GLOBAL_SEARCH_PARAMS.operator]: next })}
+                options={operators.map(item => ({ value: item, label: t(`globalSearch.operators.${item}`) }))} />
+              {boolean ? <FilterSelect label={t("globalSearch.value")} value={value} onChange={next => updateFilter({ [GLOBAL_SEARCH_PARAMS.value]: next })}
+                emptyLabel={t("globalSearch.noFilter")} options={[{ value: "true", label: t("yes") }, { value: "false", label: t("no") }]} />
+                : <label className="flex min-w-0 flex-col gap-1.5 text-xs text-muted-foreground">
+                {t("globalSearch.value")}
+                <Input type={numeric ? "number" : date ? "date" : datetime ? "datetime-local" : "text"} value={value} onChange={event => changeTextValue(event.target.value)} className="h-9 text-foreground" />
+              </label>}
+            </>}
           </div>
         </div>
-        {visiblePhase === "error" && <div role="alert" className="flex items-center gap-3 border-b px-3 py-2 text-sm text-destructive">
-          <span className="min-w-0">{t("globalSearch.error")}</span>
-          <Button type="button" variant="outline" size="sm" onClick={() => setRetry((n) => n + 1)}>{t("globalSearch.retry")}</Button>
+        {(fields === null || visiblePhase === "error") && <div role="alert" className="flex flex-wrap items-center gap-3 px-3 py-2 text-sm text-destructive">
+          <span className="min-w-0">{fields === null ? t("globalSearch.fieldsError") : t("globalSearch.error")}</span>
+          <Button type="button" variant="outline" size="sm" onClick={() => {
+            if (fields === null) {
+              setMetadata(null);
+              setFieldsRetry(n => n + 1);
+            }
+            if (visiblePhase === "error") setRetry(n => n + 1);
+            inputRef.current?.focus();
+          }}>{t("globalSearch.retry")}</Button>
         </div>}
         {visiblePhase === "loading" && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">{t("globalSearch.loading")}</p>}
         {partial && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">{t("globalSearch.partial")}</p>}
         {fullyUnavailable && <p role="status" className="px-3 py-1.5 text-xs text-muted-foreground">{t("globalSearch.unavailableAll")}</p>}
         {empty && <p role="status" className="px-3 py-6 text-center text-sm">{t("globalSearch.empty")}</p>}
-        {visiblePhase === "idle" && localCount === 0 && <p role="status" className="px-3 py-6 text-center text-sm">{t("globalSearch.idle")}</p>}
-        {hasGroups && <CommandList className="min-h-0 max-h-[min(50dvh,24rem)]">
+        {idle && localCount === 0 && fields !== null && <p role="status" className="px-3 py-6 text-center text-sm">{t("globalSearch.idle")}</p>}
+        {hasGroups && <CommandList className="max-h-none overflow-visible">
           {/* Portal pages, then settings, then the backend categories in the order
               the server returned them; nothing inside a category is re-ranked. */}
           {navigationEntries.length > 0 && <CommandGroup heading={t("globalSearch.categories.navigation")}>
@@ -476,11 +509,12 @@ export function GlobalSearchDialog({ open, onCloseAutoFocus, onNavigateAway, res
               {category.items.map(resultRow)}
             </CommandGroup>)}
         </CommandList>}
-        {showPager && <div className="flex items-center justify-between gap-2 p-2 text-sm">
+        {showPager && <div className="flex flex-wrap items-center justify-between gap-2 p-2 text-sm">
           <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => page(Math.max(0, offset - SEARCH_LIMIT))}>{t("globalSearch.previous")}</Button>
-          <span>{offset + 1}–{offset + pageItems}</span>
+          {pageItems > 0 && <span>{offset + 1}–{offset + pageItems}</span>}
           <Button variant="outline" size="sm" disabled={!hasMore || offset >= MAX_OFFSET} onClick={() => page(offset + SEARCH_LIMIT)}>{t("globalSearch.next")}</Button>
         </div>}
-      </Command>
-  </DialogContent>;
+      </ScrollableDialogBody>
+    </Command>
+  </ScrollableDialogContent>;
 }

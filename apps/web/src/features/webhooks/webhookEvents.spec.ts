@@ -99,7 +99,13 @@ describe("computeEventPresets", () => {
     const presets = computeEventPresets(catalog);
     expect(presets.some((p) => p.kind === "group" && p.token === "inventory")).toBe(true);
     expect(presets.some((p) => p.kind === "object" && p.token === "tenant")).toBe(true);
-    expect(presets.some((p) => p.kind === "object" && p.token === "session")).toBe(true);
+    expect(presets.some((p) => p.kind === "group" && p.token === "connections")).toBe(true);
+    expect(presets.some((p) => p.kind === "object" && p.token === "session")).toBe(false);
+  });
+
+  it("only offers all events if a single group and object cover the full catalog", () => {
+    const events = catalog.filter(item => item.object === "tenant");
+    expect(computeEventPresets(events).map(preset => preset.id)).toEqual(["all"]);
   });
 
   it("orders presets all → action → group → object", () => {

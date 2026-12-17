@@ -17,8 +17,8 @@ import HostMetricsDialog from "./HostMetricsDialog";
 import { metricRequestKey } from "./metricHelpers";
 
 const host = { id: "host-1", name: "edge-01" };
-const cpu = { name: "cpu", label: "CPU", query: "cpu_q", source_type: "prometheus", value_type: "number", options: {} };
-const disk = { name: "disk", label: "Disk", query: "disk_q", source_type: "prometheus", value_type: "number", options: {} };
+const cpu = { name: "cpu", label: "CPU", category: "Compute", query: "cpu_q", source_type: "prometheus", value_type: "number", options: {} };
+const disk = { name: "disk", label: "Disk", category: "Storage", description: "Disk capacity", query: "disk_q", source_type: "prometheus", value_type: "number", options: {} };
 const response = {
   targets_count: 0,
   groups: [],
@@ -57,12 +57,25 @@ describe("HostMetricsDialog", () => {
     expect(api.getLatestMetrics).not.toHaveBeenCalled();
     expect(api.getConnectionTargetObservability).not.toHaveBeenCalled();
     expect(screen.queryByText("cpu_q")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Disk/ }));
+    const history = screen.getByRole("button", { name: /^Disk:/ });
+    expect(history).toHaveAttribute("aria-expanded", "false");
+    expect(history.querySelector("[tabindex]")).toBeNull();
+    fireEvent.click(history);
     expect(await screen.findByText("disk_q")).toBeInTheDocument();
     expect(await screen.findByText("7")).toBeInTheDocument();
     expect(screen.getByText("History chart")).toBeInTheDocument();
     expect(api.getLatestMetrics).toHaveBeenCalledTimes(1);
     expect(api.getLatestMetrics.mock.calls[0]?.[0]).toEqual([disk]);
+
+    const storage = screen.getByRole("button", { name: "Storage" });
+    fireEvent.click(storage);
+    expect(storage).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("History chart")).not.toBeInTheDocument();
+    expect(screen.getByText("42")).toBeInTheDocument();
+    fireEvent.click(storage);
+    expect(screen.getByRole("button", { name: /^Disk:/ })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("History chart")).toBeInTheDocument();
+    expect(api.getLatestMetrics).toHaveBeenCalledTimes(1);
   });
 
   it("loads the default subset without cache and refreshes it on demand", async () => {

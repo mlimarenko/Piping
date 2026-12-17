@@ -115,6 +115,21 @@ describe("Metric query editor test button", () => {
     expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
   }
 
+  it.each([true, false])("saves availability %s and preserves the exporter", async (enabled) => {
+    const item = { ...makeMetric(), semantic: enabled ? null : "availability", exporter_id: "exporter-1" };
+    apiMocks.listMetricQueries.mockResolvedValue({ items: [item], total: 1 });
+    apiMocks.updateMetricQuery.mockResolvedValue(item);
+    renderPage("/observability/metrics/metric-1/edit");
+    const control = await screen.findByRole("switch", { name: "Use for availability status" });
+    expect(control).toHaveAttribute("aria-checked", String(!enabled));
+    fireEvent.click(control);
+    fireEvent.click(screen.getByRole("button", { name: /^save$/i }));
+    await waitFor(() => expect(apiMocks.updateMetricQuery).toHaveBeenCalledWith(item.id, expect.objectContaining({
+      semantic: enabled ? "availability" : null,
+      exporter_id: "exporter-1",
+    })));
+  });
+
   it.each(["new", "edit"] as const)("uses the form owner for a loaded %s query without changing its draft", async mode => {
     apiMocks.listMetricQueries.mockResolvedValue({ items: mode === "edit" ? [makeMetric()] : [], total: mode === "edit" ? 1 : 0 });
     renderPage(mode === "edit" ? "/observability/metrics/metric-1/edit" : "/observability/metrics/new");

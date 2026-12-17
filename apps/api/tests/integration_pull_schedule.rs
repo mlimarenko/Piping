@@ -5,12 +5,10 @@ mod isolated_app;
 use axum::http::StatusCode;
 use chrono::Duration;
 use common::{request, request_with_auth};
-use piping_backend::contexts::sync::application::lock::{DomainLease, DomainLeaseError};
-use piping_backend::contexts::sync::domain::{MappingRef, Provider, ProviderType};
-use piping_backend::contexts::sync::infrastructure::persistence::{
-    OccurrenceResult, SqlxPullScheduleRepository,
-};
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
+use piping_sync::application::lock::{DomainLease, DomainLeaseError};
+use piping_sync::domain::{MappingRef, Provider, ProviderType};
+use piping_sync::infrastructure::persistence::{OccurrenceResult, SqlxPullScheduleRepository};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;

@@ -18,7 +18,7 @@ import { inventoryResourceStatusLabel } from "@/features/inventory/resourceStatu
 import QuickAccessButtons from "./QuickAccessButtons";
 import { useQuickAccessIntent } from "./useQuickAccessIntent";
 import type { TreeQuickAccessConfig } from "@/shared/settings/treeConfig";
-import type { PlaybookTargetAssignment } from "@/features/playbooks/api";
+import { useHostPlaybookActionsVisible, type PrepareHostPlaybook } from "@/features/playbooks/hostPlaybookActions";
 import { HostMonitoringCluster } from "@/features/observability/HostMonitoringCluster";
 import { useMonitoringDisplayPolicy } from "@/features/observability/monitoringDisplayPolicy";
 import type { HostLabelEntry, HostMetricSelection } from "@/features/observability/api";
@@ -40,7 +40,7 @@ interface Props {
     entryId?: string,
     username?: string,
   ) => void;
-  onPlaybookQuickAction?: (host: ConnectionTarget, item: PlaybookTargetAssignment) => void;
+  onPlaybookQuickAction?: PrepareHostPlaybook;
   onOpenAdHoc?: (context: AdHocCredentialsContext) => void;
   quickAccessConfig: TreeQuickAccessConfig;
   bulkSelectionMode?: boolean;
@@ -85,8 +85,11 @@ const CardsView = ({
 }: Props) => {
   const { t } = useTranslation();
   const { presentation } = useMonitoringDisplayPolicy();
+  const showPlaybookActions = useHostPlaybookActionsVisible(Boolean(onPlaybookQuickAction)
+    && quickAccessConfig.enabled && quickAccessConfig.protocols.includes("playbook"), "card");
   const { intentFor, intentExplicit, rowIntentHandlers } = useQuickAccessIntent();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const cardButtons = useRef(new Map<string, HTMLButtonElement>());
   const [columns, setColumns] = useState(1);
   const uiScale = useAppliedUiScale();
   const gridGap = Math.ceil(BASE_GRID_GAP * uiScale);
@@ -180,19 +183,8 @@ const CardsView = ({
                     <SurfaceCard
                       hover
                       selected={isSelected}
-                      className={cn(
-                        "group/card relative flex h-full flex-col overflow-hidden p-3 transition-colors duration-150 border border-border",
-                        "hover:border-primary/30 hover:bg-accent",
-                        isSelected &&
-                          "border-primary bg-accent",
-                      )}
+                      className="flex h-full flex-col overflow-hidden p-3"
                     >
-                      <span
-                        className={cn(
-                          "absolute inset-x-0 top-0 h-0.5 transition-colors",
-                          isSelected ? "bg-primary" : "bg-transparent group-hover/card:bg-primary/60",
-                        )}
-                      />
                       {bulkSelectionMode && (
                         <div
                           className="absolute right-3 top-3 z-10"
@@ -206,16 +198,20 @@ const CardsView = ({
                           />
                         </div>
                       )}
-                      <SurfaceCardHeader className="mb-2 border-0 p-0 md:p-0">
+                      <SurfaceCardHeader className="mb-2 p-0">
                         <div className="flex min-w-0 items-start gap-2">
                           <HostListStatus selection={hostSelections?.get(host.id)} entry={hostLabels?.get(host.id)} className="mt-1.5" />
                           <button
+                            ref={button => {
+                              if (button) cardButtons.current.set(host.id, button);
+                              else cardButtons.current.delete(host.id);
+                            }}
                             type="button"
                             onClick={() => onSelectHost(host)}
                             aria-label={t("connections.selectHost", { name: host.name })}
                             aria-pressed={isSelected}
                             className={cn(
-                              "min-w-0 flex-1 text-left cursor-pointer outline-none rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset",
+                              "min-w-0 flex-1 cursor-pointer rounded-md text-left",
                               bulkSelectionMode && "pr-8",
                             )}
                           >
@@ -254,7 +250,7 @@ const CardsView = ({
                           </button>
                         </div>
                       </SurfaceCardHeader>
-                      <SurfaceCardContent className="mb-2 flex flex-1 flex-col gap-1 p-0 text-sm md:p-0">
+                      <SurfaceCardContent className="mb-2 flex flex-1 flex-col gap-1 p-0 text-sm">
                         {host.searchHit && <ConnectionSearchHitDetails host={host} query={query} showsAddress />}
                         {presentation === "profile" && (
                           <div className="flex items-center gap-2">
@@ -276,7 +272,7 @@ const CardsView = ({
                           <span className="min-w-0 [overflow-wrap:anywhere]">{hostSubtitle([host.region, host.site])}</span>
                         </div>
                       </SurfaceCardContent>
-                      <SurfaceCardFooter className="mt-auto flex-nowrap justify-between gap-2 px-0 pb-0 pt-2">
+                      <SurfaceCardFooter className="@container/quick mt-auto flex-wrap justify-between gap-2 px-0 pb-0 pt-2">
                         <Button variant="ghost" size="sm" onClick={() => onSelectHost(host)}>
                           {t("connections.details")}
                         </Button>
@@ -285,7 +281,9 @@ const CardsView = ({
                           config={quickAccessConfig}
                           onConnect={onConnect}
                           onOpenAdHoc={onOpenAdHoc}
-                          onPlaybookQuickAction={onPlaybookQuickAction}
+                          onPlaybookQuickAction={showPlaybookActions && onPlaybookQuickAction
+                            ? (target, item, getOpener) => onPlaybookQuickAction(target, item, () => getOpener() ?? cardButtons.current.get(target.id) ?? null)
+                            : undefined}
                           variant="card"
                           intent={intentFor(host.id)}
                           intentExplicit={intentExplicit(host.id)}

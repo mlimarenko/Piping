@@ -15,13 +15,6 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::future::BoxFuture;
 use uuid::Uuid;
 
-use piping_backend::contexts::sync::application::lock::LivenessFence;
-use piping_backend::contexts::sync::application::{
-    CommitPrincipal, PolicyPrincipalAuthority, PrincipalCommitAuthorisation,
-};
-use piping_backend::contexts::sync::domain::inventory_sync::{
-    InventoryCommitAuthorisation, InventoryCommitOperation,
-};
 use piping_inventory_domain::access_control::application::{
     AccessControlService, PolicyEvaluationService, UserApiTokenService,
 };
@@ -44,6 +37,11 @@ use piping_inventory_domain::shared::pagination::PageResult;
 use piping_inventory_domain::shared::request_context::{
     ApiTokenScopeContext, RequestAuth, RequestContext,
 };
+use piping_sync::application::lock::LivenessFence;
+use piping_sync::application::{
+    CommitPrincipal, PolicyPrincipalAuthority, PrincipalCommitAuthorisation,
+};
+use piping_sync::domain::inventory_sync::{InventoryCommitAuthorisation, InventoryCommitOperation};
 
 // --- In-memory fake repositories ---
 

@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -24,6 +25,31 @@ const items = Object.freeze([
 function list(onMove = vi.fn(), disabled = false, rows: TemplateSortableListProps["items"] = items) {
   return (
     <TemplateSortableList items={rows} disabled={disabled} onMove={onMove} ariaLabel="Шаги" labels={labels}>
+      {(index, { dragHandle, moveControls }) => (
+        <div>
+          {dragHandle}
+          <button type="button">{rows[index]?.label}</button>
+          {moveControls}
+          <input aria-label={`Значение ${rows[index]?.id}`} defaultValue={rows[index]?.label} />
+        </div>
+      )}
+    </TemplateSortableList>
+  );
+}
+
+function ReorderingList() {
+  const [rows, setRows] = useState(items);
+  return (
+    <TemplateSortableList items={rows} disabled={false} ariaLabel="Шаги" labels={labels}
+      onMove={(from, to) => {
+        setRows(current => {
+          const next = [...current];
+          const [moved] = next.splice(from, 1);
+          next.splice(to, 0, moved!);
+          return next;
+        });
+        return true;
+      }}>
       {(index, { dragHandle, moveControls }) => (
         <div>
           {dragHandle}
@@ -87,6 +113,30 @@ describe("TemplateSortableList", () => {
     expect(onMove).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Ниже: Сайт" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Выше: Адрес" })).toBeEnabled();
+  });
+
+  it("keeps disabled reorder hints out of the tab order without losing their names", () => {
+    render(list(vi.fn(), false, [items[0]!]));
+    for (const name of ["Выше: Сайт", "Ниже: Сайт"]) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      const wrapper = button.parentElement!;
+      expect(wrapper).not.toHaveAttribute("tabindex");
+      expect(wrapper).toHaveAttribute("aria-label", name);
+      expect(wrapper).toHaveAttribute("aria-disabled", "true");
+    }
+  });
+
+  it("moves focus to the available direction after a row reaches an edge", () => {
+    render(<ReorderingList />);
+    const up = screen.getByRole("button", { name: "Выше: Устройство" });
+    up.focus();
+    expect(up).toHaveFocus();
+    fireEvent.click(up);
+    const down = screen.getByRole("button", { name: "Ниже: Устройство" });
+    expect(screen.getByRole("button", { name: "Выше: Устройство" })).toBeDisabled();
+    expect(down).toBeEnabled();
+    expect(down).toHaveFocus();
   });
 
   it("disables every sorting control for read-only or saving state", () => {

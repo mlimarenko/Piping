@@ -658,6 +658,7 @@ pub async fn create_ip_address(
         (status = 400, description = "Bad request", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 401, description = "Authentication required", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = 403, description = "IP address update is forbidden", body = crate::api::rest::error_mapping::ApiErrorResponse),
+        (status = 409, description = "IP assignment changed, or the address is still primary for a host when changing its family", body = crate::api::rest::error_mapping::ApiErrorResponse),
         (status = "5XX", description = "IP address update failed", body = crate::api::rest::error_mapping::ApiErrorResponse),
     ),
 )]

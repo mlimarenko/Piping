@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import "@/shared/i18n";
 import en from "@/shared/i18n/locales/en";
@@ -42,7 +42,32 @@ describe("InventoryExportDialog", () => {
     onDownload.mockClear();
     fireEvent.click(screen.getByLabelText(/All filtered/));
     fireEvent.click(screen.getByRole("button", { name: en.inventory.export.download }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("403 Forbidden");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(en.inventory.export.failed);
+    expect(alert).toHaveFocus();
+    expect(onDownload).not.toHaveBeenCalled();
+  });
+
+  it("does not download an in-flight response after leaving the inventory", async () => {
+    let finish!: () => void;
+    const response = new Promise<void>(resolve => { finish = resolve; });
+    const fetchAllFiltered = vi.fn(async (_cap: number, _signal: AbortSignal) => {
+      await response;
+      return { rows: [{ id: "s1", name: "North", type: "Sites" }], total: 1 };
+    });
+    const onDownload = vi.fn();
+    const { unmount } = render(
+      <InventoryExportDialog
+        open onOpenChange={vi.fn()} entity="Sites" pageRows={[]} selectedRows={[]}
+        totalMatching={1} columns={[]} fetchAllFiltered={fetchAllFiltered} onDownload={onDownload}
+      />,
+    );
+    fireEvent.click(screen.getByLabelText(/All filtered/));
+    fireEvent.click(screen.getByRole("button", { name: en.inventory.export.download }));
+    expect(screen.getByRole("button", { name: en.cancel })).toBeDisabled();
+    unmount();
+    expect(fetchAllFiltered.mock.calls[0]?.[1].aborted).toBe(true);
+    await act(() => { finish(); return response; });
     expect(onDownload).not.toHaveBeenCalled();
   });
 });

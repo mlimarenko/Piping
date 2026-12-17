@@ -30,7 +30,7 @@ import SessionRecovery from "@/features/auth/SessionRecovery";
 import { RequireCapability } from "@/shared/auth/permissions";
 import { requiresCapability, usePermissions } from "@/shared/auth/permissionsContext";
 import { surfaceAccess } from "./access";
-import { playbookSettingsTabGate } from "@/features/playbooks/playbookNavigation";
+import { PLAYBOOK_TAB_ROUTES, playbookSettingsTabGate } from "@/features/playbooks/playbookNavigation";
 import { firstLandingPath } from "./navigation";
 import {
   TARGET_SET_EDITOR_NEW_PATH,
@@ -100,6 +100,7 @@ const LicensePage = lazyRoute(() => import("@/features/licensing/LicensePage"));
 const WebhooksPage = lazyRoute(() => import("@/features/webhooks/WebhooksPage"));
 const AppearancePage = lazyRoute(() => import("@/features/branding/AppearancePage"));
 const AdminSettingsPage = lazyRoute(() => import("@/features/settings/AdminSettingsPage"));
+const SiteRunnersPage = lazyRoute(() => import("@/features/site-runners/SiteRunnersPage"));
 const UserSettings = lazyRoute(() => import("@/features/user-settings/UserSettings"));
 const ApiDocsPage = lazyRoute(() => import("@/features/api-docs/ApiDocsPage"));
 // DetachedSession pulls in guacamole/xterm bundles for the
@@ -196,18 +197,20 @@ const AppRoutes = () => (
                           `gate:` entries in app/navigation.ts — a deep link must not
                           render a privileged frame the nav already hides. */}
                       <Route path="/connections" element={null} />
-                      <Route path="/playbooks/projects/:projectId/*" element={<PageLayout fill className="h-full"><RequireCapability check={(p) => p.can("READ", "PLAYBOOK_PROJECT")}><ProjectFilesPage /></RequireCapability></PageLayout>} />
+                      <Route element={<PageLayout fill className="h-full"><Outlet /></PageLayout>}>
+                        <Route path="/inventory/sync" element={<RequireCapability check={surfaceAccess.inventory}><SyncPage /></RequireCapability>} />
+                        <Route path="/playbooks/projects/:projectId/*" element={<RequireCapability check={(p) => p.can("READ", "PLAYBOOK_PROJECT")}><ProjectFilesPage /></RequireCapability>} />
+                        <Route path="/playbooks/runs" element={<RequireCapability check={(p) => p.can("READ", "PLAYBOOK_RUN_GROUP")}><PlaybooksPage initialTab="runs" /></RequireCapability>} />
+                      </Route>
                       {/* All management routes share one canvas, in every load and permission state. */}
                       <Route element={<PageLayout fill><Outlet /></PageLayout>}>
                         <Route path="/connections/config" element={<RequireCapability check={surfaceAccess.connectionConfig}><ConnectionConfig /></RequireCapability>} />
-                        <Route path="/playbooks/runs" element={<RequireCapability check={(p) => p.can("READ", "PLAYBOOK_RUN_GROUP")}><PlaybooksPage initialTab="runs" /></RequireCapability>} />
                         <Route path="/connections/config/:id" element={<RequireCapability check={(p) => p.can("READ", "CONFIG_CONTEXT")}><ConnectionConfigDetail /></RequireCapability>} />
                       <Route path="/connections/config/new" element={<RequireCapability check={requiresCapability("CREATE", "CONFIG_CONTEXT")}><ConnectionConfigEditor /></RequireCapability>} />
                       <Route path="/connections/config/:id/edit" element={<RequireCapability check={requiresCapability("UPDATE", "CONFIG_CONTEXT")}><ConnectionConfigEditor /></RequireCapability>} />
 
                       <Route path="/connections/active" element={<RequireCapability check={surfaceAccess.activeConnections}><ActiveConnections /></RequireCapability>} />
                       <Route path="/connections/proxies" element={<RequireCapability check={surfaceAccess.proxyNodes}><ProxyNodes /></RequireCapability>} />
-                       <Route path="/inventory/sync" element={<RequireCapability check={surfaceAccess.inventory}><SyncPage /></RequireCapability>} />
                        <Route path="/inventory/sync/mappings" element={<RequireCapability check={surfaceAccess.inventory}><SyncMappingList /></RequireCapability>} />
                        <Route path="/inventory/sync/pull-schedules/:id" element={<RequireCapability check={surfaceAccess.inventory}><SyncPullScheduleDetail /></RequireCapability>} />
                        {SYNC_SOURCE_SECTIONS.map(({ value, path }) => (
@@ -220,6 +223,10 @@ const AppRoutes = () => (
                       <Route path="/inventory/dataflows/address-groups" element={<RequireCapability check={(p) => p.can("READ", "INVENTORY")}><AddressGroupsPage /></RequireCapability>} />
                       <Route path="/inventory/templates" element={<RequireCapability check={(p) => p.can("READ", "INVENTORY")}><InventoryTemplates /></RequireCapability>} />
                       <Route path="/api-docs" element={<ApiDocsPage />} />
+                      <Route
+                        path={PLAYBOOK_TAB_ROUTES.catalog}
+                        element={<RequireCapability check={surfaceAccess.playbookCatalog}><PlaybooksPage initialTab="catalog" /></RequireCapability>}
+                      />
                       <Route
                         path="/playbooks/projects"
                         element={<RequireCapability check={surfaceAccess.playbookProjects}><PlaybooksPage initialTab="projects" /></RequireCapability>}
@@ -241,7 +248,6 @@ const AppRoutes = () => (
                         element={<RequireCapability check={surfaceAccess.playbookTargetSets}><PlaybooksPage initialTab="target-sets" /></RequireCapability>}
                       />
                       <Route path="/playbooks/settings/assignments" element={<RequireCapability check={surfaceAccess.playbookAssignments}><PlaybooksPage initialTab="assignments" /></RequireCapability>} />
-                      <Route path="/playbooks/settings/service-principals" element={<RequireCapability check={surfaceAccess.playbookServicePrincipals}><PlaybooksPage initialTab="service-principals" /></RequireCapability>} />
                       <Route
                         path="/playbooks/schedules"
                         element={<RequireCapability check={surfaceAccess.playbookSchedules}><PlaybooksPage initialTab="schedules" /></RequireCapability>}
@@ -318,6 +324,7 @@ const AppRoutes = () => (
                         <Route path="/administration/webhooks" element={<RequireCapability check={surfaceAccess.webhooks}><WebhooksPage /></RequireCapability>} />
                         <Route path="/administration/branding" element={<RequireCapability check={surfaceAccess.branding}><AppearancePage /></RequireCapability>} />
                         <Route path={INSTANCE_SETTINGS_ROUTE} element={<RequireCapability check={surfaceAccess.instanceSettings}><AdminSettingsPage /></RequireCapability>} />
+                        <Route path="/administration/site-runners" element={<RequireCapability check={surfaceAccess.siteRunners}><SiteRunnersPage /></RequireCapability>} />
                         <Route path="/administration/backup" element={<RequireCapability check={surfaceAccess.backup}><BackupPage /></RequireCapability>} />
                       </Route>
                     </Route>

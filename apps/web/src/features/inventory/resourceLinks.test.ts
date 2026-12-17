@@ -5,12 +5,20 @@ import {
   inventoryResourceEditPath,
   inventoryResourceHref,
   inventoryResourceNewPath,
+  inventoryResourceReturnPath,
   isInventoryEntityKey,
   isRailEntity,
   parseInventoryRailEntity,
 } from "./resourceLinks";
 
 describe("resourceLinks", () => {
+  it("returns section editors to the selected host, or to inventory if the return destination is external", () => {
+    const host = "/connections?view=table&host=target#selected";
+    const edit = new URL(inventoryResourceEditPath("Virtual Machines", "vm", host, "interfaces"), "https://app.example");
+    expect(edit.hash).toBe("#interfaces");
+    expect(inventoryResourceReturnPath(edit.searchParams.get("return"), "Virtual Machines")).toBe(host);
+    expect(inventoryResourceReturnPath("https://external.example/", "Devices")).toBe("/inventory/resources?entity=Devices");
+  });
   it("builds a canonical edit href for a navigable entity", () => {
     expect(inventoryResourceHref("Sites", "site-1")).toBe("/inventory/resources/Sites/site-1/edit");
   });

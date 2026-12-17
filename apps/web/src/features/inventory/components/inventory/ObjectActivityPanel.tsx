@@ -1,4 +1,5 @@
 import { useState } from "react";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { History, MessageSquarePlus, Pencil, Trash2 } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
@@ -218,20 +219,18 @@ export default function ObjectActivityPanel({
           aria-label="Journal entry editor"
         >
           <div className="flex flex-wrap items-center gap-2">
-            <label className="flex items-center gap-1.5 text-xs font-medium">
-              <span>Kind</span>
-              <select
-                aria-label="Journal entry kind"
-                className="h-8 rounded-md border border-input bg-background px-2 text-xs text-foreground"
-                value={kind}
-                onChange={(event) => setKind(event.target.value as JournalKind)}
-              >
-                <option value="info">Info</option>
-                <option value="success">Success</option>
-                <option value="warning">Warning</option>
-                <option value="danger">Danger</option>
-              </select>
-            </label>
+            <FormSelect
+              label="Kind"
+              aria-label="Journal entry kind"
+              value={kind}
+              onValueChange={setKind}
+              options={[
+                { value: "info", label: "Info" },
+                { value: "success", label: "Success" },
+                { value: "warning", label: "Warning" },
+                { value: "danger", label: "Danger" },
+              ]}
+            />
           </div>
           <textarea
             aria-label="Journal entry comments"

@@ -39,8 +39,10 @@ use async_trait::async_trait;
 
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::routes::custom_fields::inaccessible_host_definitions;
+use crate::api::rest::routes::sources::readable_source_ids;
 use crate::app::AppState;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use uuid::Uuid;
 use crate::contexts::connection_config::SqlxConnConfRecordRepository;
 use crate::contexts::connections::infrastructure::persistence::repositories::sqlx_connection_repository::SqlxConnectionRepository;
 use piping_inventory_domain::custom_fields::infrastructure::persistence::repositories::custom_field_identity_search::{
@@ -53,11 +55,11 @@ use piping_inventory_domain::search::domain::{
     ValidatedSearchQuery, merge_record_page, record_matches, record_result,
 };
 use piping_inventory_domain::shared::request_context::RequestContext;
-use crate::contexts::sync::domain::MappingRef;
-use crate::contexts::sync::infrastructure::persistence::repositories::mapping_configuration_repository::SqlxMappingConfigurationRepository;
-use crate::contexts::sync::infrastructure::persistence::repositories::provider_repository::SqlxProviderRepository;
-use crate::contexts::sync::infrastructure::persistence::repositories::sync_pull_schedule_repository::SqlxPullScheduleRepository;
-use crate::contexts::sync::infrastructure::persistence::repositories::webhook_subscription_repository::SqlxWebhookSubscriptionRepository;
+use piping_sync::domain::MappingRef;
+use piping_sync::infrastructure::persistence::repositories::mapping_configuration_repository::SqlxMappingConfigurationRepository;
+use piping_sync::infrastructure::persistence::repositories::provider_repository::SqlxProviderRepository;
+use piping_sync::infrastructure::persistence::repositories::sync_pull_schedule_repository::SqlxPullScheduleRepository;
+use piping_sync::infrastructure::persistence::repositories::webhook_subscription_repository::SqlxWebhookSubscriptionRepository;
 use piping_inventory_domain::errors::AppError;
 
 const WEBHOOK_RECORD_TYPE: &str = "integrations.webhook";
@@ -199,14 +201,39 @@ impl SearchProvider for IntegrationsSearchProvider<'_> {
                 .push(webhook_source(self.state, whole_query, &search_terms, terms, bound).await?);
         }
         if access.sync {
+            let readable_sources = readable_source_ids(self.state, self.request_context).await?;
             sources.push(
-                sync_provider_source(self.state, whole_query, &search_terms, terms, bound).await?,
+                sync_provider_source(
+                    self.state,
+                    whole_query,
+                    &search_terms,
+                    terms,
+                    &readable_sources,
+                    bound,
+                )
+                .await?,
             );
             sources.push(
-                pull_schedule_source(self.state, whole_query, &search_terms, terms, bound).await?,
+                pull_schedule_source(
+                    self.state,
+                    whole_query,
+                    &search_terms,
+                    terms,
+                    &readable_sources,
+                    bound,
+                )
+                .await?,
             );
             sources.push(
-                mapping_config_source(self.state, whole_query, &search_terms, terms, bound).await?,
+                mapping_config_source(
+                    self.state,
+                    whole_query,
+                    &search_terms,
+                    terms,
+                    &readable_sources,
+                    bound,
+                )
+                .await?,
             );
         }
         if access.proxy_nodes {
@@ -294,11 +321,12 @@ async fn sync_provider_source(
     whole_query: &str,
     search_terms: &[String],
     terms: &[SearchTerm],
+    readable_sources: &[Uuid],
     bound: i64,
 ) -> Result<RecordSourcePage, AppError> {
     let repository: &SqlxProviderRepository = &state.repositories.sync_providers;
     let (records, total) = repository
-        .search_identity(whole_query, search_terms, bound)
+        .search_identity(whole_query, search_terms, readable_sources, bound)
         .await?;
     let items = records
         .into_iter()
@@ -332,11 +360,12 @@ async fn pull_schedule_source(
     whole_query: &str,
     search_terms: &[String],
     terms: &[SearchTerm],
+    readable_sources: &[Uuid],
     bound: i64,
 ) -> Result<RecordSourcePage, AppError> {
     let repository = SqlxPullScheduleRepository::new(state.db_pool.clone());
     let (records, total) = repository
-        .search_identity(whole_query, search_terms, bound)
+        .search_identity(whole_query, search_terms, readable_sources, bound)
         .await?;
     let items = records
         .into_iter()
@@ -370,12 +399,13 @@ async fn mapping_config_source(
     whole_query: &str,
     search_terms: &[String],
     terms: &[SearchTerm],
+    readable_sources: &[Uuid],
     bound: i64,
 ) -> Result<RecordSourcePage, AppError> {
     let repository: &SqlxMappingConfigurationRepository =
         &state.repositories.sync_mapping_configurations;
     let (records, total) = repository
-        .search_identity(whole_query, search_terms, bound)
+        .search_identity(whole_query, search_terms, readable_sources, bound)
         .await?;
     let items = records
         .into_iter()

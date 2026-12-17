@@ -50,9 +50,20 @@ const RemovableChip = ({
     {onRemove ? (
       <button
         type="button"
-        onClick={onRemove}
+        data-chip-remove=""
+        onClick={event => {
+          const button = event.currentTarget;
+          const list = button.closest<HTMLElement>("[data-chip-list]");
+          if (list && button === button.ownerDocument.activeElement) {
+            const buttons = [...list.querySelectorAll<HTMLButtonElement>("[data-chip-remove]")];
+            const index = buttons.indexOf(button);
+            const target = buttons[index + 1] ?? buttons[index - 1] ?? button.ownerDocument.getElementById(list.dataset.chipList!);
+            target?.focus();
+          }
+          onRemove();
+        }}
         aria-label={removeLabel ?? "Remove"}
-        className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-destructive focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+        className="flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-accent hover:text-destructive active:bg-accent-active pointer-coarse:size-[44px]"
       >
         <X className="size-3.5" />
       </button>

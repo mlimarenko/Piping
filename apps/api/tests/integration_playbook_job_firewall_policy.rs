@@ -17,6 +17,7 @@ use piping_backend::contexts::playbooks::application::CreateArtifactInput;
 use piping_backend::contexts::playbooks::domain::{
     InventorySelection, JobTokenAudience, ResolvedTarget,
 };
+use piping_backend::contexts::playbooks::infrastructure::persistence::RunLeaseQueue;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType};
 use piping_inventory_domain::errors::AppError;
 use piping_inventory_domain::inventory::application::mutation_context::InventoryMutationContext;
@@ -887,7 +888,7 @@ async fn job_token_firewall_policy_is_bound_to_its_host_and_live_actor() -> Test
     let started = state
         .services
         .playbooks
-        .start_leased_run_group(scheduled_group, "scheduled-fixture")
+        .start_leased_run_group(scheduled_group, "scheduled-fixture", RunLeaseQueue::Bundled)
         .await?;
     let scheduled_token = started
         .sandbox_run_tokens

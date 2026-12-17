@@ -10,8 +10,10 @@ use super::super::repository::{
 use super::super::visibility_sql::{VisibilityColumns, push_visibility_expr};
 use crate::access_control::domain::{Action, VisibilityPredicate};
 use crate::custom_fields::domain::ApplicabilitySqlSubject;
-use crate::errors::AppError;
+use crate::errors::{AppError, classify_sqlx_error_owned};
+use crate::inventory::application::ipam_service::{PrimaryIpHostKind, PrimaryIpUpdate};
 use crate::inventory::application::{InventoryMutationAuthorizer, IpamService};
+use crate::inventory::domain::host_comments::{append_comment_segment, normalize_append_segment};
 use crate::inventory::domain::{VirtualMachine, VirtualMachineListView};
 use crate::shared::list_query::WhereState;
 use crate::shared::list_query::{ListValueType, push_list_ordering};
@@ -206,6 +208,8 @@ struct VirtualMachineMutationPreimage {
     platform_id: Option<Uuid>,
     virtual_machine_type_id: Option<Uuid>,
     status: String,
+    tags: Vec<String>,
+    comments: String,
 }
 
 async fn load_vm_preimage(
@@ -214,7 +218,7 @@ async fn load_vm_preimage(
 ) -> Result<Option<VirtualMachineMutationPreimage>, AppError> {
     sqlx::query_as::<_, VirtualMachineMutationPreimage>(
         "SELECT site_id, cluster_id, tenant_id, role_id, platform_id, \
-         virtual_machine_type_id, status \
+         virtual_machine_type_id, status, tags, comments \
          FROM virtualization_virtualmachine WHERE id = $1 FOR UPDATE",
     )
     .bind(vm_id)
@@ -661,6 +665,7 @@ impl VirtualMachineRepository for SqlxVirtualMachineRepository {
     ) -> Result<Option<Uuid>, AppError> {
         self.create_with_secret_intents(vm, Vec::new(), primary_ip, ipam, authorize)
             .await
+            .map(|(_, primary_ip_id)| primary_ip_id)
     }
 
     async fn update(
@@ -670,8 +675,15 @@ impl VirtualMachineRepository for SqlxVirtualMachineRepository {
         ipam: &IpamService,
         authorize: &mut dyn InventoryMutationAuthorizer,
     ) -> Result<Option<Uuid>, AppError> {
-        self.update_with_secret_intents(vm, Vec::new(), primary_ip, ipam, authorize)
-            .await
+        self.update_with_secret_intents(
+            vm,
+            None,
+            Vec::new(),
+            PrimaryIpUpdate::default(),
+            ipam,
+            authorize,
+        )
+        .await
     }
 
     async fn delete(
@@ -746,8 +758,9 @@ impl SqlxVirtualMachineRepository {
     pub async fn update_with_secret_intents(
         &self,
         vm: &VirtualMachine,
+        tags: Option<&[String]>,
         inputs: Vec<crate::secrets::application::ApplySecretFieldIntentInput>,
-        primary_ip: Option<&str>,
+        primary_ip: PrimaryIpUpdate<'_>,
         ipam: &IpamService,
         authorize: &mut dyn InventoryMutationAuthorizer,
     ) -> Result<Option<Uuid>, AppError> {
@@ -788,6 +801,17 @@ impl SqlxVirtualMachineRepository {
                 ),
             )
             .await?;
+        let effective_tags = match tags {
+            Some(supplied) => Some(
+                crate::inventory::application::tag_authorization::retain_unreadable_memberships(
+                    &mut tx,
+                    supplied,
+                    &preimage.tags,
+                )
+                .await?,
+            ),
+            None => None,
+        };
         sqlx::query(
             r#"
             UPDATE virtualization_virtualmachine
@@ -797,21 +821,19 @@ impl SqlxVirtualMachineRepository {
                 role_id = $5,
                 site_id = $6,
                 status = $7,
-                primary_ip4_id = $8,
-                primary_ip6_id = $9,
-                platform_id = $10,
-                vcpus = $11,
-                memory = $12,
-                disk = $13,
-                description = $14,
-                comments = $15,
-                config_template_id = $16,
-                local_context_data = $17,
-                tags = $18,
-                custom_field_data = COALESCE($19, custom_field_data),
-                external_id = COALESCE($20, external_id),
-                piping_synced_at = COALESCE($21, piping_synced_at),
-                virtual_machine_type_id = $22
+                platform_id = $8,
+                vcpus = $9,
+                memory = $10,
+                disk = $11,
+                description = $12,
+                comments = $13,
+                config_template_id = $14,
+                local_context_data = $15,
+                tags = CASE WHEN $21::boolean THEN $16::text[] ELSE tags END,
+                custom_field_data = COALESCE($17, custom_field_data),
+                external_id = COALESCE($18, external_id),
+                piping_synced_at = COALESCE($19, piping_synced_at),
+                virtual_machine_type_id = $20
             WHERE id = $1
             "#,
         )
@@ -822,8 +844,6 @@ impl SqlxVirtualMachineRepository {
         .bind(vm.role_id)
         .bind(vm.site_id)
         .bind(vm.status.as_deref().unwrap_or("active"))
-        .bind(vm.primary_ip4_id)
-        .bind(vm.primary_ip6_id)
         .bind(vm.platform_id)
         .bind(vm.vcpus)
         .bind(vm.memory)
@@ -832,17 +852,19 @@ impl SqlxVirtualMachineRepository {
         .bind(vm.comments.as_deref().unwrap_or(""))
         .bind(vm.config_template_id)
         .bind(vm.local_context_data.clone())
-        .bind(&vm.tags)
+        .bind(effective_tags.as_ref().unwrap_or(&vm.tags))
         .bind(vm.custom_fields.clone())
         .bind(vm.external_id)
         .bind(vm.piping_synced_at)
         .bind(vm.virtual_machine_type_id)
+        .bind(effective_tags.is_some())
         .execute(&mut *tx)
         .await
-        .map_err(|e| AppError::Database(format!("Failed to update virtual machine: {}", e)))?;
+        .map_err(classify_sqlx_error_owned)?;
         let primary_ip_receipt = ipam
-            .set_primary_ip_for_vm_in_transaction(
+            .apply_primary_ip_update_in_transaction(
                 &mut tx,
+                PrimaryIpHostKind::VirtualMachine,
                 vm.id,
                 vm.tenant_id,
                 primary_ip,
@@ -893,6 +915,64 @@ impl SqlxVirtualMachineRepository {
         Ok(primary_ip_receipt.primary_ip_id())
     }
 
+    /// Append one comment segment to the canonical
+    /// `virtualization_virtualmachine.comments` text.
+    ///
+    /// The writer opens the same mutation transaction and hardware-graph/tag
+    /// locks as every other VirtualMachine write, then locks the row
+    /// (`FOR UPDATE`) before the decisions, so a concurrent append waits for
+    /// that lock and both segments survive in the order the lock was granted.
+    /// Only `comments` is written: primary IP links, tags, custom-field data,
+    /// local context and the cluster/site/role/type links keep their stored
+    /// values.
+    ///
+    /// The reply carries the stored text, so `Read` on this record is required
+    /// alongside `Update`; both decisions are taken on the locked preimage.
+    /// Returns the stored text after the append, or `None` when the row is gone.
+    pub async fn append_comments(
+        &self,
+        vm_id: Uuid,
+        segment: &str,
+        authorize: &mut dyn InventoryMutationAuthorizer,
+    ) -> Result<Option<String>, AppError> {
+        let segment = normalize_append_segment(segment)?;
+        let mut tx = self.begin_mutation().await?;
+        let preimage = match load_vm_preimage(&mut tx, vm_id).await? {
+            Some(preimage) => preimage,
+            None => return Ok(None),
+        };
+        let comments = append_comment_segment(&preimage.comments, &segment);
+        let attributes = vm_policy_attributes(
+            preimage.site_id,
+            preimage.role_id,
+            preimage.tenant_id,
+            &preimage.status,
+        );
+        authorize
+            .authorize(tx.as_mut(), Action::Read, vm_id, attributes.clone())
+            .await?;
+        authorize
+            .authorize(tx.as_mut(), Action::Update, vm_id, attributes.clone())
+            .await?;
+        sqlx::query("UPDATE virtualization_virtualmachine SET comments = $2 WHERE id = $1")
+            .bind(vm_id)
+            .bind(&comments)
+            .execute(&mut *tx)
+            .await
+            .map_err(classify_sqlx_error_owned)?;
+        // The row write can outlive the first decisions; re-derive current
+        // authority for both legs on the locked preimage immediately before
+        // commit.
+        authorize
+            .authorize(tx.as_mut(), Action::Read, vm_id, attributes.clone())
+            .await?;
+        authorize
+            .authorize(tx.as_mut(), Action::Update, vm_id, attributes)
+            .await?;
+        tx.commit().await?;
+        Ok(Some(comments))
+    }
+
     pub async fn create_with_secret_intents(
         &self,
         vm: &VirtualMachine,
@@ -900,7 +980,7 @@ impl SqlxVirtualMachineRepository {
         primary_ip: Option<&str>,
         ipam: &IpamService,
         authorize: &mut dyn InventoryMutationAuthorizer,
-    ) -> Result<Option<Uuid>, AppError> {
+    ) -> Result<(VirtualMachine, Option<Uuid>), AppError> {
         use crate::secrets::application::SecretFieldIntentService;
         use crate::secrets::infrastructure::SqlxSecretRepository;
         use crate::secrets::infrastructure::persistence::repositories::secret_repository::lock_field_intent_batch;
@@ -1001,7 +1081,18 @@ impl SqlxVirtualMachineRepository {
         primary_ip_receipt
             .authorize_created_rows_on(tx.as_mut(), authorize)
             .await?;
+        // Read the exact row this INSERT produced inside the same transaction.
+        // Callers map native defaults from storage instead of the request
+        // payload, and a read failure still rolls the whole create back.
+        let mut builder = QueryBuilder::<Postgres>::new("");
+        Self::push_select_columns(&mut builder, Self::FULL_PROJECTION);
+        builder.push(" WHERE id = ").push_bind(vm.id);
+        let row = builder.build().fetch_one(&mut *tx).await.map_err(|error| {
+            AppError::Database(format!("Failed to load created virtual machine: {}", error))
+        })?;
+        let created = Self::parse_vm_row(&row, Self::FULL_PROJECTION)?;
+        let primary_ip_id = primary_ip_receipt.primary_ip_id();
         tx.commit().await?;
-        Ok(primary_ip_receipt.primary_ip_id())
+        Ok((created, primary_ip_id))
     }
 }

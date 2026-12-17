@@ -24,23 +24,14 @@ export const PermissionsProvider = ({
 /** Inline "you don't have access" panel for guarded routes. */
 export const AccessDenied = ({ visible = true }: { visible?: boolean }) => {
   const { t } = useTranslation();
+  const title = t("accessDenied.title");
   return (
     <>
-    <PageChrome visible={visible} title={t("accessDenied.title", "You don't have access to this section")} icon={ShieldAlert} />
-    <div className="flex min-h-[50vh] w-full flex-col items-center justify-center gap-3 text-center">
-      <div className="surface rounded-xl p-4 shadow-md">
-        <ShieldAlert className="h-8 w-8 text-muted-foreground" />
+      <PageChrome visible={visible} title={title} icon={ShieldAlert} />
+      <div role="alert" className="space-y-1 px-4 py-4 text-sm">
+        {!visible && <p className="font-medium">{title}</p>}
+        <p className="max-w-prose text-muted-foreground">{t("accessDenied.body")}</p>
       </div>
-      <p className="text-sm font-medium text-foreground">
-        {t("accessDenied.title", "You don't have access to this section")}
-      </p>
-      <p className="mx-auto max-w-sm text-xs text-muted-foreground text-balance">
-        {t(
-          "accessDenied.body",
-          "Your role doesn't grant the permissions required here. Contact an administrator if you need access.",
-        )}
-      </p>
-    </div>
     </>
   );
 };

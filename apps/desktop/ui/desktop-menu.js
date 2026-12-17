@@ -48,8 +48,8 @@
       .piping-desktop-menu-panel {
         position: fixed; z-index: 2147483000; box-sizing: border-box;
         width: 216px; max-width: calc(100vw - 12px); overflow-y: auto;
-        padding: 5px; border: 1px solid rgba(148,163,184,.24); border-radius: 8px;
-        background: #15181e; color: #e5e7eb; box-shadow: 0 14px 34px rgba(0,0,0,.45);
+        padding: 5px; border: 1px solid hsl(var(--border)); border-radius: var(--radius-panel);
+        background: hsl(var(--popover)); color: hsl(var(--popover-foreground)); box-shadow: var(--shadow-lg);
         font-family: Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',sans-serif;
       }
       .piping-desktop-menu-item {
@@ -57,19 +57,19 @@
         border: 0; border-radius: 6px; background: transparent; color: inherit;
         font: inherit; font-size: 12px; padding: 7px 9px; text-align: left; cursor: pointer;
       }
-      .piping-desktop-menu-item:hover { background: rgba(148,163,184,.14); }
+      .piping-desktop-menu-item:hover { background: hsl(var(--accent-hover)); }
       .piping-desktop-menu-item:focus-visible,
       .piping-desktop-menu-language button:focus-visible {
-        outline: 2px solid #78b4f0; outline-offset: -2px;
+        outline: 2px solid hsl(var(--ring)); outline-offset: -2px;
       }
       .piping-desktop-menu-icon { width: 14px; display: inline-flex; justify-content: center; opacity: .75; }
-      .piping-desktop-menu-divider { height: 1px; margin: 4px 2px; background: rgba(148,163,184,.18); }
+      .piping-desktop-menu-divider { height: 1px; margin: 4px 2px; background: hsl(var(--border)); }
       .piping-desktop-menu-language { display: flex; gap: 4px; padding: 4px 2px 2px; }
       .piping-desktop-menu-language button {
         flex: 1; border: 0; border-radius: 5px; padding: 5px 6px;
         font: inherit; font-size: 11px; cursor: pointer; background: transparent; color: inherit;
       }
-      .piping-desktop-menu-language button[aria-checked=true] { background: rgba(47,125,225,.28); }
+      .piping-desktop-menu-language button[aria-checked=true] { background: hsl(var(--accent-hover)); }
     `;
     (document.head || document.documentElement).append(style);
   }

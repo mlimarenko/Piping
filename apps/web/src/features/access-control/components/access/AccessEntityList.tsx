@@ -5,6 +5,7 @@ import { PageActions } from "@/shared/ui-shared/PageChrome";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
 import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import {
   AlertDialog,
@@ -12,7 +13,6 @@ import {
   AlertDialogCancel,
   AlertDialogContent,
   AlertDialogDescription,
-  AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/shared/ui-primitives/alert-dialog";
@@ -172,7 +172,7 @@ export function AccessEntityList<T extends { id: string }>({
           )}
           {(hasEdit || extras.length > 0) && hasDelete && <DropdownMenuSeparator />}
           {hasDelete && (
-            <DropdownMenuItem variant="destructive" onSelect={() => openDelete(row)}>
+            <DropdownMenuItem data-variant="destructive" onSelect={() => openDelete(row)}>
               <Trash2 />{deleteActionLabel}
             </DropdownMenuItem>
           )}
@@ -236,7 +236,7 @@ export function AccessEntityList<T extends { id: string }>({
             <AlertDialogTitle>{deleteTitle}</AlertDialogTitle>
             <AlertDialogDescription>{deleteDescription(deleteTarget)}</AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={handleDelete}
@@ -244,7 +244,7 @@ export function AccessEntityList<T extends { id: string }>({
             >
               {deleteActionLabel}
             </AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </div>

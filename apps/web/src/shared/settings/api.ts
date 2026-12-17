@@ -13,6 +13,14 @@ export interface SecretFieldTarget {
   fieldKey: string;
 }
 
+export const ASSISTANT_INSTANCE_SECRET_TARGET: SecretFieldTarget = {
+  consumerType: "assistant_instance",
+  consumerId: "00000000-0000-7000-8000-000000000001",
+  ownerScopeType: "instance",
+  ownerScopeId: "00000000-0000-7000-8000-000000000001",
+  fieldKey: "api_key",
+};
+
 export async function fetchEffectiveSettings(keys?: string[]): Promise<EffectiveSettingDto[]> {
   const params = keys && keys.length > 0 ? { query: { keys: keys.join(",") } } : {};
   const response = unwrap(
@@ -71,11 +79,13 @@ export async function fetchSecretFieldStates(
   consumerType: string,
   consumerId: string,
 ): Promise<SecretFieldStateDto[]> {
-  return unwrap(
+  const states = unwrap(
     await apiClient.GET("/api/v1/secret-fields", {
       params: { query: { consumer_type: consumerType, consumer_id: consumerId } },
     }),
   );
+  if (!Array.isArray(states)) throw new TypeError("Expected a list of secret field states");
+  return states;
 }
 
 export async function setSecretField(

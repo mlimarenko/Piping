@@ -1177,7 +1177,10 @@ async fn source_domain_deny_hides_job_history_and_typed_sync_audit() -> TestResu
         let body = get_json(&harness.app, &cookie, &path).await?;
         assert_eq!(body["id"], json!(allowed_job.to_string()), "{path}");
         assert_eq!(body["coverage"]["state"], "unknown", "{path}");
-        assert_eq!(body["census"]["state"], "none", "{path}");
+        // The seeded transport has no mapping or credential generation, so the
+        // current area cannot be sealed: the census is unknown, not a proven
+        // absence. The old transcript expected "none", which conflated the two.
+        assert_eq!(body["census"]["state"], "unavailable", "{path}");
     }
     let local = get_json(
         &harness.app,

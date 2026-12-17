@@ -1,6 +1,6 @@
 use super::*;
-use piping_backend::contexts::sync::domain::{Provider, ProviderType};
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
+use piping_sync::domain::{Provider, ProviderType, SyncJobStep};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository, SyncJobRepository};
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
@@ -550,6 +550,67 @@ async fn sync_job_coverage_requires_collection_inventory_read() {
     .await
     .expect("sync job");
 
+    let path = format!("/api/v1/sync/jobs/{job}");
+    let (status, body) = request(&app, "GET", &path, None, Some(&admin))
+        .await
+        .expect("job without selection");
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+    assert!(body.get("selection").is_none());
+
+    let mut selection = SyncJobStep::new(
+        job,
+        "selection".to_string(),
+        serde_json::json!({"selection": {"included": 2, "excluded": 5, "unknown": 1}}),
+    );
+    selection.complete();
+    harness
+        .state
+        .repositories
+        .sync_jobs
+        .upsert_step(selection.clone())
+        .await
+        .expect("committed selection step");
+    for path in [
+        format!("/api/v1/sync/jobs/{job}"),
+        format!("/api/v1/sync/jobs/{job}/report"),
+        format!("/api/v1/sync/jobs/latest?provider_id={provider}"),
+    ] {
+        let (status, body) = request(&app, "GET", &path, None, Some(&admin))
+            .await
+            .expect("admin selection read");
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+        assert_eq!(
+            body["selection"],
+            serde_json::json!({"included": 2, "excluded": 5, "unknown": 1})
+        );
+        assert_eq!(body["stats"]["extracted"], 3);
+    }
+
+    let mut malformed = selection.clone();
+    malformed.metadata = serde_json::json!({"selection": {"included": 2, "excluded": 5}});
+    harness
+        .state
+        .repositories
+        .sync_jobs
+        .upsert_step(malformed)
+        .await
+        .expect("malformed selection fixture");
+    let (status, body) = request(&app, "GET", &path, None, Some(&admin))
+        .await
+        .expect("unreadable selection");
+    assert_eq!(status, StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+    assert!(body.get("selection").is_none());
+    harness
+        .state
+        .repositories
+        .sync_jobs
+        .upsert_step(selection)
+        .await
+        .expect("restore selection fixture");
+
     let (status, body) = request(
         &app,
         "GET",
@@ -665,6 +726,9 @@ async fn sync_job_coverage_requires_collection_inventory_read() {
         assert!(
             !body.contains("coverage")
                 && !body.contains("census")
+                && !body.contains("selection")
+                && !body.contains("excluded")
+                && !body.contains("extracted")
                 && !body.contains(job.to_string().as_str())
                 && !body.contains("\"total\"")
                 && !body.contains("offline_or_unverified_receipt"),
@@ -701,6 +765,19 @@ async fn sync_job_coverage_requires_collection_inventory_read() {
             let (status, body) = request(
                 &app,
                 "GET",
+                &format!("/api/v1/sync/jobs/{job}"),
+                None,
+                Some(&scoped),
+            )
+            .await
+            .expect("job with Inventory READ");
+            assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+            let body: serde_json::Value = serde_json::from_slice(&body).expect("job json");
+            assert_eq!(body["selection"]["excluded"], 5);
+            assert_eq!(body["stats"]["extracted"], 3);
+            let (status, body) = request(
+                &app,
+                "GET",
                 &format!("/api/v1/sync/jobs?provider_id={provider}"),
                 None,
                 Some(&scoped),
@@ -725,6 +802,18 @@ async fn sync_job_coverage_requires_collection_inventory_read() {
     assert_eq!(status, StatusCode::FORBIDDEN);
     let body = String::from_utf8_lossy(&body);
     assert!(!body.contains(job.to_string().as_str()) && !body.contains("\"total\""));
+    for path in [
+        format!("/api/v1/sync/jobs/{job}"),
+        format!("/api/v1/sync/jobs/{job}/report"),
+        format!("/api/v1/sync/jobs/latest?provider_id={provider}"),
+    ] {
+        let (status, body) = request(&app, "GET", &path, None, Some(&scoped))
+            .await
+            .expect("partially denied job");
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("selection") && !body.contains("extracted"));
+    }
 
     crate::isolated_app::shutdown(harness)
         .await

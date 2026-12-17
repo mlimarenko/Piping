@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { emptyJobTemplateForm } from "./playbookFormModels";
-import { jobCommandPreview, jobDraftFieldErrors, jobTemplateRequest, validateJobDraft } from "./jobTemplateModel";
+import { jobDraftFieldErrors, jobTemplateRequest, validateJobDraft } from "./jobTemplateModel";
 
-describe("job command display", () => {
-  it("never displays arguments or variable and reference values", () => {
-    const preview = jobCommandPreview({ ...emptyJobTemplateForm(), playbookPath: '["it\u0027s.yml", "other.yml"]', inventoryMode: "native", inventory: '["my inventory"]', argumentsText: "--password=private", extraVars: '{"password":"private"}', secretReferences: "private" });
-    expect(preview).toContain("[entrypoint]");
-    expect(preview).not.toContain("private");
-    expect(preview).toContain("[arguments hidden]");
-  });
+describe("job draft validation", () => {
   it("validates project paths, pinned revisions, inventory, JSON and numeric options", () => {
     const valid = { ...emptyJobTemplateForm(), name: "Deploy", projectId: "p", targetSetId: "t", executionEnvironmentId: "e", playbookPath: '["site.yml", "roles/update.yml"]' };
     expect(validateJobDraft(valid)).toEqual([]);

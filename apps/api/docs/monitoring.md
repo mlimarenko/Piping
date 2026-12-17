@@ -117,15 +117,24 @@ A source transport failure does not refresh cached samples or search rows.
 An authoritative missing or invalid host/item result clears that metric's
 projection. One failing source does not stop other sources or alert polling.
 
-### Ping availability in Connections
+### Availability in Connections
 
-To use existing ICMP probes for the availability dot, set
-`PIPING_MONITORING__LIST_PING_MAX_AGE_SECONDS` on the backend and select
-**Availability only** in the instance's Connections monitoring settings.
-The age limit is 1–300 seconds; without this variable the availability
-selection is unchanged.
+Select **Availability only** in the Connections monitoring settings. Mark a
+metric **Use for availability status** and enable **In list** in an assigned metric
+set. The first enabled availability metric shown in that set supplies the
+indicator. A host assignment overrides a role, then site, tenant and global
+assignments. Within one scope the higher weight wins, then the greater
+assignment ID. A set containing only list availability indicators leaves the
+inspector's existing metrics intact.
 
-Each host needs an assigned Prometheus-compatible query source that correlates
+Use a fleet query returning one state per target, correlated by the source's
+host label. For example, `up{job="node"}` reports the scrape status, not
+ICMP reachability. Missing samples never select another metric.
+
+`PIPING_MONITORING__LIST_PING_MAX_AGE_SECONDS` (1–300 seconds) enables an
+instance default for hosts without an assigned or listed availability metric.
+
+For this default, the host needs an assigned Prometheus-compatible query source that correlates
 by host UUID and already collects `ping_loss_ratio` as a fraction from 0 to 1.
 The list poller reads those samples once per assigned source per tick,
 without using slots in the ordinary metric window or sending pings.

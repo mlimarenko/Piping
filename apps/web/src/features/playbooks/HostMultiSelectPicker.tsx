@@ -2,14 +2,16 @@ import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
-import { Check, Loader2, Search, X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
+import { ToggleMark } from "@/shared/ui-shared/TogglePill";
 
-import { Input } from "@/shared/ui-primitives/input";
-import { Textarea } from "@/shared/ui-primitives/textarea";
 import { Button } from "@/shared/ui-primitives/button";
+import { Textarea } from "@/shared/ui-primitives/textarea";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import { TablePagination } from "@/shared/ui-shared/Pagination";
 import { TABLE_PAGE_SIZE_OPTIONS } from "@/shared/settings/registry";
 import { useDebouncedValue } from "@/shared/hooks/useDebouncedValue";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 import { cn } from "@/shared/lib/utils";
 import type { ConnectionTarget } from "@/shared/api/types";
 import { listConnectionTargetPage } from "@/features/connections/api";
@@ -18,6 +20,7 @@ import { toSelectedHost, type SelectedHost } from "@/features/playbooks/hostSele
 interface HostMultiSelectPickerProps {
   selected: SelectedHost[];
   onChange: (next: SelectedHost[]) => void;
+  explicitOnly?: boolean;
 }
 
 /** Page of the visible result list. Backend caps the page size, not the picker. */
@@ -106,10 +109,13 @@ function ReportLine({ label, values }: Readonly<{ label: string; values: readonl
  * Only targets with a bound address can be selected: unaddressed rows stay
  * visible but disabled, and bulk actions report them instead of adding them.
  */
-const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProps) => {
+const HostMultiSelectPicker = ({ selected, onChange, explicitOnly = false }: HostMultiSelectPickerProps) => {
   const { t } = useTranslation();
+  const { scopeKey } = usePermissions();
   const pasteId = useId();
   const [search, setSearch] = useState("");
+  const searchInput = useRef<HTMLInputElement>(null);
+  const removeButtons = useRef(new Map<string, HTMLButtonElement>());
   const debouncedSearch = useDebouncedValue(search);
   const [paging, setPaging] = useState({
     search: "",
@@ -134,14 +140,14 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
   const running = operation?.state === "running";
 
   const pageQuery = useQuery({
-    queryKey: ["connections", "targets", "picker", debouncedSearch, page, pageSize],
-    queryFn: () =>
+    queryKey: ["connections", "targets", "picker", scopeKey, debouncedSearch, page, pageSize],
+    queryFn: ({ signal }) =>
       listConnectionTargetPage({
         limit: pageSize,
         offset: page * pageSize,
         search: debouncedSearch || undefined,
-      }),
-    placeholderData: (previous) => previous,
+      }, signal),
+    gcTime: 0,
   });
 
   const targets = pageQuery.data?.items ?? [];
@@ -158,8 +164,15 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
     }
   };
 
-  const remove = (id: string) => onChange(selected.filter((host) => host.id !== id));
-  const clearAll = () => onChange([]);
+  const remove = (index: number) => {
+    const neighbor = selected[index + 1] ?? selected[index - 1];
+    (neighbor ? removeButtons.current.get(neighbor.id) : searchInput.current)?.focus();
+    onChange(selected.filter((_, i) => i !== index));
+  };
+  const clearAll = () => {
+    searchInput.current?.focus();
+    onChange([]);
+  };
 
   const cancelOperation = () => {
     runToken.current += 1;
@@ -299,7 +312,8 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span>{t("playbooks.page.hostPicker.selectedSummary", { count: selected.length })}</span>
+        {!(pageQuery.isPending && selected.length === 0)
+          && <span>{t("playbooks.page.hostPicker.selectedSummary", { count: selected.length })}</span>}
         {selected.length > 0 && (
           <Button
             type="button"
@@ -313,26 +327,14 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
         )}
       </div>
 
-      <div className="relative">
-        <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-        <Input
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder={t("playbooks.page.hostPicker.searchPlaceholder")}
-          aria-label={t("playbooks.page.hostPicker.searchPlaceholder")}
-          className="pl-8 pr-10"
-        />
-        {search && (
-          <button
-            type="button"
-            onClick={() => setSearch("")}
-            aria-label={t("playbooks.page.hostPicker.clearSearch")}
-            className="absolute right-1 top-1/2 flex size-8 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
+      <SearchInput
+        ref={searchInput}
+        value={search}
+        onValueChange={setSearch}
+        placeholder={t("playbooks.page.hostPicker.searchPlaceholder")}
+        clearLabel={t("playbooks.page.hostPicker.clearSearch")}
+        containerClassName="sm:w-full"
+      />
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span role="status" aria-live="polite">
@@ -345,7 +347,7 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
+      {!explicitOnly && <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           variant="outline"
@@ -367,7 +369,7 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
         >
           {t("playbooks.page.hostPicker.pasteToggle")}
         </Button>
-      </div>
+      </div>}
 
       {pasteOpen && (
         <div className="space-y-2 rounded-md border border-border bg-background p-2">
@@ -521,10 +523,10 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
                 key={target.id}
                 type="button"
                 aria-pressed={checked}
-                disabled={disabled}
+                 disabled={disabled || pageQuery.isFetching || search !== debouncedSearch}
                 onClick={() => toggle(target)}
                 className={cn(
-                  "flex min-h-9 w-full items-center gap-2 rounded-md px-2 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                   "flex min-h-9 w-full cursor-pointer items-center gap-2 rounded-md px-2 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring max-md:min-h-11",
                   disabled
                     ? "cursor-not-allowed opacity-45"
                     : checked
@@ -532,21 +534,12 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
                       : "hover:bg-accent",
                 )}
               >
-                <span
-                  className={cn(
-                    "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border",
-                    checked
-                      ? "border-primary bg-primary text-primary-foreground"
-                      : "border-input/30",
-                  )}
-                >
-                  {checked && <Check className="h-2.5 w-2.5" />}
-                </span>
+                <ToggleMark active={checked} />
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-sm font-medium text-foreground">
+                  <span className="block text-sm font-medium text-foreground [overflow-wrap:anywhere]">
                     {target.name}
                   </span>
-                  <span className="block truncate text-xs text-muted-foreground">
+                  <span className="block text-xs text-muted-foreground [overflow-wrap:anywhere]">
                     {disabled
                       ? t("playbooks.page.hostPicker.noAddress")
                       : [target.role, target.site, target.primaryIp].filter(Boolean).join(" · ") || "—"}
@@ -558,9 +551,9 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
         )}
       </div>
 
-      {total > 0 && (
+      {(page > 0 || total > pageSize) && (
         <TablePagination
-          compact
+          compact={!explicitOnly}
           page={page}
           pageSize={pageSize}
           total={total}
@@ -577,22 +570,25 @@ const HostMultiSelectPicker = ({ selected, onChange }: HostMultiSelectPickerProp
       {selected.length > 0 && (
         <div className="max-h-40 overflow-y-auto overscroll-contain rounded-md border border-border bg-background p-1">
           <div className="flex flex-wrap gap-1">
-            {selected.map((host) => (
+            {selected.map((host, index) => (
               <span
                 key={host.id}
-                className="inline-flex min-h-9 max-w-[12rem] items-center gap-2 rounded-md border border-border bg-card px-2 py-1 text-xs text-foreground"
+                className="inline-flex min-w-0 max-w-[min(100%,12rem)] items-center gap-1 rounded-md bg-card pl-2 text-xs text-foreground"
               >
                 {host.subtitle
                   ? <Hint passive content={`${host.name} · ${host.subtitle}`}><span tabIndex={0} className="min-w-0 truncate">{host.name}</span></Hint>
                   : <TooltipText>{host.name}</TooltipText>}
-                <button
+                <Button
+                  ref={node => { if (node) removeButtons.current.set(host.id, node); else removeButtons.current.delete(host.id); }}
                   type="button"
-                  onClick={() => remove(host.id)}
-                  className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => remove(index)}
+                  className="shrink-0 text-muted-foreground max-md:size-[44px] pointer-coarse:size-[44px]"
                   aria-label={t("playbooks.page.hostPicker.removeNamed", { name: host.name })}
                 >
-                  <X className="h-3 w-3" />
-                </button>
+                  <X aria-hidden className="size-4" />
+                </Button>
               </span>
             ))}
           </div>

@@ -5,6 +5,7 @@ import { cn } from "@/shared/lib/utils";
 export interface DefinitionGridField {
   label: string;
   value: ReactNode;
+  emphasis?: boolean;
 }
 
 interface DefinitionGridProps {
@@ -13,11 +14,13 @@ interface DefinitionGridProps {
 }
 
 const DefinitionGrid = ({ fields, singleColumn }: DefinitionGridProps) => (
-  <dl className={cn("grid grid-cols-1 gap-4", !singleColumn && "sm:grid-cols-2 lg:grid-cols-3")}>
+  <dl className={cn("grid grid-cols-1 gap-x-6 gap-y-4", !singleColumn && "sm:grid-cols-2 lg:grid-cols-3")}>
     {fields.map((field) => (
-      <div key={field.label}>
-        <dt className="text-sm text-muted-foreground">{field.label}</dt>
-        <dd className="mt-1 break-words font-medium">{field.value || "—"}</dd>
+      <div key={field.label} className="min-w-0">
+        <dt className="text-xs leading-5 text-muted-foreground">{field.label}</dt>
+        <dd className={cn("text-sm leading-5 text-foreground [overflow-wrap:anywhere]", field.emphasis && "font-semibold")}>
+          {field.value == null || field.value === "" || field.value === false ? "—" : field.value}
+        </dd>
       </div>
     ))}
   </dl>

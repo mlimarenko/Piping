@@ -182,6 +182,23 @@ describe("inventory detail link from a resolved graph endpoint", () => {
     expect(get).toHaveBeenCalledTimes(2);
   });
 
+  it("checks a second preview independently while the first read is still pending", async () => {
+    const value = endpoint("dcim.device", "dev-1", "db-primary-01");
+    let finish!: (result: ReturnType<typeof row>) => void;
+    const first = new Promise<ReturnType<typeof row>>(resolve => { finish = resolve; });
+    get.mockReturnValueOnce(first).mockRejectedValueOnce(new ApiError({ status: 403, message: "denied" }));
+    resolveEndpoint.mockResolvedValue(resolution(value));
+    const earlier = render(preview(value, permissions("scope-a")));
+    await screen.findByText("Checking the inventory record…");
+    render(preview(value, permissions("scope-a")));
+    const denied = await screen.findByText("This inventory record is not available to the current session.");
+    await act(async () => { finish(row("dev-1", "Old host")); await first; });
+    earlier.unmount();
+    expect(denied).toBeVisible();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
   it("does not reuse a confirmed link after the preview is reopened against a deletion", async () => {
     const value = endpoint("dcim.device", "dev-1", "db-primary-01");
     resolveEndpoint.mockResolvedValue(resolution(value));

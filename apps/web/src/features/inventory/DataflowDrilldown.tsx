@@ -50,8 +50,8 @@ export default function DataflowDrilldown({ flows, scope, selectedId, onInspect 
           aria-current={selectedId === flow.id ? "true" : undefined}
           onClick={event => onInspect(flow, event.currentTarget)}
           className={cn(
-            "flex w-full min-w-0 flex-col gap-1 rounded-sm px-1.5 py-2 text-left hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-            selectedId === flow.id && "bg-accent selection-ring",
+            "flex w-full min-w-0 flex-col gap-1 rounded-sm px-1.5 py-2 text-left hover:bg-muted",
+            selectedId === flow.id && "selection-accent bg-card hover:bg-card",
           )}
         >
           <span className="flex min-w-0 items-start justify-between gap-2">

@@ -2,15 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Download, Loader2 } from "lucide-react";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  DialogTrigger,
-} from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger, DialogFooter } from "@/shared/ui-primitives/dialog";
+import FormSelect from "@/shared/ui-shared/FormSelect";
 import { API_BASE_URL, fetchWithSession } from "@/shared/api/client";
 import { notify } from "@/shared/lib/notifications";
 
@@ -190,8 +184,8 @@ function ClipExport({
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
-        <Button type="button" size="sm" className="gap-2">
-          <Download className="h-4 w-4" />
+        <Button type="button" size="sm" variant="outline">
+          <Download />
           {t("deviceDashboard.exportVideoDialog", "Export video…")}
         </Button>
       </DialogTrigger>
@@ -205,7 +199,7 @@ function ClipExport({
             )}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-4">
+        <div className="@container/export min-w-0 space-y-4">
           <div className="flex flex-wrap gap-2">
             {[1, 5, 15, 30].map((minutes) => (
               <Button
@@ -220,40 +214,36 @@ function ClipExport({
               </Button>
             ))}
           </div>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-sm text-muted-foreground sm:col-span-2">
-              {t("deviceDashboard.exportChannel", "Camera")}
-              <select
-                value={channel}
-                disabled={downloading}
-                onChange={(event) => setChannel(Number(event.target.value))}
-                className="control-surface h-9 rounded-md px-3 text-sm text-foreground"
-              >
-                {Array.from({ length: channels }, (_unused, index) => index + 1).map((value) => (
-                  <option key={value} value={value}>
-                    {t("deviceDashboard.channelShort", "Ch")} {value}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+          <div className="grid grid-cols-1 gap-3 @md/export:grid-cols-2">
+            <FormSelect
+              label={t("deviceDashboard.exportChannel", "Camera")}
+              className="col-span-full"
+              value={String(channel)}
+              disabled={downloading}
+              onValueChange={(value) => setChannel(Number(value))}
+              options={Array.from({ length: channels }, (_unused, index) => index + 1).map((value) => ({
+                value: String(value),
+                label: `${t("deviceDashboard.channelShort", "Ch")} ${value}`,
+              }))}
+            />
+            <label className="flex min-w-0 flex-col gap-1 text-sm">
               {t("deviceDashboard.exportFrom", "From")}
-              <input
+              <Input
                 type="datetime-local"
                 value={start}
                 disabled={downloading}
                 onChange={(event) => setStart(event.target.value)}
-                className="control-surface h-9 rounded-md px-3 text-sm text-foreground"
+                className="min-w-0"
               />
             </label>
-            <label className="flex flex-col gap-1 text-sm text-muted-foreground">
+            <label className="flex min-w-0 flex-col gap-1 text-sm">
               {t("deviceDashboard.exportTo", "To")}
-              <input
+              <Input
                 type="datetime-local"
                 value={end}
                 disabled={downloading}
                 onChange={(event) => setEnd(event.target.value)}
-                className="control-surface h-9 rounded-md px-3 text-sm text-foreground"
+                className="min-w-0"
               />
             </label>
           </div>

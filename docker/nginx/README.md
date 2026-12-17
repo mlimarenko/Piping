@@ -22,3 +22,13 @@ seconds for Compose readiness before reporting success. Edge readiness does
 not assert backend database readiness.
 
 Check HTTPS on the configured host and `/api/v1/ready` for backend readiness.
+
+## Job callback
+
+Compose also starts `ansible-callback`, which reuses this image and
+`proxy-common.conf` but not this server configuration. It listens only on the
+private job network and the control-plane network, has no host port, and serves
+just the scoped job API paths from `compose.yaml`. `ansible-callback-pki`
+generates its private CA, a combined public-root trust bundle and the server pair
+into Docker volumes, so an ordinary start needs no certificate files on the host.
+Do not publish this listener or mount its server key into a job.

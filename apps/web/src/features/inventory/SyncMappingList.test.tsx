@@ -9,6 +9,7 @@ import { PermissionsContext, type PermissionsValue } from "@/shared/auth/permiss
 import { changeAppLanguage } from "@/shared/i18n";
 import en from "@/shared/i18n/locales/en";
 import { ApiError } from "@/shared/api/client";
+import { notify } from "@/shared/lib/notifications";
 import SyncMappingList from "./SyncMappingList";
 import type { MappingConfiguration } from "@/shared/api/types";
 
@@ -17,6 +18,8 @@ const apiMocks = vi.hoisted(() => ({
   deleteMappingConfiguration: vi.fn(),
   getProvider: vi.fn(),
 }));
+
+vi.mock("@/shared/lib/notifications", () => ({ notify: vi.fn() }));
 
 vi.mock("./sync-mapping-api", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -35,6 +38,8 @@ vi.mock("@/shared/hooks/useTablePageSize", () => ({
 
 const PROVIDER_ID = "01a0f419-0000-4000-8000-000000000001";
 const OTHER_PROVIDER_ID = "01a0f419-0000-4000-8000-000000000002";
+const RUN_ID = "01a0f419-0000-4000-8000-0000000000a1";
+const OLD_RUN_ID = "01a0f419-0000-4000-8000-0000000000a2";
 const LOGICAL_ID = "aaaaaaaa-0000-4000-8000-000000000001";
 const MAPPING_REF = `${LOGICAL_ID}:1`;
 
@@ -90,11 +95,11 @@ function renderList(
     const location = useLocation();
     return <output aria-label="Current URL">{location.pathname}{location.search}{location.hash}</output>;
   }
-  render(
+  const tree = (subject: PermissionsValue) => (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={[path]}>
         <AllPermissions>
-          <PermissionsContext.Provider value={permissions(options.readOnly)}>
+          <PermissionsContext.Provider value={subject}>
             <Routes>
               <Route path="/inventory/sync/mappings" element={<><SyncMappingList providerId={options.providerId} /><LocationProbe /></>} />
               <Route path="/inventory/sync/:providerId/mappings" element={<><SyncMappingList providerId={options.providerId} /><LocationProbe /></>} />
@@ -104,9 +109,10 @@ function renderList(
           </PermissionsContext.Provider>
         </AllPermissions>
       </MemoryRouter>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
-  return client;
+  const { rerender } = render(tree(permissions(options.readOnly)));
+  return { client, setPermissions: (subject: PermissionsValue) => rerender(tree(subject)) };
 }
 
 function currentUrl(): string {
@@ -158,14 +164,14 @@ describe("SyncMappingList embedded in a source", () => {
       { providerId: PROVIDER_ID, readOnly: true },
     );
 
-    const row = await screen.findByRole("button", { name: /Inventory pull/ });
+    const name = await screen.findByRole("link", { name: "Inventory pull" });
     expect(screen.queryByRole("button", { name: en.sync.mapping.newConfig })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /actions:/i })).not.toBeInTheDocument();
     expect(apiMocks.listMappingConfigurations).toHaveBeenCalledWith(
       expect.objectContaining({ provider_id: PROVIDER_ID, search: "inv", direction: ["pull"] }),
     );
 
-    fireEvent.click(row);
+    fireEvent.click(name);
     expect(await screen.findByLabelText("Current URL")).toHaveTextContent(
       `/inventory/sync/mappings/${MAPPING_REF}/readonly?ruleSearch=inv&ruleDirection=pull&provider=${PROVIDER_ID}#fields`,
     );
@@ -261,8 +267,8 @@ describe("SyncMappingList versions and actions", () => {
     expect(currentUrl()).not.toContain(":3/readonly");
   });
 
-  it("freezes the confirmed mapping version across refresh and restores action focus on cancel", async () => {
-    const client = renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
+  it("refuses a stale deletion after refresh and requires selecting the replacement", async () => {
+    const { client } = renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
     const trigger = await screen.findByRole("button", { name: `${en.actions}: Inventory pull` });
     fireEvent.keyDown(trigger, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitem", { name: en.delete }));
@@ -272,13 +278,46 @@ describe("SyncMappingList versions and actions", () => {
     fireEvent.keyDown(trigger, { key: "Enter" });
     fireEvent.click(await screen.findByRole("menuitem", { name: en.delete }));
     await screen.findByRole("alertdialog");
-    act(() => client.setQueriesData({ queryKey: ["sync", "mapping-configurations"] }, {
-      items: [mappingConfig({ id: "new-version", name: "Renamed mapping", version: 2 })], total: 1,
-    }));
+    const next = mappingConfig({ id: `${LOGICAL_ID}:2`, name: "Renamed mapping", version: 2 });
+    apiMocks.listMappingConfigurations.mockResolvedValue({ items: [next], total: 1 });
+    await act(() => client.invalidateQueries({ queryKey: ["sync", "mapping-configurations"] }));
     expect(screen.getByRole("alertdialog")).toHaveTextContent("Inventory pull");
     expect(screen.getByRole("alertdialog")).not.toHaveTextContent("Renamed mapping");
+    expect(await screen.findByText(en.sync.mapping.deleteUnconfirmed, { exact: false })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: en.delete })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: en.delete }));
-    await waitFor(() => expect(apiMocks.deleteMappingConfiguration).toHaveBeenCalledWith(MAPPING_REF));
+    expect(apiMocks.deleteMappingConfiguration).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: en.cancel }));
+    fireEvent.keyDown(screen.getByRole("button", { name: `${en.actions}: Renamed mapping` }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: en.delete }));
+    fireEvent.click(await screen.findByRole("button", { name: en.delete }));
+    await waitFor(() => expect(apiMocks.deleteMappingConfiguration).toHaveBeenCalledTimes(1));
+    expect(apiMocks.deleteMappingConfiguration).toHaveBeenCalledWith(next.id);
+  });
+
+  it.each(["success", "failure"] as const)("does not announce a prior actor's late delete %s", async outcome => {
+    let succeed!: () => void;
+    let fail!: (reason: ApiError) => void;
+    apiMocks.deleteMappingConfiguration.mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+      succeed = resolve;
+      fail = reject;
+    }));
+    const { client, setPermissions } = renderList("/inventory/sync/mappings");
+    fireEvent.keyDown(await screen.findByRole("button", { name: `${en.actions}: Inventory pull` }), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("menuitem", { name: en.delete }));
+    fireEvent.click(await screen.findByRole("button", { name: en.delete }));
+    await waitFor(() => expect(apiMocks.deleteMappingConfiguration).toHaveBeenCalledTimes(1));
+    setPermissions({ ...permissions(), scopeKey: "replacement-editor" });
+    await screen.findByRole("button", { name: `${en.actions}: Inventory pull` });
+    const invalidation = vi.spyOn(client, "invalidateQueries");
+    vi.mocked(notify).mockClear();
+    await act(async () => {
+      if (outcome === "success") succeed();
+      else fail(new ApiError({ status: 409, message: "Version retired" }));
+      await Promise.resolve();
+    });
+    expect(invalidation).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
   });
 });
 
@@ -346,20 +385,78 @@ describe("SyncMappingList source and in-flight facts", () => {
     expect(apiMocks.getProvider).not.toHaveBeenCalled();
   });
 
-  it("renders a positive in-flight count with a source-runs link, never a version jobs route", async () => {
-    renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
+  it("links the in-flight count to the exact run of the displayed version, keeping list context", async () => {
+    apiMocks.listMappingConfigurations.mockResolvedValue({
+      items: [mappingConfig({ in_flight_job_count: 2, in_flight_job_id: RUN_ID })],
+      total: 1,
+    });
+    renderList(`/inventory/sync/${PROVIDER_ID}/mappings?ruleSearch=inv&rulePage=1#fields`, {
+      providerId: PROVIDER_ID,
+    });
 
     const status = await screen.findByRole("status", { name: "2 in-flight jobs" });
     expect(status).toHaveTextContent(/in-flight/);
     expect(status.closest("a")).toBeNull();
-    const runs = screen.getByRole("link", { name: "Source runs" });
-    expect(runs).toHaveAttribute("href", `/inventory/sync/${PROVIDER_ID}/runs`);
+    const run = screen.getByRole("link", { name: "View run" });
+    expect(run).toHaveAttribute(
+      "href",
+      `/inventory/sync/${PROVIDER_ID}/runs/${RUN_ID}?ruleSearch=inv&rulePage=1#fields`,
+    );
     expect(document.querySelector('a[href*="/jobs"]')).toBeNull();
+  });
+
+  it("never borrows a run from an older version of the same mapping", async () => {
+    apiMocks.listMappingConfigurations.mockResolvedValue({
+      items: [
+        mappingConfig({
+          id: `${LOGICAL_ID}:3`,
+          version: 3,
+          is_latest: true,
+          in_flight_job_count: 2,
+          in_flight_job_id: RUN_ID,
+        }),
+        mappingConfig({
+          id: `${LOGICAL_ID}:1`,
+          version: 1,
+          is_latest: false,
+          in_flight_job_count: 1,
+          in_flight_job_id: OLD_RUN_ID,
+        }),
+      ],
+      total: 2,
+    });
+    renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
+
+    const run = await screen.findByRole("link", { name: "View run" });
+    expect(run.getAttribute("href")).toContain(`/runs/${RUN_ID}`);
+    expect(run.getAttribute("href")).not.toContain(OLD_RUN_ID);
+  });
+
+  it("keeps a positive count without a destination when the run id is missing or unusable", async () => {
+    apiMocks.listMappingConfigurations.mockResolvedValue({
+      items: [
+        mappingConfig({ id: `${LOGICAL_ID}:3`, version: 3, in_flight_job_count: 2 }),
+        mappingConfig({
+          logical_id: "aaaaaaaa-0000-4000-8000-000000000002",
+          id: "aaaaaaaa-0000-4000-8000-000000000002:1",
+          name: "Legacy wire",
+          in_flight_job_count: 1,
+          in_flight_job_id: "job-1",
+        }),
+      ],
+      total: 2,
+    });
+    renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
+
+    expect(await screen.findByRole("status", { name: "2 in-flight jobs" })).toBeInTheDocument();
+    expect(screen.getByRole("status", { name: "1 in-flight jobs" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View run" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/no runs/i)).not.toBeInTheDocument();
   });
 
   it("does not present the zero wire count as the absence of runs", async () => {
     apiMocks.listMappingConfigurations.mockResolvedValue({
-      items: [mappingConfig({ in_flight_job_count: 0 })],
+      items: [mappingConfig({ in_flight_job_count: 0, in_flight_job_id: null })],
       total: 1,
     });
     renderList(`/inventory/sync/${PROVIDER_ID}/mappings`, { providerId: PROVIDER_ID });
@@ -367,7 +464,7 @@ describe("SyncMappingList source and in-flight facts", () => {
     await screen.findByText("Inventory pull");
     expect(screen.queryByRole("status", { name: /in-flight/ })).not.toBeInTheDocument();
     expect(screen.queryByText(/in-flight/)).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Source runs" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View run" })).not.toBeInTheDocument();
   });
 });
 
@@ -384,8 +481,8 @@ describe("SyncMappingList list states", () => {
     apiMocks.listMappingConfigurations.mockRejectedValue(new Error("private backend detail"));
     renderList("/inventory/sync/mappings");
 
-    expect(await screen.findByText(en.dataTable.errorTitle)).toBeInTheDocument();
-    expect(screen.getByText(en.dataTable.errorDescription)).toBeInTheDocument();
+    expect(await screen.findByText(en.dataTable.errorDescription)).toBeInTheDocument();
+    expect(screen.queryByText(en.dataTable.errorTitle)).not.toBeInTheDocument();
     expect(screen.queryByText(/private backend detail/)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: en.retry ?? "Retry" })).toBeInTheDocument();
   });
@@ -407,6 +504,7 @@ describe("SyncMappingList list states", () => {
 
     expect(await screen.findByText(en.sync.mapping.listIncomplete)).toBeInTheDocument();
     expect(screen.queryByText(/\(latest\)/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /actions:/i })).not.toBeInTheDocument();
   });
 
   it("does not show zero rules to a reader when the API omitted the count", async () => {

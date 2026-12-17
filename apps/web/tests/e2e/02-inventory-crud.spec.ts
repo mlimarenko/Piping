@@ -16,8 +16,10 @@ test.describe("inventory Sites CRUD", () => {
     await page.waitForLoadState("networkidle");
     await expectRoutedPage(page);
 
-    await page.getByRole("combobox", { name: /DCIM/i }).click();
-    await page.getByRole("option", { name: /^(sites|площадк)/i }).click();
+    const dcim = page.getByRole("navigation", { name: "DCIM", exact: true });
+    const sites = dcim.getByRole("link", { name: /^(sites|площадк)/i });
+    await sites.click();
+    await expect(sites).toHaveAttribute("aria-current", "page");
 
     // Use the catalogue's primary action rather than an inline related picker.
     await page.getByRole("button", { name: /^(create|создать)/i }).first().click();

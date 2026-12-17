@@ -19,7 +19,7 @@ export const SEARCH_SEED_PARAM = "search";
  * the first render and again whenever the parameter changes, which is exactly
  * what a GlobalSearch navigation produces.
  */
-export function useSearchSeed(apply: (term: string) => void): void {
+export function useSearchSeed(apply: (term: string) => void, { restored = false } = {}): void {
   const [params] = useSearchParams();
   const seed = params.get(SEARCH_SEED_PARAM) ?? "";
 
@@ -28,7 +28,8 @@ export function useSearchSeed(apply: (term: string) => void): void {
     applyRef.current = apply;
   });
 
-  const appliedRef = useRef<string | null>(null);
+  // An editor return restores the operator's last search, not its original URL seed.
+  const appliedRef = useRef<string | null>(restored ? seed : null);
   useEffect(() => {
     if (appliedRef.current === seed) return;
     appliedRef.current = seed;

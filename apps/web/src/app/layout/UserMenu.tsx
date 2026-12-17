@@ -1,18 +1,12 @@
 import { useRef } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useApiMutation } from "@/shared/api/hooks";
-import { User, Settings, LogOut, Languages, Moon, Sun } from "lucide-react";
+import { User, LogOut, Languages, Moon, Sun } from "lucide-react";
+import { accountSettingsDestination } from "@/app/navigation";
 import { Button } from "@/shared/ui-primitives/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
-  DropdownMenuTrigger,
-} from "@/shared/ui-primitives/dropdown-menu";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/shared/ui-primitives/dropdown-menu";
 import { notify } from "@/shared/lib/notifications";
 import { logout as apiLogout, me } from "@/features/auth/api";
 import { useSetting, normalizeLanguageSetting } from "@/shared/settings";
@@ -63,6 +57,7 @@ const UserMenu = () => {
   const displayName = user?.username ?? "";
   const email = user?.email ?? "";
   const initials = displayName ? displayName.slice(0, 2).toUpperCase() : "--";
+  const { path: settingsPath, labelKey: settingsLabel, icon: SettingsIcon } = accountSettingsDestination;
 
   return (
     <DropdownMenu>
@@ -93,11 +88,11 @@ const UserMenu = () => {
           </div>
         </DropdownMenuLabel>
         <DropdownMenuSeparator />
-        <DropdownMenuItem
-          onSelect={() => navigate("/user/settings")}
-        >
-          <Settings aria-hidden="true" />
-          {t("topBar.account")}
+        <DropdownMenuItem asChild>
+          <Link to={settingsPath}>
+            <SettingsIcon aria-hidden="true" />
+            {t(settingsLabel)}
+          </Link>
         </DropdownMenuItem>
         <DropdownMenuItem
           aria-label={`${t("userSettings.language")}: ${languageLabel} → ${nextLanguageLabel}`}
@@ -128,7 +123,7 @@ const UserMenu = () => {
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onSelect={event => { event.preventDefault(); logoutMutation.mutate(); }}
-          variant="destructive"
+          data-variant="destructive"
           disabled={logoutMutation.isPending}
         >
           <LogOut aria-hidden="true" />

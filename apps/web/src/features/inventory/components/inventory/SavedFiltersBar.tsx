@@ -1,10 +1,15 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useId, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { AlertCircle, BookmarkCheck, Plus, Trash2 } from "lucide-react";
+import { AlertCircle, BookmarkCheck, Trash2 } from "lucide-react";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { Button } from "@/shared/ui-primitives/button";
-import { Badge } from "@/shared/ui-primitives/badge";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
+import CatalogRetry from "@/features/inventory/CatalogRetry";
+import FormField from "@/shared/ui-shared/FormField";
+import FormSelect from "@/shared/ui-shared/FormSelect";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
 import type { InventoryListUrlState } from "@/features/inventory/inventoryListUrlState";
 import {
   createSavedFilter,
@@ -42,11 +47,13 @@ export default function SavedFiltersBar({
   const { t } = useTranslation();
   const { can, userId } = usePermissions();
   const queryClient = useQueryClient();
+  const saveButtonId = useId();
+  const nameId = useId();
+  const deleteTrigger = useRef<HTMLButtonElement>(null);
   const [selectedId, setSelectedId] = useState<string>("");
   const [creating, setCreating] = useState(false);
   const [draftName, setDraftName] = useState("");
   const [draftVisibility, setDraftVisibility] = useState<"private" | "shared">("private");
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
   const [validationWarning, setValidationWarning] = useState<string | null>(null);
 
   const canRead = can("READ", "INVENTORY");
@@ -58,18 +65,22 @@ export default function SavedFiltersBar({
     enabled: canRead && Boolean(objectType),
   });
 
-  const items = useMemo(() => filtersQuery.data?.items ?? [], [filtersQuery.data]);
-  const selectedFilter = useMemo(
-    () => items.find((item) => item.id === selectedId) ?? null,
-    [items, selectedId],
-  );
+  const items = filtersQuery.isSuccess ? filtersQuery.data.items : [];
+  const selectedFilter = items.find(item => item.id === selectedId) ?? null;
+
+  const closeForm = () => {
+    setCreating(false);
+    setDraftName("");
+    setDraftVisibility("private");
+    createMutation.reset();
+  };
 
   const createMutation = useMutation({
     mutationFn: async () =>
       createSavedFilter({
         name: draftName.trim(),
         object_types: [objectType],
-        visibility: draftVisibility,
+        visibility: canShare ? draftVisibility : "private",
         query_ast: buildQueryAst
           ? buildQueryAst()
           : listUrlStateToQueryAst(
@@ -77,18 +88,9 @@ export default function SavedFiltersBar({
             ),
       }),
     onSuccess: async (created) => {
-      setCreating(false);
-      setDraftName("");
-      setFeedbackError(null);
+      closeForm();
       setSelectedId(created.id);
       await queryClient.invalidateQueries({ queryKey: ["inventory", "saved-filters", objectType] });
-    },
-    onError: (err) => {
-      setFeedbackError(
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : t("inventory.savedFilters.saveError"),
-      );
     },
   });
 
@@ -96,16 +98,8 @@ export default function SavedFiltersBar({
     mutationFn: (id: string) => deleteSavedFilter(id),
     onSuccess: async () => {
       setSelectedId("");
-      setFeedbackError(null);
       setValidationWarning(null);
       await queryClient.invalidateQueries({ queryKey: ["inventory", "saved-filters", objectType] });
-    },
-    onError: (err) => {
-      setFeedbackError(
-        err instanceof Error && err.message.trim()
-          ? err.message
-          : t("inventory.savedFilters.deleteError"),
-      );
     },
   });
 
@@ -118,7 +112,7 @@ export default function SavedFiltersBar({
 
   const handleSelect = (id: string) => {
     setSelectedId(id);
-    setFeedbackError(null);
+    deleteMutation.reset();
     setValidationWarning(null);
     if (!id) return;
     const chosen: SavedFilter | undefined = items.find((item) => item.id === id);
@@ -167,45 +161,48 @@ export default function SavedFiltersBar({
   const handleCreateSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (!draftName.trim() || createMutation.isPending) return;
-    setFeedbackError(null);
     createMutation.mutate();
   };
 
+  const readFeedback = <>
+    {filtersQuery.isError && <p role="alert" className="text-sm text-status-negative">{t("inventory.savedFilters.loadError")}</p>}
+    <CatalogRetry catalogue={filtersQuery} controlId={creating ? nameId : saveButtonId} label={t("inventory.savedFilters.selectLabel")} />
+  </>;
+
   return (
     <div
-      className="flex flex-wrap items-center gap-2 text-xs"
+      className="flex min-w-0 max-w-full flex-wrap items-center gap-2 text-xs"
       data-testid="inventory-saved-filters"
     >
-      <label className="inline-flex items-center gap-1.5">
-        <BookmarkCheck className="h-3.5 w-3.5 text-muted-foreground" />
-        <span className="sr-only">{t("inventory.savedFilters.selectLabel")}</span>
-        <select
+      {!creating && readFeedback}
+      {(filtersQuery.isPending || items.length > 0) && <div className="inline-flex min-w-0 max-w-full items-center gap-1.5">
+        <BookmarkCheck aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        <FormSelect
           aria-label={t("inventory.savedFilters.selectLabel")}
-          value={selectedId}
-          onChange={(e) => handleSelect(e.target.value)}
-          className="h-8 rounded-md border border-input bg-background px-2 text-xs"
-        >
-          <option value="">{t("inventory.savedFilters.placeholder")}</option>
-          {items.map((item) => (
-            <option key={item.id} value={item.id}>
-              {item.name} ({item.visibility === "shared"
+          placeholder={t("inventory.savedFilters.placeholder")}
+          disabled={items.length === 0 || deleteMutation.isPending}
+          value={selectedFilter?.id ?? ""}
+          onValueChange={handleSelect}
+          options={[
+            ...(selectedFilter ? [{
+              value: "",
+              label: t("inventory.savedFilters.clearSelection"),
+            }] : []),
+            ...items.map((item) => ({
+              value: item.id,
+              label: `${item.name} (${item.visibility === "shared"
                 ? t("inventory.savedFilters.visibilityShared")
-                : t("inventory.savedFilters.visibilityPrivate")})
-            </option>
-          ))}
-        </select>
-      </label>
-
-      {selectedFilter && (
-        <Badge variant="outline" className="h-6 text-[11px]">
-          {selectedFilter.visibility === "shared"
-            ? t("inventory.savedFilters.visibilityShared")
-            : t("inventory.savedFilters.visibilityPrivate")}
-        </Badge>
-      )}
+                : t("inventory.savedFilters.visibilityPrivate")})`,
+            })),
+          ]}
+          className="min-w-0"
+          triggerClassName="px-2 text-xs"
+        />
+      </div>}
 
       {canDeleteSelected && selectedFilter && (
         <Button
+          ref={deleteTrigger}
           type="button"
           size="sm"
           variant="outline"
@@ -217,68 +214,42 @@ export default function SavedFiltersBar({
         </Button>
       )}
 
-      {!creating ? (
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          onClick={() => {
-            setCreating(true);
-            setFeedbackError(null);
-          }}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          {t("inventory.savedFilters.saveCurrent")}
-        </Button>
-      ) : (
-        <form
-          onSubmit={handleCreateSubmit}
-          aria-label={t("inventory.savedFilters.createFormLabel")}
-          className="flex flex-wrap items-center gap-1.5 rounded-md border border-border bg-muted/30 px-2 py-1"
-        >
-          <input
-            type="text"
-            aria-label={t("inventory.savedFilters.nameLabel")}
-            placeholder={t("inventory.savedFilters.namePlaceholder")}
-            value={draftName}
-            onChange={(e) => setDraftName(e.target.value)}
-            maxLength={120}
-            className="h-7 w-40 rounded border border-input bg-background px-2 text-xs"
-          />
-          {canShare && (
-            <select
-              aria-label={t("inventory.savedFilters.visibilityLabel")}
-              value={draftVisibility}
-              onChange={(e) =>
-                setDraftVisibility(e.target.value === "shared" ? "shared" : "private")
-              }
-              className="h-7 rounded border border-input bg-background px-1.5 text-xs"
-            >
-              <option value="private">{t("inventory.savedFilters.visibilityPrivate")}</option>
-              <option value="shared">{t("inventory.savedFilters.visibilityShared")}</option>
-            </select>
-          )}
-          <Button
-            type="submit"
-            size="sm"
-            disabled={!draftName.trim() || createMutation.isPending}
-          >
-            {t("save")}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            disabled={createMutation.isPending}
-            onClick={() => {
-              setCreating(false);
-              setDraftName("");
-            }}
-          >
-            {t("cancel")}
-          </Button>
-        </form>
-      )}
+      <Dialog open={creating} onOpenChange={open => {
+        if (createMutation.isPending) return;
+        if (!open) return closeForm();
+        setCreating(true);
+      }}>
+        <DialogTrigger asChild>
+          <Button id={saveButtonId} type="button" variant="outline" disabled={deleteMutation.isPending}>{t("inventory.savedFilters.saveCurrent")}</Button>
+        </DialogTrigger>
+        <DialogContent className="gap-[16px] sm:max-w-md" closeDisabled={createMutation.isPending}>
+          <DialogHeader><DialogTitle>{t("inventory.savedFilters.saveCurrent")}</DialogTitle></DialogHeader>
+          <form onSubmit={handleCreateSubmit} aria-label={t("inventory.savedFilters.saveCurrent")} className="grid min-w-0 gap-[16px]">
+            <FormField htmlFor={nameId} label={t("inventory.savedFilters.nameLabel")}>
+              <Input id={nameId} disabled={createMutation.isPending} value={draftName}
+                onChange={event => setDraftName(event.target.value)} maxLength={120} required />
+            </FormField>
+            {canShare && (
+              <FormSelect<"private" | "shared">
+                label={t("inventory.savedFilters.visibilityLabel")}
+                value={draftVisibility}
+                onValueChange={setDraftVisibility}
+                disabled={createMutation.isPending}
+                options={[
+                  { value: "private", label: t("inventory.savedFilters.visibilityPrivate") },
+                  { value: "shared", label: t("inventory.savedFilters.visibilityShared") },
+                ]}
+              />
+            )}
+            {readFeedback}
+            {createMutation.isError && <SubmissionAlert>{t("inventory.savedFilters.saveError")}</SubmissionAlert>}
+            <DialogFooter className="max-sm:gap-[8px] max-sm:[&>button]:flex-auto">
+              <Button type="button" variant="outline" disabled={createMutation.isPending} onClick={closeForm}>{t("cancel")}</Button>
+              <Button type="submit" loading={createMutation.isPending} disabled={!draftName.trim()}>{t("save")}</Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
 
       {validationWarning && (
         <span
@@ -290,11 +261,8 @@ export default function SavedFiltersBar({
         </span>
       )}
 
-      {feedbackError && (
-        <span role="alert" className="inline-flex items-center gap-1 text-status-negative">
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span>{feedbackError}</span>
-        </span>
+      {deleteMutation.isError && deleteMutation.variables === selectedFilter?.id && (
+        <SubmissionAlert trigger={deleteTrigger}>{t("inventory.savedFilters.deleteError")}</SubmissionAlert>
       )}
     </div>
   );

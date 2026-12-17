@@ -23,6 +23,7 @@ import { SYNC_RUN_PAGE_PARAM } from "./syncSections";
 import type {
   SyncJobListRow,
   SyncRunCensus,
+  SyncRunCensusObservation,
   SyncRunCoverage,
   SyncRunCoverageReason,
   SyncRunCoverageState,
@@ -97,6 +98,7 @@ const COVERAGE_LABEL: Record<SyncRunCoverageState, string> = {
 
 const COVERAGE_REASON_LABEL: Record<SyncRunCoverageReason, string> = {
   optional_namespace_withheld: "inventory.sync.runCoverageReasonOptionalNamespaceWithheld",
+  source_record_not_observed: "inventory.sync.runCoverageReasonSourceRecordNotObserved",
   read_not_completed: "inventory.sync.runCoverageReasonReadNotCompleted",
   access_denied: "inventory.sync.runCoverageReasonAccessDenied",
   offline_or_unverified_receipt: "inventory.sync.runCoverageReasonOfflineOrUnverifiedReceipt",
@@ -130,6 +132,14 @@ export function SyncRunCoverageValue({ coverage }: { coverage?: SyncRunCoverage 
   );
 }
 
+/**
+ * One census value: the current read, or its honest unknown/none state, plus a
+ * separately labelled earlier observation when the response carries one.
+ *
+ * The earlier observation is never merged into the current line and never
+ * inherits the current area's label: it says what that run observed under its
+ * own source settings.
+ */
 export function SyncRunCensusValue({ census, runHref, displayedRunId, showArea = false }: Readonly<{
   census?: SyncRunCensus;
   runHref: (id: string) => string;
@@ -137,19 +147,33 @@ export function SyncRunCensusValue({ census, runHref, displayedRunId, showArea =
   showArea?: boolean;
 }>) {
   const { t, i18n } = useTranslation();
-  if (census?.state !== "confirmed") {
-    return <span>{t(census?.state === "none" ? "inventory.sync.runCensusNone" : "inventory.sync.sourceDetail.unknown")}</span>;
-  }
-  return (
+  const locale = i18n.resolvedLanguage ?? "en";
+  const recorded = (observation: SyncRunCensusObservation, openRunLabel: string) => (
     <span className="flex min-w-0 flex-col gap-1">
-      <time dateTime={census.observedAt}>{formatAbsoluteTime(census.observedAt, i18n.resolvedLanguage ?? "en")}</time>
-      {showArea && <span className="break-all font-mono text-xs text-muted-foreground">{census.mappingVersion}</span>}
-      {census.runId.toLowerCase() === displayedRunId?.toLowerCase() ? (
+      <time dateTime={observation.observedAt}>{formatAbsoluteTime(observation.observedAt, locale)}</time>
+      {showArea && <span className="break-all font-mono text-xs text-muted-foreground">{observation.mappingVersion}</span>}
+      {observation.runId.toLowerCase() === displayedRunId?.toLowerCase() ? (
         <span>{t("inventory.sync.runCensusThisRun")}</span>
       ) : (
         <Button asChild variant="link" className="h-auto w-fit max-w-full whitespace-normal p-0 text-left">
-          <Link to={runHref(census.runId)}>{t("inventory.sync.runCensusOpenRun")}</Link>
+          <Link to={runHref(observation.runId)}>{t(openRunLabel)}</Link>
         </Button>
+      )}
+    </span>
+  );
+  // `unavailable` asserts nothing about the current area; it is not "none".
+  const historical = census?.state === "confirmed" || census?.state === "unavailable" ? census.historical : undefined;
+  return (
+    <span className="flex min-w-0 flex-col gap-2">
+      {census?.state === "confirmed"
+        ? recorded(census, "inventory.sync.runCensusOpenRun")
+        : <span>{t(census?.state === "none" ? "inventory.sync.runCensusNone" : "inventory.sync.sourceDetail.unknown")}</span>}
+      {historical && (
+        <span className="flex min-w-0 flex-col gap-1 text-muted-foreground">
+          <span className="text-sm">{t("inventory.sync.runCensusHistorical")}</span>
+          <span className="text-xs">{t("inventory.sync.runCensusHistoricalNote")}</span>
+          {recorded(historical, "inventory.sync.runCensusOpenHistoricalRun")}
+        </span>
       )}
     </span>
   );
@@ -181,6 +205,10 @@ function runFields(
     { label: t("inventory.sync.runCensus"), value: <SyncRunCensusValue census={run.census} runHref={runHref} displayedRunId={run.id} /> },
     { label: t("inventory.sync.runStartedAt"), value: formatAbsoluteTime(run.startedAt, locale) },
     { label: t("inventory.sync.runFinishedAt"), value: formatAbsoluteTime(run.finishedAt, locale) },
+    ...(run.selection ? [{
+      label: t("inventory.sync.runSelection"),
+      value: t("inventory.sync.runSelectionCounts", run.selection),
+    }] : []),
     ...RUN_COUNTER_KEYS.map(({ key, label }) => {
       const count = run.stats[key];
       // Only a number the wire actually carried is printed — a real 0 included;

@@ -35,11 +35,9 @@ it.each([
   </Routes></MemoryRouter></QueryClientProvider>);
   await screen.findByText("Route body");
   await waitFor(() => expect(document.title).toBe(`Test instance · ${section}`));
-  // Even when the destination is hidden/denied, a broader visible catalogue
-  // must not claim its active item. Title ownership is independent of access.
+  // A destination outside the visible sidebar still owns its document title.
   const active = screen.getByRole("navigation").querySelector('[aria-current="page"]');
-  if (path.startsWith("/user/")) expect(active).toHaveAttribute("href", "/user/settings");
-  else expect(active).toBeNull();
+  expect(active).toBeNull();
   if (path === "/api-docs") expect(screen.queryByRole("link", { name: /api/i })).toBeNull();
   view.unmount();
   client.clear();

@@ -9,14 +9,18 @@ import {
   sanitizeDataTableSortState,
 } from "@/shared/ui-shared/tableState";
 import {
-  isTerminalStatus,
   RUN_FILTER_STATUSES,
+  RUN_GROUP_FALLBACK_NAME_KEY,
+  runGroupLabel,
+  runGroupOutcome,
+  runGroupOutcomeLabelKey,
+  runGroupOutcomeVariant,
   runStatusLabelKey,
   runStatusVariant,
 } from "@/features/playbooks/runPhase";
 import type { PlaybookRunGroup } from "@/features/playbooks/api";
 
-import { formatDateTime } from "./playbookPageFormat";
+import { durationSeconds, formatElapsed } from "./components/run-detail/runStatus";
 import PageState from "@/shared/ui-shared/PageState";
 import { PLAYBOOK_RUN_GROUPS_TABLE_CONFIG } from "./tableConfig";
 import { IS_DEMO } from "@/demo/env";
@@ -29,13 +33,10 @@ function isSynthetic(group: PlaybookRunGroup): boolean {
 // 1:1 with a single API status value (no client-side union filtering needed).
 const runStatuses = RUN_FILTER_STATUSES;
 
-function formatDuration(startIso: string | null, endIso: string | null): string | null {
-  if (!startIso) return null;
-  const end = endIso ? new Date(endIso).getTime() : Date.now();
-  const secs = Math.round((end - new Date(startIso).getTime()) / 1000);
-  const m = Math.floor(secs / 60);
-  const s = secs % 60;
-  return m > 0 ? `${m}m ${s}s` : `${s}s`;
+function RunTime({ at, locale }: { at: string; locale?: string }) {
+  return <time dateTime={at} className="whitespace-normal">
+    {new Date(at).toLocaleString(locale, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}
+  </time>;
 }
 
 export function RunsPanel({
@@ -62,13 +63,17 @@ export function RunsPanel({
   columnFilters: Record<string, string[]>;
   onColumnFilterChange: (key: string, values: string[]) => void;
   pagination?: TablePaginationProps;
-  onOpenGroup: (groupId: string, playbookName: string) => void;
+  onOpenGroup: (groupId: string, row: HTMLTableRowElement) => void;
   emptyState?: ReactNode;
 }>) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const runLabel = (group: PlaybookRunGroup) => isSynthetic(group)
     ? t("playbooks.nativeConsole.syntheticRun")
-    : t("playbookDock.runIdentity", { id: group.id.slice(0, 8) });
+    : runGroupLabel(group) ?? t(RUN_GROUP_FALLBACK_NAME_KEY);
+  const duration = (group: PlaybookRunGroup) => {
+    const seconds = durationSeconds(group.started_at, group.finished_at);
+    return seconds === undefined ? null : formatElapsed(seconds, i18n.resolvedLanguage);
+  };
   const sanitizedSortState = useMemo(
     () => sanitizeDataTableSortState(sortState, PLAYBOOK_RUN_GROUPS_TABLE_CONFIG.sortKeys),
     [sortState],
@@ -86,94 +91,62 @@ export function RunsPanel({
       key: "id",
       label: t("playbooks.nativeConsole.run", { defaultValue: "Run" }),
       sortable: false,
+      className: "w-full whitespace-normal",
       render: (group) => {
-        return (
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-medium text-foreground">{runLabel(group)}</span>
-            </div>
-            <div className="mt-1 flex flex-wrap gap-2 text-xs text-muted-foreground">
-              <span>
-                {t("playbooks.page.runs.queuedAt")}: {formatDateTime(group.created_at)}
-              </span>
-              {group.started_at ? (
-                <span>
-                  {t("playbooks.page.runs.startedAt")}: {formatDateTime(group.started_at)}
-                </span>
-              ) : null}
-            </div>
+        const timeSpent = duration(group);
+        return <div className="min-w-0">
+          <div className="font-medium [overflow-wrap:anywhere]">{runLabel(group)}</div>
+          <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-muted-foreground @[36rem]:hidden">
+            <RunTime at={group.started_at ?? group.created_at} locale={i18n.resolvedLanguage} />
+            {timeSpent && <span>{timeSpent}</span>}
           </div>
-        );
+        </div>;
       },
     },
     {
       key: "started_at",
       label: t("playbooks.page.runs.startedAt"),
+      className: "hidden @[36rem]:table-cell",
       getSortValue: (group) => group.started_at ?? group.created_at,
       render: (group) => (
         <span className="text-xs text-muted-foreground">
-          {formatDateTime(group.started_at ?? group.created_at)}
+          <RunTime at={group.started_at ?? group.created_at} locale={i18n.resolvedLanguage} />
         </span>
       ),
     },
     {
       key: "status",
       label: t("status"),
+      sortable: false,
       filterOptions: runStatuses.map((status) => ({
         value: status,
         label: t(runStatusLabelKey(status)),
       })),
       getSortValue: (group) => group.status,
-      render: (group) => (
-        <Badge variant={runStatusVariant(group.status)} className="rounded-md">
-          {t(runStatusLabelKey(group.status))}
-        </Badge>
-      ),
+      render: (group) => {
+        const outcome = runGroupOutcome(group);
+        return <Badge variant={outcome ? runGroupOutcomeVariant(outcome) : runStatusVariant(group.status)} className="max-w-28 whitespace-normal rounded-md text-left">
+          {t(outcome ? runGroupOutcomeLabelKey(outcome) : runStatusLabelKey(group.status))}
+        </Badge>;
+      },
     },
     {
       key: "duration",
       label: t("playbooks.page.runs.duration"),
-      getSortValue: (group) =>
-        group.started_at
-          ? new Date(group.finished_at ?? new Date().toISOString()).getTime() -
-            new Date(group.started_at).getTime()
-          : 0,
-      render: (group) => {
-        const duration = formatDuration(group.started_at ?? null, group.finished_at ?? null);
-        if (!duration) return <span className="text-xs text-muted-foreground">—</span>;
-        return (
-          <span className="text-xs text-muted-foreground">
-            {isTerminalStatus(group.status)
-              ? t("playbooks.page.runs.duration")
-              : t("playbooks.page.runs.elapsed")}
-            : {duration}
-          </span>
-        );
-      },
-    },
-    {
-      key: "total_runs",
-      label: t("playbooks.page.fields.targets"),
-      getSortValue: (group) => group.total_runs,
-      render: (group) => (
-        <span className="text-xs text-muted-foreground">
-          {t("playbooks.page.runs.targetCount", { count: group.total_runs })}
-        </span>
-      ),
+      className: "hidden @[36rem]:table-cell",
+      getSortValue: (group) => durationSeconds(group.started_at, group.finished_at) ?? 0,
+      render: (group) => <span className="text-xs tabular-nums text-muted-foreground">{duration(group)}</span>,
     },
   ];
 
   return (
     <DataTable
-      tableId="playbooks.runs"
-      className="min-h-0 flex-1"
+      className="run-history min-h-0 flex-1"
       columns={columns}
       data={runGroups}
       getRowKey={(group) => group.id}
       selectedRow={runGroups.find((group) => group.id === selectedGroupId) ?? null}
-      onRowClick={(group) => {
-        onOpenGroup(group.id, runLabel(group));
-      }}
+      onRowClick={(group, row) => onOpenGroup(group.id, row)}
       loading={loading}
       error={error}
       onRetry={onRetry}
@@ -181,7 +154,7 @@ export function RunsPanel({
       onSortChange={onSortChange}
       columnFilters={sanitizedColumnFilters}
       onColumnFilterChange={onColumnFilterChange}
-      pagination={pagination}
+      pagination={pagination && { ...pagination, compact: true }}
       emptyState={emptyState ?? <PageState kind="empty" title={t("playbooks.page.empty.runs")} />}
     />
   );

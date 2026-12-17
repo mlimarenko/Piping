@@ -6,11 +6,31 @@ import {
   normalizeMonitoringPresentation,
   normalizeMonitoringShowNoData,
   normalizeTablePageSize,
+  normalizeTableColumnVisibility,
   shouldOpenConnectionInNewTab,
   TABLE_PAGE_SIZE_OPTIONS,
 } from "./registry";
 
 describe("settings registry", () => {
+  it("retains old visibility and normalizes optional table layout", () => {
+    expect(normalizeTableColumnVisibility({
+      legacy: { hidden: [" serial ", "serial"] },
+      devices: {
+        hidden: [],
+        order: ["name", " name ", "", 2, "status"],
+        pinned: ["status", "status"],
+        widths: { name: 90.2, status: 10000, invalid: "100", bad: Infinity },
+      },
+    })).toEqual({
+      legacy: { hidden: ["serial"] },
+      devices: {
+        hidden: [],
+        order: ["name", "status"],
+        pinned: ["status"],
+        widths: { name: 90, status: 800 },
+      },
+    });
+  });
   it("bounds connection window size and falls back for invalid input", () => {
     const width = getServerSettingDefinition("connections.window.width")!;
     const height = getServerSettingDefinition("connections.window.height")!;

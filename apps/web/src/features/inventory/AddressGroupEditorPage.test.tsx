@@ -5,6 +5,7 @@ import { MemoryRouter, Route, Routes } from "react-router";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AllPermissions } from "@/test/permissions";
 import AddressGroupEditorPage from "./AddressGroupEditorPage";
+import * as endpointPicker from "./DataflowEndpointPicker";
 
 const MEMBER_LIMIT = 64;
 
@@ -19,6 +20,7 @@ const api = vi.hoisted(() => ({ listAllResources: vi.fn() }));
 const flowsApi = vi.hoisted(() => ({ resolveDataflowEndpoint: vi.fn() }));
 vi.mock("./dataflowCatalog-api", () => catalog);
 vi.mock("./api", () => api);
+vi.mock("./custom-fields-api", async original => ({ ...(await original()), listContentTypes: () => Promise.resolve([]) }));
 vi.mock("./dataflows-api", () => flowsApi);
 
 const office = {
@@ -28,12 +30,6 @@ const office = {
     { object_type: "ipam.prefix", object_id: "prefix-1", label: "LAN", address_mode: "default", ipaddresses: [] },
   ],
 };
-
-// The limit counts rows, so the 64 fixtures stay unresolvable: an object id
-// would add 64 member-resolution requests and their previews to this render.
-function member(index: number) {
-  return { object_type: "dcim.device", object_id: null, label: `Host ${index}`, address_mode: "default", ipaddresses: [] };
-}
 
 function mount(path: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
@@ -52,7 +48,6 @@ beforeEach(() => {
   catalog.listAddressGroups.mockResolvedValue([{ id: "ag-other", name: "Other", members: [] }]);
   api.listAllResources.mockResolvedValue([
     { id: "device-1", name: "Host" }, { id: "prefix-1", name: "LAN" },
-    ...Array.from({ length: MEMBER_LIMIT }, (_, index) => ({ id: `device-${index}`, name: `Host ${index}` })),
   ]);
   flowsApi.resolveDataflowEndpoint.mockResolvedValue({
     endpoint: { object_type: "dcim.device", object_id: "device-1", address_mode: "default", ipaddresses: [] },
@@ -81,16 +76,22 @@ describe("address group editor", () => {
     expect(screen.getByRole("group", { name: "Object 3" })).toBeInTheDocument();
   });
 
-  it("stops adding at the 64 member limit", async () => {
-    catalog.getAddressGroup.mockResolvedValue({ ...office, members: Array.from({ length: MEMBER_LIMIT }, (_, index) => member(index)) });
+  it("stops adding at the 64 member limit", async ({ onTestFinished }) => {
+    // The limit belongs to the editor, not to the 64 independent endpoint pickers.
+    const picker = vi.spyOn(endpointPicker, "default").mockImplementation(({ label }) => <span>{label}</span>);
+    onTestFinished(() => picker.mockRestore());
+    const members = Array.from({ length: MEMBER_LIMIT }, (_, index) => ({ ...office.members[0], object_id: `device-${index}` }));
+    catalog.getAddressGroup.mockResolvedValue({ ...office, members });
     mount("/inventory/dataflows/address-groups/ag-office/edit");
-    await screen.findByRole("heading", { level: 1, name: "Address group — Office" });
     expect(await screen.findByText("64 / 64")).toBeInTheDocument();
     const add = screen.getByRole("button", { name: "Add object" });
     expect(add).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Remove object: Object 64" }));
-    await waitFor(() => expect(screen.getByText("63 / 64")).toBeInTheDocument());
-    expect(screen.getByRole("button", { name: "Add object" })).toBeEnabled();
+    expect(screen.getByText("63 / 64")).toBeInTheDocument();
+    expect(add).toBeEnabled();
+    fireEvent.click(add);
+    expect(screen.getByText("64 / 64")).toBeInTheDocument();
+    expect(add).toBeDisabled();
   });
 
   it("omits address groups from member type choices", async () => {
@@ -115,10 +116,19 @@ describe("address group editor", () => {
     expect(catalog.updateAddressGroup).not.toHaveBeenCalled();
   });
 
-  it("blocks saving an incomplete member on create", () => {
+  it("focuses the missing name, then the incomplete member on the next submission", async () => {
     mount("/inventory/dataflows/address-groups/new");
+    const member = screen.getByRole("combobox", { name: "Object 1" });
+    await waitFor(() => expect(member).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
-    expect(screen.getAllByRole("alert").map(node => node.textContent).join(" ")).toContain("Select both a source and a destination.");
+    const name = screen.getByRole("textbox", { name: /^Name/ });
+    expect(name).toHaveFocus();
+    fireEvent.change(name, { target: { value: "Office" } });
+    expect(name).toBeValid();
+    expect(name).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    expect(member).toHaveFocus();
+    expect(member).toHaveAccessibleDescription("Select an object from the list.");
     expect(catalog.createAddressGroup).not.toHaveBeenCalled();
   });
 });

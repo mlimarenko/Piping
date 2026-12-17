@@ -9,18 +9,12 @@ import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import { cn } from "@/shared/lib/utils";
 import { Button } from "@/shared/ui-primitives/button";
-import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Input } from "@/shared/ui-primitives/input";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import { Label } from "@/shared/ui-primitives/label";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import EntitySelect from "@/shared/ui-shared/EntitySelect";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/shared/ui-primitives/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/shared/ui-primitives/dialog";
 import {
   listMonitoringPresets,
   monitoringQuickStart,

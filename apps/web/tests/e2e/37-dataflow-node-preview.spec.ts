@@ -1,210 +1,135 @@
-import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
 
-import { captureLayoutThemes, expect, test } from "./fixtures";
-
-/**
- * Read-only endpoint resolution from the selected topology node.
- *
- * The graph keeps its aggregate node and the flow drilldown; the explicit
- * preview action renders the existing resolver-backed member list. The spec
- * checks two different authorized selectors, the requested/applied address
- * mode, the absence of flow ports, a late response for a previous selector,
- * a denied response and an empty builtin endpoint.
- */
-
-const DATABASE = "db-primary-01";
-const RANGE = "198.51.100.0/24";
-const WEB_GROUP = "Web fleet";
-const INTERNET = "Internet / any IP";
-const DB_ID = "00000000-0000-4000-8001-000000000002";
-const RANGE_ID = "ip-range-demo-0000-0000-000000000001";
-
-async function selectNode(page: Page, label: string, identity: string) {
-  const search = page.getByRole("textbox", { name: "Find node…" });
-  await search.fill(label);
-  const result = page.getByRole("button", { name: `${label} · ${identity}`, exact: true });
-  await result.focus();
-  await page.keyboard.press("Enter");
-  const centre = page.getByRole("button", { name: `Highlight connections for ${label}` });
+test("selected object retains its connections and inspector returns focus", async ({ appPage: page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto("/inventory/dataflows?lang=en&view=topology");
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  await page.getByRole("textbox", { name: "Find object" }).fill("db-primary-01");
+  await page.getByRole("button", { name: /^db-primary-01 · / }).press("Enter");
+  const centre = diagram.getByRole("button", { name: "Highlight connections for db-primary-01" });
   await expect(centre).toHaveAttribute("aria-pressed", "true");
   await expect(centre).toBeFocused();
-  return centre;
-}
-
-async function openPreview(page: Page, label: string) {
-  const button = page.getByRole("button", { name: `Preview members of ${label}` });
-  await button.focus();
-  await page.keyboard.press("Enter");
-  const dialog = page.getByRole("dialog", { name: label });
-  await expect(dialog).toBeVisible();
-  return { button, dialog };
-}
-
-test("selected node opens the existing read-only resolution for two selectors", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP420_PROOF_DIR ?? testInfo.outputDir;
-
-  await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
-  await expect(topology).toBeVisible();
-  const centre = await selectNode(page, DATABASE, DB_ID);
-
-  // The flow drilldown keeps its transport intent; the preview must not claim it as a listener port.
-  await expect(topology.getByRole("button", { name: /^Inspect / }).first()).toContainText("5432");
-  await captureLayoutThemes(page, proof, "topology-preview-action-1440");
-
-  const { button, dialog } = await openPreview(page, DATABASE);
-  await expect(dialog.getByText("Device · db-primary-01")).toBeVisible();
-  await expect(dialog.getByText("Requested address mode")).toBeVisible();
-  await expect(dialog.getByText("Applied address mode")).toBeVisible();
-  const members = dialog.getByRole("list", { name: "db-primary-01 member hosts" });
-  await expect(members).toContainText("db-primary-01");
-  await expect(members).toContainText("192.0.2.21/32 · Default VRF");
-  await expect(dialog).not.toContainText("5432");
-  await expect(dialog.getByRole("button", { name: /Save|Edit|Disable|Delete/ })).toHaveCount(0);
-  await captureLayoutThemes(page, proof, "preview-device-1440");
-
-  await dialog.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(button).toBeFocused();
+  await diagram.getByRole("button", { name: "db-primary-01 → db-primary-01: 4 flows" }).click();
+  const opener = diagram.getByRole("button", { name: "Inspect Legacy replication 1" });
+  await expect(opener).toContainText("5432");
+  await opener.click();
+  const detail = page.getByRole("complementary", { name: "Legacy replication 1" });
+  await expect(detail).toBeVisible();
+  await expect(detail).toContainText("db-primary-01");
+  await detail.getByRole("button", { name: "Close" }).click();
+  await expect(detail).toHaveCount(0);
+  await expect(opener).toBeFocused();
   await expect(centre).toHaveAttribute("aria-pressed", "true");
-
-  // A second authorized selector with the summary-first resolution shape.
-  await selectNode(page, RANGE, RANGE_ID);
-  const rangePreview = await openPreview(page, RANGE);
-  await expect(rangePreview.dialog.getByText("IP range", { exact: true })).toBeVisible();
-  await expect(rangePreview.dialog.getByText("198.51.100.0/24 · Default VRF")).toBeVisible();
-  await expect(rangePreview.dialog.getByRole("list", { name: /member hosts/ })).toHaveCount(0);
-  await captureLayoutThemes(page, proof, "preview-range-1440");
-  await rangePreview.dialog.press("Escape");
-  await expect(rangePreview.dialog).toHaveCount(0);
-  await expect(rangePreview.button).toBeFocused();
 });
 
-test("late, denied and empty resolutions stay inside their own preview", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP420_PROOF_DIR ?? testInfo.outputDir;
-
-  // Client-lane simulation of the resolver's existing responses: a slow answer
-  // for one selector and a denial for another. No product authority is faked.
-  await page.addInitScript(({ dbId, rangeId }) => {
-    const native = window.fetch.bind(window);
-    window.fetch = async (input, init) => {
-      const request = input instanceof Request ? input.clone() : new Request(input, init);
-      if (new URL(request.url).pathname.endsWith("/inventory/dataflows/endpoint-resolution")) {
-        const body = await request.clone().json().catch(() => ({})) as { object_id?: string };
-        if (body.object_id === rangeId) return Response.json({ detail: "forbidden" }, { status: 403 });
-        if (body.object_id === dbId) await new Promise(resolve => setTimeout(resolve, 900));
-      }
-      return native(input, init);
-    };
-  }, { dbId: DB_ID, rangeId: RANGE_ID });
-
+test("aggregate and wildcard endpoints retain their resolved information without false links", async ({ appPage: page }) => {
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
-  await expect(topology).toBeVisible();
-
-  await selectNode(page, DATABASE, DB_ID);
-  const slow = await openPreview(page, DATABASE);
-  await expect(slow.dialog.getByText("Resolving inventory members and addresses…")).toBeVisible();
-  await slow.dialog.getByRole("button", { name: "Close" }).click();
-  await expect(slow.dialog).toHaveCount(0);
-
-  await selectNode(page, WEB_GROUP, "addrgroup-web-0000-0000-000000000001");
-  const group = await openPreview(page, WEB_GROUP);
-  await expect(group.dialog.getByRole("list", { name: "Web fleet member hosts" })).toContainText("web-prod-01");
-  await page.waitForResponse(response => response.url().endsWith("/endpoint-resolution") && response.status() === 200);
-  await expect(group.dialog).not.toContainText("db-primary-01");
-  await expect(group.dialog.getByRole("list", { name: "Web fleet member hosts" })).toContainText("web-prod-01");
-  await group.dialog.getByRole("button", { name: "Close" }).click();
-  await expect(group.dialog).toHaveCount(0);
-
-  await selectNode(page, RANGE, RANGE_ID);
-  const denied = await openPreview(page, RANGE);
-  await expect(denied.dialog.getByRole("alert")).toContainText("Could not resolve this endpoint");
-  await expect(denied.dialog.getByRole("button", { name: "Retry" })).toBeVisible();
-  await expect(denied.dialog.getByRole("list", { name: /member hosts/ })).toHaveCount(0);
-  await captureLayoutThemes(page, proof, "preview-denied-1440");
-  await denied.dialog.getByRole("button", { name: "Close" }).click();
-  await expect(denied.dialog).toHaveCount(0);
-
-  await selectNode(page, INTERNET, "internet");
-  const empty = await openPreview(page, INTERNET);
-  await expect(empty.dialog.getByText("IP wildcard, not an inventory group. No concrete member hosts.")).toBeVisible();
-  await captureLayoutThemes(page, proof, "preview-internet-1440");
-  await empty.dialog.getByRole("button", { name: "Close" }).click();
-  await expect(empty.dialog).toHaveCount(0);
-  await expect(empty.button).toBeFocused();
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  const find = page.getByRole("textbox", { name: "Find object" });
+  await find.fill("Web fleet");
+  await page.getByRole("button", { name: /^Web fleet · / }).press("Enter");
+  await diagram.getByRole("button", { name: "Inspect Web fleet ingress 1" }).click();
+  const group = page.getByRole("complementary", { name: "Web fleet ingress 1" });
+  const destinations = group.getByRole("region", { name: "Destinations" });
+  await destinations.getByLabel("Addresses and members of Web fleet").press("Enter");
+  await expect(destinations).toContainText("web-prod-01");
+  await expect(destinations).toContainText("app-node-02");
+  await expect(destinations.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
+  const memberName = destinations.getByRole("list", { name: "Web fleet member hosts" }).getByText("web-prod-01", { exact: true });
+  await expect(memberName).not.toHaveAttribute("tabindex");
+  await memberName.hover();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await destinations.getByRole("list", { name: "Web fleet member hosts" }).focus();
+  await page.keyboard.press("Tab");
+  await expect(destinations.getByText("ID", { exact: true })).toBeFocused();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await destinations.getByText("ID", { exact: true }).press("Enter");
+  await expect(destinations).toContainText("00000000-0000-4000-8001-000000000001");
+  await group.getByRole("button", { name: "Close" }).click();
+  await find.fill("Internet");
+  await page.getByRole("button", { name: /^Internet \/ any IP · / }).press("Enter");
+  await diagram.getByRole("button", { name: "Inspect Package downloads 1" }).click();
+  const wildcard = page.getByRole("complementary", { name: "Package downloads 1" }).getByRole("region", { name: "Destinations" });
+  await wildcard.getByLabel("Addresses and members of Internet / any IP").press("Enter");
+  await expect(wildcard).toContainText("IP wildcard, not an inventory group. No concrete member hosts.");
+  await expect(wildcard.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
 });
 
-test("a reopened same-scope preview rechecks and masks the retained rows", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 1440, height: 900 });
-  const proof = process.env.PIP420_PROOF_DIR ?? testInfo.outputDir;
-
-  // The first explicit open resolves normally; the second is a current denial.
-  // Client-lane simulation only: the server remains the authority.
-  await page.addInitScript(({ dbId }) => {
+test("a late answer for the previous node cannot replace the current endpoint", async ({ appPage: page }) => {
+  await page.addInitScript(dbId => {
     const native = window.fetch.bind(window);
-    let dbCalls = 0;
     window.fetch = async (input, init) => {
       const request = input instanceof Request ? input.clone() : new Request(input, init);
       if (new URL(request.url).pathname.endsWith("/inventory/dataflows/endpoint-resolution")) {
         const body = await request.clone().json().catch(() => ({})) as { object_id?: string };
         if (body.object_id === dbId) {
-          dbCalls += 1;
-          if (dbCalls > 1) {
-            await new Promise(resolve => setTimeout(resolve, 800));
-            return Response.json({ detail: "not found" }, { status: 404 });
-          }
+          const response = await native(input, init);
+          document.documentElement.dataset.delayedResolution = "waiting";
+          await new Promise<void>(resolve => document.addEventListener("release-resolution", () => resolve(), { once: true }));
+          document.documentElement.dataset.delayedResolution = "released";
+          return response;
         }
       }
       return native(input, init);
     };
-  }, { dbId: DB_ID });
-
+  }, "00000000-0000-4000-8001-000000000002");
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  await expect(page.getByRole("region", { name: "Topology", exact: true })).toBeVisible();
-  await selectNode(page, DATABASE, DB_ID);
-
-  const first = await openPreview(page, DATABASE);
-  await expect(first.dialog.getByRole("list", { name: "db-primary-01 member hosts" })).toContainText("192.0.2.21/32");
-  await first.dialog.press("Escape");
-  await expect(first.dialog).toHaveCount(0);
-
-  const { button, dialog } = await openPreview(page, DATABASE);
-  // The retained 30-second result is not presented as this open's authorization.
-  await expect(dialog.getByText("Resolving inventory members and addresses…")).toBeVisible();
-  await expect(dialog.getByRole("list", { name: "db-primary-01 member hosts" })).toHaveCount(0);
-  await expect(dialog.getByText("192.0.2.21/32 · Default VRF")).toHaveCount(0);
-  await expect(dialog.getByRole("alert")).toContainText("Could not resolve this endpoint");
-  await expect(dialog.getByRole("list", { name: "db-primary-01 member hosts" })).toHaveCount(0);
-  await captureLayoutThemes(page, proof, "preview-reopen-denied-1440");
-
-  await dialog.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(button).toBeFocused();
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  const find = page.getByRole("textbox", { name: "Find object" });
+  await find.fill("db-primary-01");
+  await page.getByRole("button", { name: /^db-primary-01 · / }).press("Enter");
+  await diagram.getByRole("button", { name: "Inspect Legacy replication 1" }).click();
+  const old = page.getByRole("complementary", { name: "Legacy replication 1" });
+  await old.getByRole("region", { name: "Sources" }).getByLabel("Addresses and members of db-primary-01").press("Enter");
+  await expect(page.locator("html")).toHaveAttribute("data-delayed-resolution", "waiting");
+  await old.getByRole("button", { name: "Close" }).click();
+  await find.fill("Web fleet");
+  await page.getByRole("button", { name: /^Web fleet · / }).press("Enter");
+  await diagram.getByRole("button", { name: "Inspect Web fleet ingress 1" }).click();
+  const current = page.getByRole("complementary", { name: "Web fleet ingress 1" }).getByRole("region", { name: "Destinations" });
+  await current.getByLabel("Addresses and members of Web fleet").press("Enter");
+  await expect(current).toContainText("web-prod-01");
+  await page.evaluate(() => document.dispatchEvent(new Event("release-resolution")));
+  await expect(page.locator("html")).toHaveAttribute("data-delayed-resolution", "released");
+  await expect(current).toContainText("web-prod-01");
+  await expect(current).not.toContainText("192.0.2.21/32");
+  await expect(current.getByRole("link", { name: /Open the inventory record/ })).toHaveCount(0);
 });
 
-test("narrow 390 keeps the preview readable and returns keyboard focus", async ({ appPage: page }, testInfo) => {
-  await page.setViewportSize({ width: 390, height: 760 });
-  const proof = process.env.PIP420_PROOF_DIR ?? testInfo.outputDir;
-
+test("a reopened resolution hides cached rows until the current denial", async ({ appPage: page }) => {
+  await page.addInitScript(dbId => {
+    const native = window.fetch.bind(window);
+    let calls = 0;
+    window.fetch = async (input, init) => {
+      const request = input instanceof Request ? input.clone() : new Request(input, init);
+      if (new URL(request.url).pathname.endsWith("/inventory/dataflows/endpoint-resolution")) {
+        const body = await request.clone().json().catch(() => ({})) as { object_id?: string };
+        if (body.object_id === dbId && ++calls > 1) {
+          document.documentElement.dataset.repeatResolution = "waiting";
+          await new Promise<void>(resolve => document.addEventListener("deny-resolution", () => resolve(), { once: true }));
+          return Response.json({ detail: "forbidden" }, { status: 403 });
+        }
+      }
+      return native(input, init);
+    };
+  }, "00000000-0000-4000-8001-000000000002");
   await page.goto("/inventory/dataflows?lang=en&view=topology");
-  const topology = page.getByRole("region", { name: "Topology", exact: true });
-  await expect(topology).toBeVisible();
-  const centre = await selectNode(page, DATABASE, DB_ID);
-  await expect(topology.getByRole("button", { name: /^Preview members of / })).toBeVisible();
-  await captureLayoutThemes(page, proof, "topology-preview-action-390");
-
-  const { button, dialog } = await openPreview(page, DATABASE);
-  await expect(dialog.getByText("Device · db-primary-01")).toBeVisible();
-  await expect(dialog.getByRole("list", { name: "db-primary-01 member hosts" })).toContainText("192.0.2.21/32");
-  const overflow = await dialog.evaluate(element => element.scrollWidth - element.clientWidth);
-  expect(overflow).toBeLessThanOrEqual(1);
-  await captureLayoutThemes(page, proof, "preview-narrow-390");
-
-  await dialog.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  await expect(button).toBeFocused();
-  await expect(centre).toHaveAttribute("aria-pressed", "true");
+  await page.getByRole("textbox", { name: "Find object" }).fill("db-primary-01");
+  await page.getByRole("button", { name: /^db-primary-01 · / }).press("Enter");
+  const diagram = page.getByRole("region", { name: "Flow diagram", exact: true });
+  await diagram.getByRole("button", { name: "Inspect Legacy replication 1" }).click();
+  const source = page.getByRole("complementary", { name: "Legacy replication 1" }).getByRole("region", { name: "Sources" });
+  const disclosure = source.getByLabel("Addresses and members of db-primary-01");
+  await disclosure.press("Enter");
+  await expect(source).toContainText("192.0.2.21/32");
+  await disclosure.press("Enter");
+  await expect(source.getByRole("list", { name: "db-primary-01 member hosts" })).toHaveCount(0);
+  await disclosure.press("Enter");
+  await expect(page.locator("html")).toHaveAttribute("data-repeat-resolution", "waiting");
+  await expect(source).toContainText("Resolving inventory members and addresses…");
+  await expect(source).not.toContainText("192.0.2.21/32");
+  await page.evaluate(() => document.dispatchEvent(new Event("deny-resolution")));
+  await expect(source.getByRole("alert")).toContainText("Could not resolve this endpoint");
+  await expect(source.getByRole("button", { name: "Retry" })).toBeVisible();
+  await expect(source).not.toContainText("192.0.2.21/32");
 });

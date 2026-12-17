@@ -8,7 +8,7 @@ import { automationDocUrl, type AutomationDocHash } from "@/shared/lib/automatio
 import PlaybookLaunchDialog from "./PlaybookLaunchDialog";
 import type { components } from "@/shared/api/schema.gen";
 import type { AutomationSecret } from "@/features/automation-secrets/api";
-import type { PlaybookTargetPreviewItem, PlaybookTargetSetPreview } from "./api";
+import type { PlaybookTargetPreviewItem, PlaybookTargetSetPreview, ManagedLaunchPreview } from "./api";
 import type { LaunchResource } from "./launchReadiness";
 
 const job: components["schemas"]["JobTemplate"] = { id: "job-1", enabled: true, name: "Deploy", project_id: "project-1", playbook_paths: ["site.yml"], workdir: ".", execution_environment_id: "env", inventory: { kind: "managed", target_set_id: "set" }, revision: { kind: "current" }, options: { argv: [], env: {}, extra_vars: {}, secret_refs: {}, timeout_seconds: 60 } };
@@ -44,6 +44,43 @@ function renderDialog(over: Partial<Props> = {}) {
 const launchButton = () => screen.getByRole("button", { name: /^launch$/i });
 
 describe("job launch", () => {
+  it("distinguishes the bundled executor from the Ansible environment", () => {
+    const nativeJob = { ...job, inventory: { kind: "native" as const, sources: ["inventory.ini"] } };
+    const view = renderDialog({ jobTemplates: [nativeJob], environmentName: "Packaged Ansible" });
+    expect(screen.getByText("Runner")).toBeVisible();
+    expect(screen.getByText("Packaged Ansible")).toBeVisible();
+    expect(screen.getByText("Bundled runner")).toBeVisible();
+    view.unmount();
+    renderDialog();
+    expect(screen.getByText("Bundled runner")).toBeVisible();
+  });
+
+  it("does not offer an editor when the saved job accepts no parameters", () => {
+    renderDialog();
+    expect(screen.queryByRole("button", { name: "Parameters" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Parameters" })).not.toBeInTheDocument();
+    expect(launchButton()).toBeEnabled();
+  });
+
+  it("names the managed runner and keeps the raw revision out of the review", () => {
+    const review: ManagedLaunchPreview = {
+      revision_id: "abc123", execution_environment_id: "env", image_digest: "sha256:image",
+      launch_digest: "digest", playbook_paths: ["site.yml"], targets: [],
+      tree_sha256: "tree", outbound_recipient: { runner_id: "runner-id", site_id: "site-id", generation: 1 },
+    };
+    renderDialog({ managed: {
+      fields: null, ready: true, environmentName: "Packaged Ansible", runnerName: "Runner one · Workshop",
+      targets: [{ id: "host-1", name: "Alpha", subtitle: "", sourceKind: "device", sourceId: "device-1" }],
+      review, onReview: vi.fn(), onEdit: vi.fn(), onRun: vi.fn(),
+    } });
+    expect(screen.getByText("Runner")).toBeVisible();
+    expect(screen.getByText("Runner one · Workshop")).toBeVisible();
+    expect(screen.getByText("Packaged Ansible")).toBeVisible();
+    expect(screen.getByText("site.yml")).toBeVisible();
+    expect(screen.queryByText("abc123")).not.toBeInTheDocument();
+    expect(screen.queryByText("sha256:image")).not.toBeInTheDocument();
+    expect(screen.queryByText(/also pins the saved job parameters/i)).not.toBeInTheDocument();
+  });
   it.each([
     ["jobs-and-runs", "results", "результат"],
     ["jobs-and-runs", "execution-environments", "среды-выполнения"],
@@ -90,13 +127,40 @@ describe("job launch", () => {
     expect(confirm).toHaveBeenCalledWith({ jobTemplateId: job.id, extraVars: { required_name: "quick" } });
   });
 
-  it("does not launch stale valid values while a raw override is invalid", () => {
-    renderDialog({ jobTemplates: [parameterizedJob] });
+  it("does not launch stale values or drop incomplete YAML without confirmation", () => {
+    const close = vi.fn();
+    const confirm = vi.fn();
+    renderDialog({ jobTemplates: [parameterizedJob], onOpenChange: close, onConfirm: confirm });
     fireEvent.click(screen.getByRole("button", { name: "YAML" }));
     fireEvent.change(screen.getByRole("textbox", { name: "Parameters YAML" }), { target: { value: 'required_name: valid' } });
     expect(launchButton()).toBeEnabled();
     fireEvent.change(screen.getByRole("textbox", { name: "Parameters YAML" }), { target: { value: 'required_name: [' } });
     expect(launchButton()).toBeDisabled();
+    expect(screen.getByRole("combobox", { name: /Job/ })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(close).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Continue editing" }));
+    expect(screen.getByRole("textbox", { name: "Parameters YAML" })).toHaveValue("required_name: [");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
+    expect(close).toHaveBeenCalledWith(false);
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("keeps managed overrides when a reference reload fails and later recovers", () => {
+    const renderForm = (available: boolean) => <MemoryRouter><PlaybookLaunchDialog
+      open intent={available ? { jobTemplateId: job.id } : null}
+       onOpenChange={vi.fn()} canLaunch={available}
+      jobTemplates={available ? [parameterizedJob] : []} projects={[project]}
+      referenceError={available ? undefined : "Could not reload the saved job"}
+       managed={{ fields: null, ready: false, targets: [], onReview: vi.fn(), onEdit: vi.fn(), onRun: vi.fn() }}
+    /></MemoryRouter>;
+    const view = render(renderForm(true));
+    fireEvent.change(screen.getByLabelText(/^Required name/), { target: { value: "kept" } });
+    view.rerender(renderForm(false));
+    expect(screen.queryByLabelText(/^Required name/)).not.toBeInTheDocument();
+    view.rerender(renderForm(true));
+    expect(screen.getByLabelText(/^Required name/)).toHaveValue("kept");
   });
 
   it("resets draft and invalid raw input when reopened with the same template", () => {
@@ -177,7 +241,8 @@ describe("job launch", () => {
     const confirm = vi.fn();
     renderDialog({ onConfirm: confirm });
     expect(screen.getByText("Operations")).toBeInTheDocument();
-    expect(screen.getByText("abc123")).toBeInTheDocument();
+    expect(screen.getByText("Current revision")).toBeInTheDocument();
+    expect(screen.queryByText("abc123")).not.toBeInTheDocument();
     expect(screen.getByText(/saved job configuration/i)).toBeInTheDocument();
     expect(screen.getByText("Edge routers")).toBeInTheDocument();
     expect(screen.getByText("Dynamic selector")).toBeInTheDocument();
@@ -266,7 +331,7 @@ describe("job launch", () => {
     const props = { open: true, intent: { jobTemplateId: job.id }, onOpenChange: vi.fn(), onConfirm: confirm, jobTemplates: [job], projects: [project], onSelectedJobTemplateIdChange: vi.fn(), canLaunch: true, secrets: readySecrets() };
     const hosts = [{ id: "host-1", name: "Alpha", sourceKind: "device" as const, sourceId: "device-1" }, { id: "host-2", name: "Beta", sourceKind: "virtual_machine" as const, sourceId: "vm-1" }];
     const { rerender } = render(<MemoryRouter><PlaybookLaunchDialog {...props} fixedTargets={hosts} /></MemoryRouter>);
-    expect(screen.getByText(/must belong to the job's saved managed inventory/i)).toBeInTheDocument();
+    expect(screen.getByText("Hosts must belong to the job's target set.")).toBeInTheDocument();
     expect(screen.getByText("Selected hosts: 2")).toBeInTheDocument();
     expect(screen.getByText("Alpha")).toBeInTheDocument();
     expect(screen.getByText("Beta")).toBeInTheDocument();
@@ -282,14 +347,16 @@ describe("job launch", () => {
   it("rejects fixed host selection for native inventory", () => {
     const confirm = vi.fn();
     renderDialog({ jobTemplates: [{ ...job, inventory: { kind: "native", sources: [] } }], onConfirm: confirm, fixedTargets: [{ id: "host-1", name: "Alpha", sourceKind: "device", sourceId: "device-1" }] });
-    expect(screen.getByText(/native inventory does not support host selection/i)).toBeInTheDocument();
+    expect(screen.getByText(/you cannot select individual hosts/i)).toBeInTheDocument();
     expect(launchButton()).toBeDisabled();
     expect(confirm).not.toHaveBeenCalled();
   });
 
   it("shows the native inventory instead of a resolved host list", () => {
-    renderDialog({ jobTemplates: [{ ...job, inventory: { kind: "native", sources: [] } }], preview: undefined });
-    expect(screen.getByText(/runs against its native inventory/i)).toBeInTheDocument();
+    renderDialog({ jobTemplates: [{ ...job, inventory: { kind: "native", sources: ["inventory.ini"] } }], preview: undefined });
+    expect(screen.getByText("The project inventory determines the hosts.")).toBeInTheDocument();
+    expect(screen.getByText("Inventory files")).toBeInTheDocument();
+    expect(screen.getByText("inventory.ini")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /open full preview/i })).not.toBeInTheDocument();
     expect(launchButton()).toBeEnabled();
   });

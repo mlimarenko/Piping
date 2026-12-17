@@ -10,20 +10,20 @@ import EmptyState from "@/shared/ui-shared/EmptyState";
 import SurfaceCard from "@/shared/ui-shared/SurfaceCard";
 import RowActions from "@/shared/ui-shared/RowActions";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/shared/ui-primitives/dropdown-menu";
+import { Button } from "@/shared/ui-primitives/button";
+import { DialogFooter } from "@/shared/ui-primitives/dialog";
+import { Input } from "@/shared/ui-primitives/input";
+import { Textarea } from "@/shared/ui-primitives/textarea";
 import FormSection from "@/shared/ui-shared/FormSection";
 import PermissionPicker from "@/shared/ui-shared/PermissionPicker";
 import RemovableChip from "@/shared/ui-shared/RemovableChip";
 import SearchInput from "@/shared/ui-shared/SearchInput";
 import { TogglePillGroup } from "@/shared/ui-shared/TogglePill";
-import { Button } from "@/shared/ui-primitives/button";
-import { Input } from "@/shared/ui-primitives/input";
-import { Label } from "@/shared/ui-primitives/label";
 import FormField from "@/shared/ui-shared/FormField";
 import FormSelect from "@/shared/ui-shared/FormSelect";
-import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Switch } from "@/shared/ui-primitives/switch";
+import { Switch, SwitchRow } from "@/shared/ui-primitives/switch";
 import EntityEditorHost from "@/shared/ui-shared/EntityEditorHost";
-import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogHeader, AlertDialogTitle } from "@/shared/ui-primitives/alert-dialog";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import {
   Plus, Pencil, Trash2, FileCheck, ShieldCheck, ShieldX,
@@ -103,13 +103,8 @@ const actionLabel = (t: TFunction, action: string) =>
  *  Inventory, …) so the picker headers localize instead of showing English. */
 const actionGroupLabel = (t: TFunction, group: string) =>
   String(t(`accessControl.policies.actionGroups.${group.toLowerCase()}`, { defaultValue: group }));
-/** Hover tooltip for an action option: "<human label> — <what granting it does>".
- *  Falls back to the raw SCREAMING action token if either string is missing. */
-const actionTooltip = (t: TFunction, action: string) => {
-  const label = actionLabel(t, action);
-  const desc = String(t(`accessControl.policies.actionDescriptions.${action.toLowerCase()}`, { defaultValue: "" }));
-  return desc ? `${label} — ${desc}` : label;
-};
+const actionDescription = (t: TFunction, action: string) =>
+  t(`accessControl.policies.actionDescriptions.${action.toLowerCase()}`, { defaultValue: "" });
 /** Purpose-first description of a resource type (empty string when unknown). */
 const resourceDescription = (t: TFunction, resourceType: string) =>
   String(t(`accessControl.policies.resourceDescriptions.${resourceType}`, { defaultValue: "" }));
@@ -397,7 +392,7 @@ function PolicyRowActions({ policy, canUpdate, canDelete, openEdit, requestDelet
   } }}>
     {canUpdate && <DropdownMenuItem onSelect={() => { editAfterClose.current = true; }}><Pencil />{t("edit")}</DropdownMenuItem>}
     {canUpdate && canDelete && <DropdownMenuSeparator />}
-    {canDelete && <DropdownMenuItem variant="destructive" onSelect={() => { trigger.current?.focus(); requestDelete(policy, trigger.current); }}><Trash2 />{t("delete")}</DropdownMenuItem>}
+    {canDelete && <DropdownMenuItem data-variant="destructive" onSelect={() => { trigger.current?.focus(); requestDelete(policy, trigger.current); }}><Trash2 />{t("delete")}</DropdownMenuItem>}
   </RowActions>;
 }
 
@@ -435,7 +430,7 @@ const buildPolicyColumns = ({
   { key: "subjects", label: t("accessControl.grants.subject"), ...controls.columnMeta("subjects"), render: (r: Policy) => (
     <div className="flex flex-wrap gap-1 max-w-[200px]">
       {r.subjects.slice(0, 3).map(s => (
-        <span key={s.value} className="inline-flex items-center gap-1 surface-chip px-1.5 py-0.5 rounded text-xs">
+        <span key={s.value} className="inline-flex min-w-0 items-center gap-1 surface-chip px-1.5 py-0.5 rounded text-xs">
           <EntityRef {...labels.policySubject(s)} icon={subjectIcon(s.kind)} />
         </span>
       ))}
@@ -866,10 +861,11 @@ const AccessPolicies = () => {
     return actionCatalog
       .map(g => ({
         ...g,
-        actions: query ? g.actions.filter(a => a.toLowerCase().includes(query)) : g.actions,
+        actions: query ? g.actions.filter(a =>
+          a.toLowerCase().includes(query) || actionLabel(t, a).toLowerCase().includes(query)) : g.actions,
       }))
       .filter(g => g.actions.length > 0);
-  }, [actionSearch]);
+  }, [actionSearch, t]);
 
   const toggleAction = (action: string) => {
     setSelectedActions(prev => prev.includes(action) ? prev.filter(a => a !== action) : [...prev, action]);
@@ -883,9 +879,7 @@ const AccessPolicies = () => {
     !selectedActionSet.has(action);
   /** Values a bulk toggle may add: an unsupported action is never added for the
    *  author, but one they already chose stays selected for removal. */
-  const toggleActionGroup = (groupActions: string[]) => {
-    const selectable = groupActions.filter((action) => !typedActionBlocked(action));
-    const allSelected = selectable.length > 0 && selectable.every(a => selectedActions.includes(a));
+  const toggleActionGroup = (selectable: string[], allSelected: boolean) => {
     if (allSelected) {
       setSelectedActions(prev => prev.filter(a => !selectable.includes(a)));
     } else {
@@ -1016,6 +1010,8 @@ const AccessPolicies = () => {
     </>
   );
 
+  const policiesFiltered = Boolean(search) || Object.keys(controls.columnFilters).length > 0;
+
   const body = (
     <DataTable
       tableId="access.policies"
@@ -1026,7 +1022,7 @@ const AccessPolicies = () => {
       loading={policiesQuery.isPending}
       error={policiesQuery.error}
       onRetry={() => policiesQuery.refetch()}
-      emptyState={<EmptyState icon={FileCheck} title={t("accessControl.policies.noPolicies")} description={t("accessControl.policies.noPoliciesDescription")} actionLabel={canCreate ? t("accessControl.policies.createPolicy") : undefined} onAction={canCreate ? openCreate : undefined} />}
+      emptyState={<EmptyState icon={FileCheck} title={policiesFiltered ? t("noResults") : t("accessControl.policies.noPolicies")} description={policiesFiltered ? t("noResultsDescription") : t("accessControl.policies.noPoliciesDescription")} />}
       pagination={{ page, pageSize, total, onPageChange: handlePageChange, onPageSizeChange: handlePageSizeChange }}
       sortState={controls.sortState}
       onSortChange={controls.onSortChange}
@@ -1066,7 +1062,7 @@ const AccessPolicies = () => {
       >
         <div className="flex flex-col gap-4">
           {/* ─ Basics ─ */}
-          <FormSection title={t("accessControl.policies.builderBasics")} description={t("accessControl.policies.policyDescription")}>
+          <FormSection title={t("accessControl.policies.builderBasics")}>
             <div className="space-y-3">
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
                 <FormField label={t("name")} htmlFor="policy-name" required error={nameError || undefined}>
@@ -1094,35 +1090,26 @@ const AccessPolicies = () => {
                   </div>
                 </div>
               </div>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,1fr)_auto]">
-                <FormField label={t("description")} htmlFor="policy-description">
-                  <Textarea id="policy-description" value={description} onChange={e => setDescription(e.target.value)} placeholder={t("configContexts.describe")} maxLength={500} />
-                </FormField>
-                <div className="space-y-1">
-                  <span className="text-sm">{t("status")}</span>
-                  <div className="flex items-center gap-2 h-9 px-3 rounded-md surface-inset">
-                    <Switch checked={enabled} onCheckedChange={setEnabled} id="pol-enabled" className="scale-90" />
-                    <Label htmlFor="pol-enabled" className="text-sm">{enabled ? t("connectionSettings.active") : t("disabled")}</Label>
-                  </div>
-                </div>
-              </div>
+              <FormField label={t("description")} htmlFor="policy-description">
+                <Textarea id="policy-description" value={description} onChange={e => setDescription(e.target.value)} maxLength={500} />
+              </FormField>
+              <SwitchRow label={t("enabled")} checked={enabled} onCheckedChange={setEnabled} />
             </div>
           </FormSection>
 
           {/* ─ Actions ─ */}
-          <FormSection required title={t("accessControl.policies.builderActions")} description={t("accessControl.policies.rules")}>
+          <FormSection required title={t("accessControl.policies.builderActions")}>
             <PermissionPicker
               groups={filteredActionGroups.map(g => ({
                 key: g.group,
                 title: actionGroupLabel(t, g.group),
-                subtitle: `${g.actions.filter(a => selectedActionSet.has(a)).length}/${g.actions.length} · ${t("accessControl.policies.actionGroupHint", { count: g.actions.length })}`,
                 items: g.actions.map(action => {
                   const blocked = typedActionBlocked(action);
                   return {
                     value: action,
                     label: actionLabel(t, action),
                     hint: action.toLowerCase(),
-                    description: actionTooltip(t, action),
+                    description: actionDescription(t, action),
                     disabled: blocked,
                     disabledReason: blocked
                       ? t("accessControl.policies.typedInventory.actionDisabled", {
@@ -1137,50 +1124,45 @@ const AccessPolicies = () => {
               onToggleValue={toggleAction}
               countLabel={t("accessControl.policies.actionsSelectedSummary", { count: selectedActions.length })}
               hasSelection={selectedActions.length > 0}
-              onClearAll={() => setSelectedActions([])}
+              onClearAll={allActionsSelected ? undefined : () => setSelectedActions([])}
               clearAllLabel={t("accessControl.policies.clearAllActions")}
               toolbarActions={
                 <Button type="button" variant="outline" size="sm" onClick={toggleAllCatalogActions}>
                   {allActionsSelected ? t("accessControl.policies.clearAllActions") : t("selectAll")}
                 </Button>
               }
+              searchId="policy-action-search"
               searchValue={actionSearch}
               onSearchChange={setActionSearch}
               searchPlaceholder={t("accessControl.policies.searchActions")}
               emptyLabel={t("noResults")}
-              renderGroupActions={(group, state) => {
+              renderGroupActions={group => {
                 const values = group.items
                   .map(item => item.value)
                   .filter(action => !typedActionBlocked(action));
+                const allSelected = values.length > 0 && values.every(value => selectedActionSet.has(value));
+                const toggle = t(allSelected ? "accessControl.policies.clearSection" : "accessControl.policies.selectSection");
+                const only = t("accessControl.policies.onlySection");
                 return (
                   <>
-                    <button
-                      type="button"
-                      onClick={() => toggleActionGroup(values)}
-                      disabled={values.length === 0}
-                      className={cn(
-                        "rounded border px-1.5 py-0.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                        state.allSelected ? "border-primary/60 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:border-primary/40 hover:text-foreground",
-                      )}
-                    >
-                      {state.allSelected ? t("accessControl.policies.clearSection") : t("accessControl.policies.selectSection")}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => selectOnlyActionGroup(values)}
-                      disabled={values.length === 0}
-                      className="rounded border border-border px-1.5 py-0.5 text-xs font-medium text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                      {t("accessControl.policies.onlySection")}
-                    </button>
+                    <Button type="button" size="sm" variant="outline" aria-label={`${toggle}: ${group.title}`}
+                      onClick={() => toggleActionGroup(values, allSelected)} disabled={!values.length}>
+                      {toggle}
+                    </Button>
+                    <Button type="button" size="sm" variant="ghost" aria-label={`${only}: ${group.title}`}
+                      onClick={() => selectOnlyActionGroup(values)} disabled={!values.length}>
+                      {only}
+                    </Button>
                   </>
                 );
               }}
             />
             {selectedActions.length > 0 && (
-              <div className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
+              <div data-chip-list="policy-action-search" className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
                 {selectedActions.map(a => (
-                  <RemovableChip key={a} label={actionLabel(t, a)} title={actionTooltip(t, a)} onRemove={() => toggleAction(a)} removeLabel={t("delete")} />
+                  <RemovableChip key={a} label={actionLabel(t, a)} title={actionDescription(t, a)}
+                    labelClassName="max-w-none whitespace-normal [overflow-wrap:anywhere]"
+                    onRemove={() => toggleAction(a)} removeLabel={`${t("delete")}: ${actionLabel(t, a)}`} />
                 ))}
               </div>
             )}
@@ -1216,7 +1198,6 @@ const AccessPolicies = () => {
                   value={subjectPick}
                   onValueChange={setSubjectPick}
                   placeholder={t("accessControl.grants.selectSubject")}
-                  triggerClassName="h-9 text-sm"
                 />
               </FormField>
               <Button size="sm" className="shrink-0 gap-1" onClick={addSubject} disabled={!subjectPick}>
@@ -1224,7 +1205,7 @@ const AccessPolicies = () => {
               </Button>
             </div>
             {selectedSubjects.length > 0 ? (
-              <div className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
+              <div data-chip-list="policy-subject" className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
                 {selectedSubjects.map(s => {
                   const Icon = subjectIcon(s.kind);
                   const resolved = labels.policySubject(s);
@@ -1236,7 +1217,7 @@ const AccessPolicies = () => {
                       title={resolved.name ?? s.label ?? s.id}
                       sublabel={s.kind}
                       onRemove={() => setSelectedSubjects(prev => prev.filter(x => x.value !== s.value))}
-                      removeLabel={t("delete")}
+                      removeLabel={`${t("delete")}: ${resolved.name ?? s.label ?? s.id}`}
                     />
                   );
                 })}
@@ -1272,6 +1253,7 @@ const AccessPolicies = () => {
               </p>
             )}
             <SearchInput
+              id="policy-scope-search"
               value={scopeSearch}
               onValueChange={setScopeSearch}
               placeholder={t("search")}
@@ -1310,7 +1292,7 @@ const AccessPolicies = () => {
               </div>
             </div>
             {selectedScopes.length > 0 || hierarchyChips.length > 0 ? (
-              <div className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
+              <div data-chip-list="policy-scope-search" className="mt-2 flex flex-wrap gap-1 border-t border-border pt-2">
                 {selectedScopes.map(s => {
                   const Icon = scopeIcon(s.type);
                   return (
@@ -1321,7 +1303,7 @@ const AccessPolicies = () => {
                       title={renderScopeValue(s.type, s.value)}
                       sublabel={scopeTypeLabel(t, s.type)}
                       onRemove={() => setSelectedScopes(prev => prev.filter(x => x.id !== s.id))}
-                      removeLabel={t("delete")}
+                      removeLabel={`${t("delete")}: ${renderScopeValue(s.type, s.value)}`}
                     />
                   );
                 })}
@@ -1336,7 +1318,7 @@ const AccessPolicies = () => {
                       title={constraintValueLabel(row.key, row.value)}
                       sublabel={constraintKeyLabel(t, row.key)}
                       onRemove={() => removeAttributeRow(row.id)}
-                      removeLabel={t("delete")}
+                      removeLabel={`${t("delete")}: ${constraintValueLabel(row.key, row.value)}`}
                     />
                   );
                 })}
@@ -1414,10 +1396,10 @@ const AccessPolicies = () => {
               />
             </AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter>
+          <DialogFooter>
             <AlertDialogCancel>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">{t("delete")}</AlertDialogAction>
-          </AlertDialogFooter>
+          </DialogFooter>
         </AlertDialogContent>
       </AlertDialog>
     </>
@@ -1555,7 +1537,6 @@ const AttributeConditionsSection = ({
                 value={row.key}
                 onValueChange={(value) => onKeyChange(row.id, value)}
                 options={keyOptions.map((k) => ({ value: k, label: constraintKeyLabel(t, k) }))}
-                triggerClassName="h-9 text-sm"
               />
             <FormField label={t("accessControl.policies.constraintValue")} htmlFor={`policy-condition-${row.id}`} className="min-w-[160px] flex-1">
               {valueKind === "entity" && (
@@ -1565,7 +1546,6 @@ const AttributeConditionsSection = ({
                   value={row.value}
                   onValueChange={(value) => onValueChange(row.id, value)}
                   placeholder={t("accessControl.policies.selectValue")}
-                  triggerClassName="h-9 text-sm"
                 />
               )}
               {valueKind === "protocol" && (
@@ -1576,7 +1556,6 @@ const AttributeConditionsSection = ({
                   placeholder={t("accessControl.policies.selectValue")}
                   aria-label={t("accessControl.policies.constraintValue")}
                   options={PROTOCOL_VALUES.map((p) => ({ value: p, label: p.toUpperCase() }))}
-                  triggerClassName="h-9 text-sm"
                 />
               )}
               {valueKind === "text" && (

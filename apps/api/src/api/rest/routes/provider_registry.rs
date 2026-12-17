@@ -16,32 +16,33 @@ use crate::api::middleware::request_id::RequestId;
 use crate::api::permission_helpers::ensure_access;
 use crate::api::rest::envelope_extractors::Path;
 use crate::api::rest::request_context::build_request_context;
+use crate::api::rest::routes::sources::ensure_source_resource;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::api::sync_helpers::{
     build_registry_for_provider, invalidate_netbox_registry_cache_for_provider,
     local_inventory_catalog, refresh_netbox_registry_for_provider,
 };
 use crate::app::AppState;
-use crate::contexts::sync::domain::{
+use piping_inventory_domain::access_control::domain::{Action, ResourceType};
+use piping_inventory_domain::errors::AppError;
+use piping_sync::domain::{
     AccessGrant, CapabilityGrant, InventoryEntity, Provider, ProviderType, ScalarType,
     SourceCatalogue, SourceCoverage, SourceEntity, SourceFieldSchema, SourceOperation,
     SourceResourceSchema, SourceValueSchema, credential_grant_for, piping_policy_grant,
 };
-use crate::contexts::sync::infrastructure::providers::catalogue_from_registry;
-use crate::integrations::netbox::NetboxResourceRegistry;
-use piping_inventory_domain::access_control::domain::{Action, ResourceType};
-use piping_inventory_domain::errors::AppError;
+use piping_sync::infrastructure::netbox::NetboxResourceRegistry;
+use piping_sync::infrastructure::providers::{catalogue_from_registry, proxmox_source_catalogue};
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SourceResourceCapability {
-    pub entity: crate::contexts::sync::domain::SourceEntity,
-    pub operations: Vec<crate::contexts::sync::domain::SourceOperation>,
+    pub entity: piping_sync::domain::SourceEntity,
+    pub operations: Vec<piping_sync::domain::SourceOperation>,
     pub fields: Vec<String>,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SourceCatalogueResponse {
-    pub catalogue: crate::contexts::sync::domain::SourceCatalogue,
+    pub catalogue: piping_sync::domain::SourceCatalogue,
     /// Effective support for the requested direction after intersecting the
     /// adapter, this connection's credential and Piping policy. The engine
     /// re-evaluates the same intersection with the active rule's field set.
@@ -51,7 +52,7 @@ pub struct SourceCatalogueResponse {
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct SourceCatalogueResourceResponse {
-    pub resource: crate::contexts::sync::domain::SourceResourceSchema,
+    pub resource: piping_sync::domain::SourceResourceSchema,
 }
 
 #[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
@@ -108,6 +109,20 @@ pub async fn list_source_catalogue(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
+    // The coarse Inventory read above is not a source decision. Authorize the
+    // addressed provider before building or returning any provider-owned
+    // declaration.
+    if let Err(error) = ensure_source_resource(
+        &state,
+        &request_context,
+        provider.id,
+        Action::Read,
+        Some(provider.domain_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
     let catalogue = match build_source_catalogue(&state, &provider).await {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
@@ -173,7 +188,18 @@ pub async fn get_source_catalogue_resource(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    let entity = match crate::contexts::sync::domain::SourceEntity::new(&entity) {
+    if let Err(error) = ensure_source_resource(
+        &state,
+        &request_context,
+        provider.id,
+        Action::Read,
+        Some(provider.domain_id),
+    )
+    .await
+    {
+        return handle_app_error(error);
+    }
+    let entity = match piping_sync::domain::SourceEntity::new(&entity) {
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
@@ -233,8 +259,11 @@ pub async fn refresh_registry(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    // Custom providers have no remote schema to refresh.
-    if provider.provider_type == ProviderType::Custom {
+    // Custom and Proxmox providers have no remote schema to refresh.
+    if matches!(
+        provider.provider_type,
+        ProviderType::Custom | ProviderType::Proxmox
+    ) {
         return (
             StatusCode::OK,
             Json(RegistryRefreshResponse {
@@ -299,8 +328,11 @@ pub async fn invalidate_registry(
         Ok(value) => value,
         Err(error) => return handle_app_error(error),
     };
-    // Custom providers have no cached schema to invalidate.
-    if provider.provider_type == ProviderType::Custom {
+    // Custom and Proxmox providers have no cached schema to invalidate.
+    if matches!(
+        provider.provider_type,
+        ProviderType::Custom | ProviderType::Proxmox
+    ) {
         return StatusCode::NO_CONTENT.into_response();
     }
     if let Err(error) = invalidate_netbox_registry_cache_for_provider(&state, &provider).await {
@@ -319,12 +351,17 @@ async fn load_provider(state: &AppState, provider_id: Uuid) -> Result<Provider, 
 
 /// Build the neutral catalogue for one connection.
 ///
-/// A custom provider exposes no discoverable schema, so its catalogue is empty
-/// with `unknown` coverage instead of inventing resources.
+/// A Proxmox provider gets the static PVE declaration; building it performs no
+/// remote read and resolves no token. A custom provider exposes no discoverable
+/// schema through this transport, so its catalogue is empty with `unknown`
+/// coverage instead of inventing resources.
 async fn build_source_catalogue(
     state: &AppState,
     provider: &Provider,
 ) -> Result<SourceCatalogue, AppError> {
+    if provider.provider_type == ProviderType::Proxmox {
+        return proxmox_source_catalogue();
+    }
     if provider.provider_type == ProviderType::Custom {
         return Ok(SourceCatalogue {
             resources: Vec::new(),
@@ -357,6 +394,21 @@ fn effective_capabilities(
     catalogue: &SourceCatalogue,
     remote_writes: bool,
 ) -> Result<Vec<SourceResourceCapability>, AppError> {
+    // A static PVE declaration is not credential evidence. Keep the declared
+    // catalogue, but represent the unconfirmed effective layer as empty lists
+    // instead of treating an UnknownGrant as a deny that breaks the GET.
+    if provider.provider_type == ProviderType::Proxmox {
+        return Ok(catalogue
+            .resources
+            .iter()
+            .map(|resource| SourceResourceCapability {
+                entity: resource.entity.clone(),
+                operations: Vec::new(),
+                fields: Vec::new(),
+            })
+            .collect());
+    }
+
     let credential = credential_grant_for(
         &catalogue.resources,
         remote_writes && provider.allows_remote_writes(),
@@ -884,5 +936,42 @@ mod sample_tests {
         let registry = registry(doc);
         let projection = projection(&registry).expect("other readable fields");
         assert!(projection.project(json!({"name": "hidden"})).is_err());
+    }
+    #[test]
+    fn pve_effective_is_empty_but_netbox_keeps_declared_reads() {
+        let catalogue = proxmox_source_catalogue().expect("pve catalogue");
+        let pve = Provider {
+            id: Uuid::nil(),
+            domain_id: Uuid::nil(),
+            name: "pve".into(),
+            provider_type: ProviderType::Proxmox,
+            config: json!({}),
+            is_enabled: false,
+        };
+        let pve_capabilities = effective_capabilities(&pve, &catalogue, false).expect("pve caps");
+        let qemu_declared = catalogue
+            .resource(&SourceEntity::new("pve.qemu-vms").expect("entity"))
+            .expect("qemu resource");
+        assert!(qemu_declared.operations.contains(&SourceOperation::ReadOne));
+        assert!(
+            qemu_declared
+                .operations
+                .contains(&SourceOperation::ReadPage)
+        );
+        for capability in &pve_capabilities {
+            assert!(capability.operations.is_empty(), "{}", capability.entity);
+            assert!(capability.fields.is_empty(), "{}", capability.entity);
+        }
+
+        let netbox = provider();
+        let netbox_capabilities =
+            effective_capabilities(&netbox, &catalogue, false).expect("netbox caps");
+        let qemu = netbox_capabilities
+            .iter()
+            .find(|capability| capability.entity.as_str() == "pve.qemu-vms")
+            .expect("qemu capability");
+        assert!(qemu.operations.contains(&SourceOperation::ReadOne));
+        assert!(qemu.operations.contains(&SourceOperation::ReadPage));
+        assert!(!qemu.fields.is_empty());
     }
 }

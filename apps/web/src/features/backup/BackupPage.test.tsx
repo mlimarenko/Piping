@@ -186,6 +186,53 @@ describe("BackupPage", () => {
     expect(screen.getByText("access_users")).toBeInTheDocument();
   });
 
+  it("withdraws confirmation if a repeat preview fails or returns no dry-run plan", async () => {
+    const { container } = renderPage();
+    await openRestorePreview(container);
+    const confirm = await screen.findByRole("checkbox", { name: /I understand/ });
+    const restore = screen.getByRole("button", { name: "Restore" });
+    const check = screen.getByRole("button", { name: "Preview restore" });
+    fireEvent.click(confirm);
+    expect(restore).toBeEnabled();
+    apiMock.importFullBackup.mockRejectedValueOnce(new Error("diagnostic"));
+    fireEvent.click(check);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check the file and rules");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(confirm).not.toBeInTheDocument();
+    expect(restore).toBeDisabled();
+    apiMock.importFullBackup.mockResolvedValueOnce({ ...preview, plan: null });
+    fireEvent.click(check);
+    await waitFor(() => expect(apiMock.importFullBackup).toHaveBeenCalledTimes(3));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check the file and rules");
+    expect(restore).toBeDisabled();
+    fireEvent.click(check);
+    const current = await screen.findByRole("checkbox", { name: /I understand/ });
+    expect(current).not.toBeChecked();
+    expect(restore).toBeDisabled();
+    expect(apiMock.importFullBackup.mock.calls.every(([request]) => request.dryRun && !request.confirmFullRestore)).toBe(true);
+    fireEvent.click(current);
+    fireEvent.click(restore);
+    await waitFor(() => expect(apiMock.importFullBackup).toHaveBeenCalledTimes(5));
+    expect(apiMock.importFullBackup.mock.calls[4]?.[0]).toEqual({
+      ...apiMock.importFullBackup.mock.calls[3]?.[0], dryRun: false, confirmFullRestore: true,
+    });
+    expect(restore).toBeDisabled();
+  });
+
+  it("requires a fresh plan and confirmation after restore rights return", async () => {
+    const entries = ["READ:BACKUP", "UPDATE:BACKUP"];
+    const { container, rerenderWith } = renderRestricted(entries);
+    await openRestorePreview(container);
+    fireEvent.click(await screen.findByRole("checkbox", { name: /I understand/ }));
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    rerenderWith(["READ:BACKUP"]);
+    expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
+    rerenderWith(entries);
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(apiMock.importFullBackup).toHaveBeenCalledTimes(1);
+  });
+
   it("ignores an older archive read after a newer file was selected", async () => {
     let finishOld!: (value: FullBackupArchive) => void;
     apiMock.readBackupFile.mockImplementationOnce(() => new Promise<FullBackupArchive>(resolve => { finishOld = resolve; }));
@@ -202,6 +249,26 @@ describe("BackupPage", () => {
     expect(screen.queryByText(/piping-full-backup-v1/)).not.toBeInTheDocument();
   });
 
+  it("withdraws a ready plan on a failed replacement and returns focus on clear", async () => {
+    const { container } = renderPage();
+    const file = await openRestorePreview(container);
+    await screen.findByText("inventory_devices");
+    apiMock.readBackupFile.mockRejectedValueOnce(new SyntaxError("invalid input"));
+    const input = container.querySelector('input[type="file"]')!;
+    fireEvent.change(input, { target: { files: [file] } });
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not read the archive");
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Preview restore" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove file" }));
+    expect(screen.getByRole("button", { name: "Choose file" })).toHaveFocus();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.change(input, { target: { files: [file] } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Preview restore" })).toBeEnabled());
+    expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(apiMock.importFullBackup).toHaveBeenCalledTimes(1);
+  });
+
   it("does not install a preview from a previously selected file with the same name and size", async () => {
     let stage = "rendering the backup page";
     onTestFailed(() => { console.error(`Backup stale-preview regression failed during: ${stage}`); });
@@ -210,7 +277,7 @@ describe("BackupPage", () => {
     const { container } = renderPage();
     const previousFile = await openRestorePreview(container, nextStage => { stage = nextStage; });
     expect(apiMock.importFullBackup, "The previous selection must have a pending preview request").toHaveBeenCalledTimes(1);
-    expect(apiMock.importFullBackup).toHaveBeenCalledWith(expect.objectContaining({ payload: archive, dryRun: true, confirmFullRestore: false }));
+    expect(apiMock.importFullBackup.mock.calls[0]?.[0]).toMatchObject({ payload: archive, dryRun: true, confirmFullRestore: false });
     const input = container.querySelector('input[type="file"]')!;
     const nextFile = new File([JSON.stringify(archive)], "backup.json", { type: "application/json" });
     expect(nextFile).not.toBe(previousFile);

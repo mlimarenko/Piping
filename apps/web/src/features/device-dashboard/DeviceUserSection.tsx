@@ -1,14 +1,13 @@
 import { useCallback, useRef, useState } from "react";
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { Pencil, Search, Trash2, UserPlus } from "lucide-react";
+import { Pencil, Trash2, UserPlus } from "lucide-react";
 
-import { Badge } from "@/shared/ui-primitives/badge";
 import { Button } from "@/shared/ui-primitives/button";
-import RowActions from "@/shared/ui-shared/RowActions";
-import { Hint, TooltipText } from "@/shared/ui-shared/Hint";
-import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
 import { Input } from "@/shared/ui-primitives/input";
+import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
+import RowActions from "@/shared/ui-shared/RowActions";
+import SearchInput from "@/shared/ui-shared/SearchInput";
 import FormField from "@/shared/ui-shared/FormField";
 import FormGrid from "@/shared/ui-shared/FormGrid";
 import MultiSelect from "@/shared/ui-shared/MultiSelect";
@@ -55,6 +54,7 @@ const DeviceUserSection = ({
   const [pending, setPending] = useState<PendingDeviceUserWrite | null>(null);
   const [editingUser, setEditingUser] = useState<DeviceUser | null>(null);
   const rowInvoker = useRef<HTMLElement | null>(null);
+  const addUserButton = useRef<HTMLButtonElement>(null);
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [writesDisabled, setWritesDisabled] = useState(false);
@@ -156,37 +156,31 @@ const DeviceUserSection = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="@container/users space-y-3">
       {(canCreate || canUpdate || canDelete) && writesDisabled && <WritesDisabledBanner />}
 
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="relative min-w-0 flex-1 sm:max-w-sm">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder={t("deviceDashboard.searchUsers", "Search users, groups, or authorities")}
-            aria-label={t("deviceDashboard.searchUsers", "Search users, groups, or authorities")}
-            className="h-9 pl-9"
-          />
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="status-neutral">
-            {t("deviceDashboard.userCount", "{{count}} users", { count: users.length })}
-          </Badge>
-          {canCreate && (
-            <Button
-              type="button"
-              size="sm"
-              className="gap-1.5"
-              disabled={writesDisabled || pendingWrites > 0}
-              onClick={() => setIsAddOpen(true)}
-            >
-              <UserPlus className="h-4 w-4" />
-              {t("deviceDashboard.addUser", "Add user")}
-            </Button>
-          )}
-        </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <SearchInput
+          value={search}
+          onValueChange={setSearch}
+          placeholder={t("deviceDashboard.searchUsers")}
+          containerClassName="flex-[1_1_18rem] @2xl/users:max-w-sm"
+        />
+        <span className="text-xs text-muted-foreground">
+          {t("deviceDashboard.userCount", { count: users.length })}
+        </span>
+        {canCreate && (
+          <Button
+            ref={addUserButton}
+            type="button"
+            className="@2xl/users:ml-auto"
+            disabled={writesDisabled || pendingWrites > 0}
+            onClick={() => setIsAddOpen(true)}
+          >
+            <UserPlus />
+            {t("deviceDashboard.addUser", "Add user")}
+          </Button>
+        )}
       </div>
 
       {visibleUsers.length === 0 ? (
@@ -196,10 +190,9 @@ const DeviceUserSection = ({
             : t("deviceDashboard.noUsersFound", "No users match your search.")}
         </p>
       ) : (
-        <div className="overflow-x-auto rounded-lg border border-border">
-          <table className="w-full text-left text-sm">
-            <thead>
-              <tr className="border-b border-border text-xs uppercase tracking-wide text-muted-foreground">
+          <table className="w-full text-left text-sm @max-lg/users:block">
+            <thead className="@max-lg/users:sr-only">
+              <tr className="border-b border-border text-xs text-muted-foreground">
                 <th className="py-1.5 pr-3 font-medium">{t("deviceDashboard.userName", "Name")}</th>
                 <th className="py-1.5 pr-3 font-medium">{t("deviceDashboard.userGroup", "Group")}</th>
                 <th className="py-1.5 font-medium">
@@ -212,7 +205,7 @@ const DeviceUserSection = ({
                 )}
               </tr>
             </thead>
-            <tbody>
+            <tbody className="@max-lg/users:block">
               {visibleUsers.map((user) => (
                 <UserRow
                   key={user.name}
@@ -226,12 +219,17 @@ const DeviceUserSection = ({
               ))}
             </tbody>
           </table>
-        </div>
       )}
 
       {canCreate && (
         <Dialog open={isAddOpen} onOpenChange={setIsAddOpen}>
-          <DialogContent className="sm:max-w-xl">
+          <DialogContent
+            className="sm:max-w-xl"
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              addUserButton.current?.focus();
+            }}
+          >
             <DialogHeader>
               <DialogTitle>{t("deviceDashboard.addUser", "Add user")}</DialogTitle>
               <DialogDescription>
@@ -249,7 +247,7 @@ const DeviceUserSection = ({
               authorityItems={authorityItems}
               customAuthority={customAuthority}
               error={formError}
-               disabled={writesDisabled || pendingWrites > 0}
+              disabled={writesDisabled || pendingWrites > 0}
               onNameChange={(value) => {
                 setName(value);
                 setFormError("");
@@ -311,30 +309,18 @@ const UserRow = ({
   const { t } = useTranslation();
   const triggerRef = useRef<HTMLButtonElement>(null);
   return (
-    <tr className="group border-b border-border align-top last:border-0">
-      <td className="py-2 pr-3 font-medium text-foreground">{user.name}</td>
-      <td className="py-2 pr-3 text-muted-foreground">{user.group?.trim() || "—"}</td>
-      <td className="max-w-[32rem] py-2">
-        <div className="flex flex-wrap items-center gap-1">
-          {user.authorities.slice(0, 3).map((authority) => (
-            <Badge key={authority} variant="secondary" className="max-w-40 truncate text-xs font-normal">
-              <TooltipText>{authority}</TooltipText>
-            </Badge>
-          ))}
-          {user.authorities.length > 3 && (
-            <Hint passive content={user.authorities.join(", ")}><Badge
-              tabIndex={0}
-              variant="status-neutral"
-              className="shrink-0 text-xs"
-            >
-              +{user.authorities.length - 3}
-            </Badge></Hint>
-          )}
-          {user.authorities.length === 0 && <span className="text-muted-foreground">—</span>}
-        </div>
+    <tr className="group border-b border-border align-top last:border-0 @max-lg/users:grid @max-lg/users:grid-cols-[minmax(0,1fr)_auto] @max-lg/users:items-center @max-lg/users:gap-1 @max-lg/users:py-2">
+      <td className="font-medium @lg/users:py-2 @lg/users:pr-3">{user.name}</td>
+      <td className="col-span-full @lg/users:py-2 @lg/users:pr-3">
+        <span aria-hidden className="text-xs text-muted-foreground @lg/users:hidden">{t("deviceDashboard.userGroup")}: </span>
+        {user.group?.trim() || "—"}
+      </td>
+      <td className="col-span-full @lg/users:max-w-[32rem] @lg/users:py-2">
+        <span aria-hidden className="text-xs text-muted-foreground @lg/users:hidden">{t("deviceDashboard.userAuthorities")}: </span>
+        {user.authorities.join(", ") || "—"}
       </td>
       {(canUpdate || canDelete) && (
-        <td className="py-2 text-right">
+        <td className="col-start-2 row-start-1 text-right @lg/users:py-2">
           <RowActions ref={triggerRef} label={`${t("actions")}: ${user.name}`} disabled={writesDisabled}>
             {canUpdate && (
               <DropdownMenuItem
@@ -345,7 +331,7 @@ const UserRow = ({
               </DropdownMenuItem>
             )}
             {canDelete && (
-              <DropdownMenuItem variant="destructive"
+              <DropdownMenuItem data-variant="destructive"
                 onSelect={() => onRemove(triggerRef.current)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -397,23 +383,16 @@ const AddUserForm = ({
   const { t } = useTranslation();
   return (
     <form
-      className="space-y-4"
+      className="@container/account min-w-0 space-y-4"
       onSubmit={(event) => {
         event.preventDefault();
         onSubmit();
       }}
     >
-      <div className="flex items-center gap-2">
-        <UserPlus className="h-3.5 w-3.5 text-muted-foreground" />
-        <h3 className="text-sm font-semibold text-foreground">
-          {t("deviceDashboard.addUser", "Add user")}
-        </h3>
-      </div>
-      <FormGrid className="grid-cols-1 gap-3 sm:grid-cols-2">
+      <FormGrid className="grid-cols-1 gap-3 @md/account:grid-cols-2">
         <FormField label={t("deviceDashboard.userName", "Name")} htmlFor="device-user-name" required>
           <Input
             id="device-user-name"
-            className="h-8 text-sm"
             value={name}
             disabled={disabled}
             aria-invalid={error ? true : undefined}
@@ -425,7 +404,6 @@ const AddUserForm = ({
             id="device-user-password"
             type="password"
             autoComplete="new-password"
-            className="h-8 text-sm"
             value={password}
             disabled={disabled}
             onChange={(event) => onPasswordChange(event.target.value)}
@@ -434,13 +412,12 @@ const AddUserForm = ({
         <FormField label={t("deviceDashboard.userGroup", "Group")} htmlFor="device-user-group">
           <Input
             id="device-user-group"
-            className="h-8 text-sm"
             value={group}
             disabled={disabled}
             onChange={(event) => onGroupChange(event.target.value)}
           />
         </FormField>
-        <FormField group label={t("deviceDashboard.userAuthorities", "Authorities")} className="sm:col-span-2">
+        <FormField group label={t("deviceDashboard.userAuthorities", "Authorities")} className="col-span-full">
           <MultiSelect
             items={authorityItems}
             value={authorities}
@@ -451,15 +428,15 @@ const AddUserForm = ({
             searchPlaceholder={t("deviceDashboard.searchAuthorities", "Search authorities")}
             emptyText={t("deviceDashboard.noAuthorities", "No authority tokens found")}
           />
-          <div className="flex gap-2">
-            <Input
-              value={customAuthority}
-              disabled={disabled}
-              className="h-8 text-sm"
-              placeholder={t("deviceDashboard.customAuthority", "Add an exact device token")}
-              aria-label={t("deviceDashboard.customAuthority", "Add an exact device token")}
-              onChange={(event) => onCustomAuthorityChange(event.target.value)}
-            />
+          <div className="flex flex-wrap items-end gap-2">
+            <label className="flex min-w-0 flex-[1_1_15rem] flex-col gap-1 text-sm">
+              {t("deviceDashboard.customAuthority")}
+              <Input
+                value={customAuthority}
+                disabled={disabled}
+                onChange={(event) => onCustomAuthorityChange(event.target.value)}
+              />
+            </label>
             <Button
               type="button"
               size="sm"

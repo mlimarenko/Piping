@@ -31,10 +31,13 @@ import {
   listLocalInventoryResources,
   listMappingConfigurations,
   previewBoundSelection,
+  previewProspectiveQemu,
+  sourceCatalogueQueryKey,
   sourceFieldRoot,
   updateMappingConfiguration,
 } from "./sync-mapping-api";
 import { isRunnableMappingConfiguration } from "./sync-mapping-api";
+import { ApiError, noReplayFetch } from "@/shared/api/client";
 
 beforeEach(() => {
   Object.values(apiMocks).forEach((mock) => mock.mockReset());
@@ -75,16 +78,141 @@ it("requests bound selection by exact saved version and page, without a draft bo
   expect(apiMocks.GET).not.toHaveBeenCalled();
 });
 
+describe("previewProspectiveQemu", () => {
+  const id = "11111111-1111-4111-8111-111111111111:2";
+  const domainId = "22222222-2222-4222-8222-222222222222";
+  const signal = new AbortController().signal;
+  const create = {
+    intent: "prospective_create", mapping_version: id, action: "create",
+    source: { source_entity: "pve.qemu-vms", external_id: "100", domain_id: domainId },
+    target_entity: "piping.inventory.virtualmachine", target_id: "33333333-3333-4333-8333-333333333333",
+    plan_digest: "digest", blockers: [], fields: { name: "vm", vcpus: 2, memory: 4096 },
+  };
+  const blocked = {
+    ...create, action: "blocked", target_id: null, plan_digest: null,
+    fields: {}, blockers: [{ code: "field_mapping_missing", field: "cluster" }],
+  };
+  const reply = (value: unknown) => apiMocks.POST.mockResolvedValue({ data: JSON.stringify(value) });
+
+  it("requests exactly the saved version and returns only safe display fields", async () => {
+    reply({ ...create, fields: { ...create.fields, secret: "hidden", other: { name: "hidden" } } });
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+      action: "create", domainId, fields: create.fields,
+    });
+    expect(apiMocks.POST).toHaveBeenCalledExactlyOnceWith(
+      "/api/v1/sync/mapping-configurations/{id}/prospective-create-preview",
+      { params: { path: { id } }, parseAs: "text", cache: "no-store", signal, fetch: noReplayFetch },
+    );
+    expect(apiMocks.GET).not.toHaveBeenCalled();
+  });
+
+  it("accepts native zero memory and an integral decimal CPU token", async () => {
+    apiMocks.POST.mockResolvedValue({ data: JSON.stringify(create).replace(
+      '"vcpus":2,"memory":4096', '"vcpus":2.0,"memory":0',
+    ) });
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+      action: "create", domainId, fields: { name: "vm", vcpus: 2, memory: 0 },
+    });
+  });
+
+  it("accepts absent display fields without inventing values", async () => {
+    reply({ ...create, fields: {} });
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({ action: "create", domainId, fields: {} });
+  });
+
+  it("omits explicit nullable native fields without substituting zero", async () => {
+    reply({ ...create, fields: { name: "vm", memory: null, vcpus: null } });
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+      action: "create", domainId, fields: { name: "vm" },
+    });
+  });
+
+  it.each([["0.25", 0.25], ["1.50", 1.5], ["2.0", 2], ["9999.99", 9999.99]])(
+    "accepts native CPU token %s",
+    async (token, expected) => {
+      apiMocks.POST.mockResolvedValue({ data: JSON.stringify(create).replace('"vcpus":2', `"vcpus":${token}`) });
+      expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+        action: "create", domainId, fields: { ...create.fields, vcpus: expected },
+      });
+    },
+  );
+
+  it.each(["9007199254740991.1", "9007199254740992", "0.251", "1.0000000000000001", "-1", "0", "10000", '"2"'])(
+    "rejects invalid or inexact CPU token %s",
+    async (value) => {
+      apiMocks.POST.mockResolvedValue({ data: JSON.stringify(create).replace('"vcpus":2', `"vcpus":${value}`) });
+      await expect(previewProspectiveQemu(id, "100", signal)).rejects.toThrow();
+    },
+  );
+
+  it("returns value-free blockers", async () => {
+    reply(blocked);
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+      action: "blocked", domainId, blockers: [{ code: "field_mapping_missing", field: "cluster" }],
+    });
+  });
+
+  it("removes system paths and digests while preserving blocker codes", async () => {
+    reply({ ...blocked, blockers: [
+      { code: "mapping_invalid", field: "mapping.fields.target.sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+      { code: "field_mapping_missing", field: "mapping.fields.secret" },
+      { code: "mapping_invalid", field: "unexpected:detail" },
+      { code: "field_mapping_missing", field: "status" },
+    ] });
+    expect(await previewProspectiveQemu(id, "100", signal)).toEqual({
+      action: "blocked", domainId, blockers: [
+        { code: "mapping_invalid" },
+        { code: "field_mapping_missing" },
+        { code: "mapping_invalid" },
+        { code: "field_mapping_missing", field: "status" },
+      ],
+    });
+  });
+
+  it.each([
+    { ...create, intent: "other" },
+    { ...create, mapping_version: `${id}0` },
+    { ...create, source: { ...create.source, external_id: 100 } },
+    { ...create, source: { ...create.source, source_entity: "pve.lxc" } },
+    { ...create, source: { ...create.source, domain_id: "00000000-0000-0000-0000-000000000000" } },
+    { ...create, target_entity: "dcim.device" },
+    { ...create, target_entity: "virtualization.virtualmachine" },
+    { ...create, fields: { name: { value: "private" } } },
+    { ...create, fields: { name: null } },
+    { ...create, fields: { memory: -1 } },
+    { ...create, fields: { memory: 9007199254740992 } },
+    { ...create, target_id: "00000000-0000-0000-0000-000000000000" },
+    { ...create, plan_digest: " " },
+    { ...create, blockers: [{ code: "blocked" }] },
+    { ...blocked, fields: { memory: 9007199254740992 } },
+    { ...blocked, target_id: create.target_id },
+    { ...blocked, plan_digest: "digest" },
+    { ...blocked, blockers: [] },
+    { ...blocked, blockers: [{ code: "blocked", value: "private" }] },
+    { ...blocked, blockers: [{ code: "raw secret text" }] },
+    { ...blocked, blockers: [{ code: "blocked", field: { raw: "private" } }] },
+  ])("rejects inconsistent or value-bearing wire responses", async (response) => {
+    reply(response);
+    await expect(previewProspectiveQemu(id, "100", signal)).rejects.toThrow();
+  });
+
+  it("preserves HTTP ApiError", async () => {
+    const error = new ApiError({ status: 403, message: "denied" });
+    apiMocks.POST.mockResolvedValue({ error });
+    await expect(previewProspectiveQemu(id, "100", signal)).rejects.toBe(error);
+  });
+});
+
 it("does not write a null selector when saving an unrelated mapping change", async () => {
   const id = "11111111-1111-4111-8111-111111111111:2";
   apiMocks.PATCH.mockResolvedValue({
-    data: { id, name: "Renamed", selection: { filters: {} }, entity_mappings: [] },
+    data: JSON.stringify({ id, name: "Renamed", absence_policy: "delete_source_owned", selection: { filters: {} }, entity_mappings: [] }),
   });
   const saved = await updateMappingConfiguration(id, { name: "Renamed" });
-  expect(saved.has_selection).toBe(true);
-  expect(saved).not.toHaveProperty("selection");
+  expect(saved.selection).toEqual({ filters: {} });
+  expect(saved.absence_policy).toBe("delete_source_owned");
   expect(apiMocks.PATCH).toHaveBeenCalledExactlyOnceWith("/api/v1/sync/mapping-configurations/{id}", {
-    params: { path: { id } }, body: { name: "Renamed" },
+    params: { path: { id } }, body: { name: "Renamed" }, parseAs: "text", fetch: noReplayFetch,
   });
 });
 
@@ -212,6 +340,7 @@ describe("isRunnableMappingConfiguration", () => {
 
   it("rejects a draft version, a push direction and a non-source-wins mode", () => {
     expect(isRunnableMappingConfiguration({ ...runnable, status: "draft" })).toBe(false);
+    expect(isRunnableMappingConfiguration({ ...runnable, retired_at: "2026-11-16T09:30:00Z" })).toBe(false);
     expect(isRunnableMappingConfiguration({ ...runnable, direction: "push" })).toBe(false);
     expect(isRunnableMappingConfiguration({ ...runnable, conflict_mode: "target_wins" })).toBe(false);
   });
@@ -276,6 +405,19 @@ describe("provider source catalogue", () => {
     capabilities: [{ entity: "dcim.cables", operations: ["read_page"], fields: ["label"] }],
     rule_applied: false,
   };
+
+  it("keeps provider, direction and authorization scope in one catalogue identity", () => {
+    expect(sourceCatalogueQueryKey("provider-1", "pull", "scope:a")).toEqual([
+      "sync", "source-catalogue", "provider-1", "pull", "scope:a",
+    ]);
+    // A different principal or direction is a different entry, never a hit.
+    expect(sourceCatalogueQueryKey("provider-1", "pull", "scope:b")).not.toEqual(
+      sourceCatalogueQueryKey("provider-1", "pull", "scope:a"),
+    );
+    expect(sourceCatalogueQueryKey("provider-1", "push", "scope:a")).not.toEqual(
+      sourceCatalogueQueryKey("provider-1", "pull", "scope:a"),
+    );
+  });
 
   it("reads metadata and the effective capability for the requested direction", async () => {
     apiMocks.GET.mockResolvedValue({ data: cataloguePayload });

@@ -1,15 +1,12 @@
 import { useTranslation } from "react-i18next";
 import type { ReactNode } from "react";
-import { FileCode2 } from "lucide-react";
-import { Link, useNavigate } from "react-router";
+import { Link } from "react-router";
 
+import { CatalogNameButton } from "@/shared/ui-shared/CatalogNameButton";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
-import { Badge } from "@/shared/ui-primitives/badge";
-import { DropdownMenuItem } from "@/shared/ui-primitives/dropdown-menu";
-import type { PlaybookExecutionEnvironment, Project } from "@/features/playbooks/api";
+import type { Project } from "@/features/playbooks/api";
 
 import { formatDateTime } from "./playbookPageFormat";
-import { PreviewActions } from "./PlaybookPanelUi";
 import PageState from "@/shared/ui-shared/PageState";
 import { projectFilesHref } from "./projectRoutes";
 
@@ -24,29 +21,20 @@ export function ProjectsPanel({
   loading: boolean;
   error: unknown;
   onRetry: () => void;
-  executionEnvironmentById: Map<string, PlaybookExecutionEnvironment>;
-  onCreateJobTemplate: (project: Project) => void;
   emptyState?: ReactNode;
 }>) {
   const { t } = useTranslation();
-  const navigate = useNavigate();
-  const open = (project: Project) => { void navigate(projectFilesHref(project.id)); };
   const columns: Column<Project>[] = [
     {
       key: "name",
       label: t("name"),
       getSortValue: (project) => project.name,
       render: (project) => (
-        <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-medium text-sm text-foreground">{project.name}</span>
-            <Badge variant="secondary" className="rounded-md">
-              {project.source.kind === "editable" ? t("playbooks.page.projects.scmType.manual") : "Git"}
-            </Badge>
-          </div>
-          <p className="mt-0.5 line-clamp-1 text-xs text-muted-foreground">
-            {project.description || t("playbooks.page.projects.noDescription")}
-          </p>
+        <div className="max-w-[var(--table-name-width)] whitespace-normal [overflow-wrap:anywhere]">
+          <CatalogNameButton asChild>
+            <Link to={projectFilesHref(project.id)}>{project.name}</Link>
+          </CatalogNameButton>
+          {project.description && <p className="mt-0.5 text-xs text-muted-foreground">{project.description}</p>}
         </div>
       ),
     },
@@ -55,8 +43,10 @@ export function ProjectsPanel({
       label: t("playbooks.page.projects.source"),
       getSortValue: (project) => project.source.kind === "git" ? project.source.url : project.source.kind,
       render: (project) => (
-        <div className="max-w-[28rem] truncate text-xs text-muted-foreground">
-          {project.source.kind === "git" ? project.source.url : t("playbooks.page.projects.manualSource")}
+        <div className="max-w-[min(28rem,var(--table-name-width))] whitespace-normal text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          {project.source.kind === "git" ? project.source.url
+            : project.source.kind === "system" ? t("playbooks.catalog.source.system")
+            : t("playbooks.page.projects.manualSource")}
         </div>
       ),
     },
@@ -70,22 +60,6 @@ export function ProjectsPanel({
         </span>
       ),
     },
-    {
-      key: "actions",
-      label: "",
-      excludeFromSettings: true,
-      className: "text-right",
-      render: (project) => (
-        <PreviewActions name={project.name} onOpen={() => open(project)}>
-          <DropdownMenuItem asChild>
-            <Link to={projectFilesHref(project.id)}>
-              <FileCode2 className="h-3.5 w-3.5" />
-              {t("playbooks.page.projects.files.action", { defaultValue: "Files" })}
-            </Link>
-          </DropdownMenuItem>
-        </PreviewActions>
-      ),
-    },
   ];
 
   return (
@@ -96,7 +70,7 @@ export function ProjectsPanel({
       columns={columns}
       data={projects}
       getRowKey={(project) => project.id}
-      onRowClick={open}
+      nonHideableKeys={["name"]}
       loading={loading}
       error={error}
       onRetry={onRetry}

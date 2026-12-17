@@ -1,13 +1,15 @@
 import { render } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { TreeRowGuides } from "./TreeRowGuides";
-import { treeRowPaths, treeRowStyle } from "./treeRowGeometry";
+import { treeGuideLeft, treeGuideWidth, treeRowPaths, treeRowStyle } from "./treeRowGeometry";
 
 describe("tree row geometry", () => {
-  it("keeps a 24px step beyond three levels, including leaves", () => {
-    expect([0, 1, 2, 3, 4, 5].map((depth) => treeRowStyle(depth).paddingLeft)).toEqual([
-      "0.5rem", "2rem", "3.5rem", "5rem", "6.5rem", "8rem",
-    ]);
+  it("keeps the disclosure centered on its rail as the indent shrinks", () => {
+    expect(treeGuideWidth()).toBe("min(24px, 4cqi)");
+    for (const depth of [0, 1, 2, 3, 4, 5]) {
+      expect(treeRowStyle(depth).paddingLeft).toBe(`calc(8px + ${depth} * ${treeGuideWidth()})`);
+      expect(treeGuideLeft(depth)).toBe(`calc(20px + ${depth} * ${treeGuideWidth()})`);
+    }
   });
 
   it("continues every ancestor rail through a last-child group to its final visible descendant", () => {
@@ -16,19 +18,19 @@ describe("tree row geometry", () => {
     const groupRails = Array.from(group.container.querySelectorAll<HTMLElement>(".border-l"));
     expect(groupRails).toHaveLength(3);
     expect(groupRails.slice(0, 2).map((rail) => [rail.style.left, rail.style.bottom])).toEqual([
-      ["1.25rem", "0px"],
-      ["2.75rem", "0px"],
+      [treeGuideLeft(0), "0px"],
+      [treeGuideLeft(1), "0px"],
     ]);
-    expect(groupRails[2]?.style.left).toBe("4.25rem");
+    expect(groupRails[2]?.style.left).toBe(treeGuideLeft(2));
     expect(groupRails[2]).toHaveClass("top-1/2", "bottom-0");
     group.unmount();
 
     const leaf = render(<TreeRowGuides path={paths[3]!} expanded={false} />);
     const leafRails = Array.from(leaf.container.querySelectorAll<HTMLElement>(".border-l"));
     expect(leafRails.map((rail) => [rail.style.left, rail.style.bottom])).toEqual([
-      ["1.25rem", "50%"],
-      ["2.75rem", "50%"],
-      ["4.25rem", "50%"],
+      [treeGuideLeft(0), "50%"],
+      [treeGuideLeft(1), "50%"],
+      [treeGuideLeft(2), "50%"],
     ]);
   });
 
@@ -43,7 +45,7 @@ describe("tree row geometry", () => {
     const lastBranch = render(<TreeRowGuides path={paths[3]!} expanded />);
     const lines = lastBranch.container.querySelectorAll<HTMLElement>(".border-l");
     expect(lines[0]?.style.bottom).toBe("0px");
-    expect(lines[1]?.style.left).toBe("2.75rem");
+    expect(lines[1]?.style.left).toBe(treeGuideLeft(1));
     expect(lines[0]?.style.transform).toBe("translateX(-0.5px)");
     expect(lines[1]?.style.transform).toBe("translateX(-0.5px)");
     lastBranch.unmount();
@@ -52,8 +54,8 @@ describe("tree row geometry", () => {
     expect(Array.from(lastLeaf.container.querySelectorAll<HTMLElement>(".border-l"))
       .map((rail) => rail.style.bottom)).toEqual(["50%", "50%"]);
     const elbow = lastLeaf.container.querySelector<HTMLElement>(".border-t");
-    expect(elbow?.style.left).toBe("2.75rem");
-    expect(elbow?.style.width).toBe("1.5rem");
+    expect(elbow?.style.left).toBe(treeGuideLeft(1));
+    expect(elbow?.style.width).toBe(treeGuideWidth());
     expect(elbow?.style.transform).toBe("translateY(-0.5px)");
     lastLeaf.unmount();
 
@@ -72,7 +74,7 @@ describe("tree row geometry", () => {
     const deep = render(<TreeRowGuides path={mounted[1]!} expanded={false} />);
     expect(Array.from(deep.container.querySelectorAll<HTMLElement>(".border-l"))
       .map((rail) => rail.style.bottom)).toEqual(["0px", "0px", "0px", "0px", "0px"]);
-    expect(deep.container.querySelector<HTMLElement>(".border-t")?.style.left).toBe("7.25rem");
+    expect(deep.container.querySelector<HTMLElement>(".border-t")?.style.left).toBe(treeGuideLeft(4));
     deep.unmount();
 
     const subtreeEnd = render(<TreeRowGuides path={mounted[2]!} expanded={false} />);

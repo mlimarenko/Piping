@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path, PurePosixPath
 
-REPOSITORY = "mlimarenko/piping"
+REPOSITORY = "mlimarenko/Piping"
 PLATFORM = "linux/amd64"
 MANIFEST = "piping-public-release.json"
 DESKTOP_ASSETS = {
@@ -336,11 +336,11 @@ def channel_metadata(value, repository, *, writable):
 
 
 def initialize_channels(root, selected, network):
-    # Validate the selected published Release before any authorized channel write.
-    context(root, selected, network)
-    username, secret = os.environ.get("DOCKERHUB_USERNAME"), os.environ.get("DOCKERHUB_TOKEN")
+    # Validate the exact public snapshot before any authorized channel write.
+    snapshot_context(root, selected, network)
+    username, secret = os.environ.get("DOCKER_HUB_USERNAME"), os.environ.get("DOCKER_HUB_TOKEN")
     if not username or not secret:
-        raise ChannelError("Set DOCKERHUB_USERNAME and DOCKERHUB_TOKEN with repository creation/write rights in pipingspace")
+        raise ChannelError("Set DOCKER_HUB_USERNAME and DOCKER_HUB_TOKEN with repository creation/write rights in pipingspace")
 
     def hub(path, *, headers=None, data=None, missing=False):
         try:
@@ -351,7 +351,7 @@ def initialize_channels(root, selected, network):
             error.close()
             if missing and code == 404:
                 return None  # Authenticated lookup only; create still refuses any existing name.
-            raise ChannelError(f"DockerHub channel API refused HTTP {code}; check DOCKERHUB_USERNAME/DOCKERHUB_TOKEN "
+            raise ChannelError(f"DockerHub channel API refused HTTP {code}; check DOCKER_HUB_USERNAME/DOCKER_HUB_TOKEN "
                                "and pipingspace repository creation/write rights; existing visibility is never changed") from None
 
     authentication = hub("auth/token", headers={"Content-Type": "application/json"},
@@ -495,11 +495,16 @@ def install(selected, arguments, network=None):
         subprocess.run(["bash", str(engine), *arguments], check=True)
 
 
-def context(root, selected, network):
+def snapshot_context(root, selected, network):
     source = source_descriptor(decode((root / "env/public-source.json").read_bytes()), selected)
     public_commit = run(["git", "rev-parse", "HEAD"], cwd=root).decode().strip()
     require(public_commit == network.public_commit(selected), "checkout is not the selected public tag")
     require(source == network.snapshot(selected), "checkout descriptor differs from selected snapshot")
+    return source, public_commit
+
+
+def context(root, selected, network):
+    source, public_commit = snapshot_context(root, selected, network)
     release = network.github(f"releases/tags/{version(selected)}")
     require(release["tag_name"] == selected and not release["draft"] and not release["prerelease"]
             and release.get("published_at"), "only published stable GitHub Releases may build")
@@ -602,8 +607,9 @@ def promote(root, selected, network):
     if latest is not None:
         current = version(latest["tag_name"])
         require(not latest["draft"] and not latest["prerelease"], "invalid latest release")
-        require(tuple(map(int, current.split("."))) <= tuple(map(int, selected.split("."))),
-                "refusing to replace a newer latest release")
+        if tuple(map(int, current.split("."))) > tuple(map(int, selected.split("."))):
+            print(f"Latest promotion skipped: {current} is newer than {selected}")
+            return  # Reconciliation must never replace a newer latest release.
     # Workflow-level concurrency serializes promotions made by this workflow.
     require(type(release["id"]) is int and release["id"] > 0, "invalid release ID")
     require(os.environ.get("GH_TOKEN"), "GH_TOKEN required for latest promotion")

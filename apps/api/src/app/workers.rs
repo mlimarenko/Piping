@@ -10,9 +10,6 @@ use uuid::Uuid;
 
 use crate::contexts::connections::infrastructure::connection_session_snapshot;
 use crate::contexts::event_rules::{capture_native_deliveries, dispatch_native_deliveries};
-use crate::contexts::sync::infrastructure::{
-    ProviderRequestJournalRepository, WebhookEventRepository, outbox_queue_snapshot,
-};
 use crate::{
     contexts::connections::application::connection_service::ServicePrincipalLaunchAuthority,
     contexts::connections::application::{
@@ -25,20 +22,22 @@ use crate::{
         principal_subject,
     },
     contexts::playbooks::domain::{
-        InventorySelection, LaunchSpec, PlaybookRun, PlaybookRunGroup, PlaybookRunStatus,
-        automation_lifecycle_event,
+        LaunchInventory, LaunchSpec, PlaybookPreDispatchRefusal, PlaybookRun, PlaybookRunGroup,
+        PlaybookRunStatus, automation_lifecycle_event,
     },
     contexts::playbooks::infrastructure::persistence::{
-        CompleteRunBatchItemRecord, CompleteRunGroupBatchRecord, PlaybookRepository,
+        CompleteRunBatchItemRecord, CompleteRunGroupBatchRecord, FencedOutboundRun,
+        OutboundRunCheck, PlaybookRepository, RunLeaseQueue,
     },
     contexts::playbooks::infrastructure::{
         AnsibleDispatchOutcome, AnsibleJobRequest, AnsibleRunnerClient, RUNNER_CONTRACT_VERSION,
         build_managed_inventory_line, sanitize_host_alias, snapshot_for_launch,
     },
 };
+use piping_contracts::outbound_runner::{OutboundDispatchProgress, RunOffer};
 use piping_contracts::playbook_runner::{
     ProjectSnapshot, ResolvedInventory, ResolvedLaunch, ResolvedTarget as WireResolvedTarget,
-    SupervisorCallbacks,
+    RunnerDispatchReceipt, SupervisorCallbacks,
 };
 use piping_inventory_domain::{
     access_control::domain::Principal,
@@ -51,8 +50,11 @@ use piping_inventory_domain::{
     errors::AppError,
     observability::{
         EventFields, LogLevel, NoiseBudgetProfile, attach_parent_context_from_traceparent,
-        instrument_span, log_error_event, log_event, metrics,
+        instrument_span, log_error_event, log_event, metrics, operation_span,
     },
+};
+use piping_sync::infrastructure::{
+    ProviderRequestJournalRepository, WebhookEventRepository, outbox_queue_snapshot,
 };
 
 use super::AppState;
@@ -284,6 +286,43 @@ fn log_worker_recovery(backoff: &WorkerBackoff, event: &str, operation: &str) {
     );
 }
 
+/// Emit one observability source health transition.
+///
+/// The monitoring crate owns the cross-tick state and the bounded context; this
+/// only maps it to the shared log contract. Failures keep a per-source noise key
+/// so one degraded source never budgets another source's first failure, and the
+/// repeat cadence comes from the registry instead of one line per tick.
+fn log_source_health_transition(
+    transition: &piping_monitoring::application::SourceHealthTransition,
+) {
+    let mut fields = EventFields::default()
+        .with_operation("observability_list_poll")
+        .with_status(transition.status())
+        .with_noise_key(transition.source_key());
+    for (key, value) in transition.context() {
+        fields = fields.with_context(key, value);
+    }
+    match transition {
+        piping_monitoring::application::SourceHealthTransition::Failed { .. } => {
+            log_error_event(
+                transition.event_name(),
+                "observability_list_poll_source_error",
+                // Fixed code owned by the failing operation; never the raw
+                // error, URL, response body or exception.
+                transition
+                    .reason()
+                    .map(|reason| reason.as_str())
+                    .unwrap_or("source_failed")
+                    .to_string(),
+                fields,
+            );
+        }
+        piping_monitoring::application::SourceHealthTransition::Recovered { .. } => {
+            log_event(LogLevel::Info, transition.event_name(), fields);
+        }
+    }
+}
+
 pub(super) async fn run_outbox_worker(state: AppState, mut shutdown_rx: watch::Receiver<bool>) {
     metrics::record_worker_heartbeat(metrics::Worker::Outbox);
     let sync_runtime = &state.settings.sync_runtime;
@@ -384,6 +423,8 @@ pub(super) async fn run_observability_poller_worker(
     let poll_interval_ms = state.settings.monitoring.list_poll_interval_ms.max(1);
     let mut backoff =
         WorkerBackoff::starting_immediately(poll_interval_ms, WorkerRetryConfig::POLLER);
+    // Cross-tick source health: one owner of the failure/repeat/recovery signal.
+    let mut source_health = piping_monitoring::application::SourceHealthRegistry::default();
 
     loop {
         tokio::select! {
@@ -395,60 +436,106 @@ pub(super) async fn run_observability_poller_worker(
             _ = tokio::time::sleep(std::time::Duration::from_millis(backoff.next_sleep_ms())) => {
                 metrics::record_worker_heartbeat(metrics::Worker::ObservabilityPoller);
                 let mut tick = metrics::start_worker_tick(metrics::Worker::ObservabilityPoller);
-                match piping_monitoring::application::poll_observability_list_metrics(
-                    &state.db_pool,
-                    &state.redis,
-                    &state.repositories.discovery,
-                    state.services.secret_store.as_ref(),
-                    &state.settings.monitoring,
+                // Correlate every event of this tick, including per-source
+                // failures, with the worker span. The source failures used to
+                // arrive without a trace_id, so stdout and OTLP copies could
+                // not be joined to the tick that produced them.
+                instrument_span(
+                    operation_span("observability.list_poll", &[]),
+                    async {
+                        match piping_monitoring::application::poll_observability_list_metrics(
+                            &state.db_pool,
+                            &state.redis,
+                            &state.repositories.discovery,
+                            state.services.secret_store.as_ref(),
+                            &state.settings.monitoring,
+                        )
+                        .await
+                        {
+                            Ok(summary) => {
+                                for (source_type, outcome) in summary.source_outcomes() {
+                                    metrics::record_monitoring_source_poll_outcome(
+                                        source_type,
+                                        outcome,
+                                    );
+                                }
+                                for transition in source_health.observe(&summary) {
+                                    log_source_health_transition(&transition);
+                                }
+                                // A disabled/deleted configuration is dropped
+                                // only when the tick loaded a complete catalog;
+                                // a skipped window keeps its degraded entry.
+                                source_health.retain_known_catalog(&summary);
+                                // Display the state after `observe`, not the
+                                // current window's success alone: a source that
+                                // is still degraded but skipped by this window
+                                // must not read as `ok`.
+                                let health = source_health.snapshot();
+                                tick.record(true);
+                                log_worker_recovery(
+                                    &backoff,
+                                    "monitoring.observability.list_poll.recovered",
+                                    "observability_list_poll",
+                                );
+                                backoff.on_success();
+                                let status = if health.is_healthy { "ok" } else { "degraded" };
+                                let mut fields = EventFields::default()
+                                    .with_operation("observability_list_poll")
+                                    .with_status(status)
+                                    .with_context(
+                                        "hosts_scanned",
+                                        summary.hosts_scanned.to_string(),
+                                    )
+                                    .with_context(
+                                        "distinct_queries",
+                                        summary.distinct_queries.to_string(),
+                                    )
+                                    .with_context(
+                                        "cache_keys_written",
+                                        summary.cache_keys_written.to_string(),
+                                    )
+                                    .with_context(
+                                        "alert_sources_queried",
+                                        summary.alert_sources_queried.to_string(),
+                                    )
+                                    .with_context(
+                                        "alert_cache_keys_written",
+                                        summary.alert_cache_keys_written.to_string(),
+                                    );
+                                if !health.is_healthy {
+                                    // Count and bounded types only. Identity ids
+                                    // stay in the per-source transition events.
+                                    fields = fields
+                                        .with_context(
+                                            "failed_sources",
+                                            health.failing_sources.to_string(),
+                                        )
+                                        .with_context(
+                                            "failed_source_types",
+                                            health.source_types.join(","),
+                                        );
+                                }
+                                log_event(
+                                    LogLevel::Info,
+                                    "monitoring.observability.list_poll.completed",
+                                    fields,
+                                );
+                            }
+                            Err(error) => {
+                                tick.record(false);
+                                let retry_in_ms = backoff.on_failure();
+                                log_worker_failure(
+                                    "monitoring.observability.list_poll.failed",
+                                    "observability_list_poll_error",
+                                    error.to_string(),
+                                    "observability_list_poll",
+                                    Some(WorkerRetryContext::new(&backoff, retry_in_ms)),
+                                );
+                            }
+                        }
+                    },
                 )
-                .await
-                {
-                    Ok(summary) => {
-                        tick.record(true);
-                        log_worker_recovery(
-                            &backoff,
-                            "monitoring.observability.list_poll.recovered",
-                            "observability_list_poll",
-                        );
-                        backoff.on_success();
-                        log_event(
-                            LogLevel::Info,
-                            "monitoring.observability.list_poll.completed",
-                            EventFields::default()
-                                .with_operation("observability_list_poll")
-                                .with_status("ok")
-                                .with_context("hosts_scanned", summary.hosts_scanned.to_string())
-                                .with_context(
-                                    "distinct_queries",
-                                    summary.distinct_queries.to_string(),
-                                )
-                                .with_context(
-                                    "cache_keys_written",
-                                    summary.cache_keys_written.to_string(),
-                                )
-                                .with_context(
-                                    "alert_sources_queried",
-                                    summary.alert_sources_queried.to_string(),
-                                )
-                                .with_context(
-                                    "alert_cache_keys_written",
-                                    summary.alert_cache_keys_written.to_string(),
-                                ),
-                        );
-                    }
-                    Err(error) => {
-                        tick.record(false);
-                        let retry_in_ms = backoff.on_failure();
-                        log_worker_failure(
-                            "monitoring.observability.list_poll.failed",
-                            "observability_list_poll_error",
-                            error.to_string(),
-                            "observability_list_poll",
-                            Some(WorkerRetryContext::new(&backoff, retry_in_ms)),
-                        );
-                    }
-                }
+                .await;
             }
         }
     }
@@ -858,18 +945,27 @@ async fn run_playbook_run_worker_tick(
         }
     }
 
+    if !runner_client.is_enabled() {
+        return outcome;
+    }
+
     // 2) Lease groups directly. The execution unit is the run group, so a Native
     // launch with zero host rows is leased and dispatched like any other group.
     let groups = match state
         .services
         .playbooks
-        .lease_queued_groups(LeaseQueuedRunsInput {
-            lease_owner: lease_owner.to_string(),
-            limit: Some(runtime.run_lease_limit),
-            lease_ttl_seconds: Some(runtime.run_lease_ttl_seconds),
-            max_concurrent_groups: Some(i64::from(runtime.max_concurrent_runs)),
-            max_concurrent_runs_per_group: Some(i64::from(runtime.max_concurrent_runs_per_group)),
-        })
+        .lease_queued_groups(
+            LeaseQueuedRunsInput {
+                lease_owner: lease_owner.to_string(),
+                limit: Some(runtime.run_lease_limit),
+                lease_ttl_seconds: Some(runtime.run_lease_ttl_seconds),
+                max_concurrent_groups: Some(i64::from(runtime.max_concurrent_runs)),
+                max_concurrent_runs_per_group: Some(i64::from(
+                    runtime.max_concurrent_runs_per_group,
+                )),
+            },
+            RunLeaseQueue::Bundled,
+        )
         .await
     {
         Ok(groups) => groups,
@@ -908,6 +1004,160 @@ async fn run_playbook_run_worker_tick(
     }
 
     outcome
+}
+
+pub(crate) async fn claim_outbound_run(
+    state: &AppState,
+    queue: RunLeaseQueue<'_>,
+) -> Result<Option<RunOffer>, AppError> {
+    let RunLeaseQueue::Outbound { runner_id, .. } = queue else {
+        return Err(AppError::Auth("TOKEN_INVALID".into()));
+    };
+    let runtime = &state.settings.playbook_runtime;
+    let owner = format!("outbound:{runner_id}:{}", Uuid::now_v7());
+    let groups = state
+        .services
+        .playbooks
+        .lease_queued_groups(
+            LeaseQueuedRunsInput {
+                lease_owner: owner.clone(),
+                limit: Some(1),
+                lease_ttl_seconds: Some(runtime.run_lease_ttl_seconds),
+                max_concurrent_groups: Some(i64::from(runtime.max_concurrent_runs)),
+                max_concurrent_runs_per_group: Some(i64::from(
+                    runtime.max_concurrent_runs_per_group,
+                )),
+            },
+            queue,
+        )
+        .await?;
+    Ok(groups.into_iter().next().map(|group| RunOffer {
+        run_group_id: group.id,
+        lease_owner: owner,
+        revision_id: group.launch_spec.revision_id,
+        image: group.launch_spec.image,
+        image_digest: group.launch_spec.image_digest,
+    }))
+}
+
+pub(crate) async fn redeem_outbound_run(
+    state: &AppState,
+    queue: RunLeaseQueue<'_>,
+    origin: &str,
+    offer: &RunOffer,
+    image_ready: bool,
+) -> Result<Option<AnsibleJobRequest>, AppError> {
+    let fence = state
+        .services
+        .playbooks
+        .lock_outbound_run(queue, OutboundRunCheck::Offer(offer))
+        .await?;
+    if !image_ready {
+        let group = fence.release().await?;
+        fail_group(
+            state,
+            &offer.lease_owner,
+            &group,
+            "The pinned execution image is unavailable on the outbound runner",
+            Some(PlaybookPreDispatchRefusal::RunnerUnavailable),
+        )
+        .await;
+        return Ok(None);
+    }
+    let group = fence.group.clone();
+    let (started, job) = prepare_leased_dispatch(
+        state,
+        &offer.lease_owner,
+        queue,
+        origin,
+        &group,
+        Some((offer, fence)),
+    )
+    .await
+    .ok_or_else(|| AppError::Conflict("Outbound lease could not be prepared".into()))?;
+    let receipt = RunnerDispatchReceipt {
+        dispatch_id: job.dispatch_id,
+        run_group_id: job.run_group_id,
+        dispatch_attempt: job.dispatch_attempt,
+    };
+    let delivery = async {
+        state
+            .services
+            .playbooks
+            .lock_outbound_run(queue, OutboundRunCheck::Delivery(offer, &receipt))
+            .await?
+            .release()
+            .await
+    }
+    .await;
+    if let Err(error) = delivery {
+        fail_group(
+            state,
+            &offer.lease_owner,
+            &started,
+            "Outbound authorization changed before delivery",
+            Some(PlaybookPreDispatchRefusal::RunnerUnavailable),
+        )
+        .await;
+        return Err(error);
+    }
+    Ok(Some(job))
+}
+
+pub(crate) async fn report_outbound_dispatch(
+    state: &AppState,
+    queue: RunLeaseQueue<'_>,
+    receipt: &RunnerDispatchReceipt,
+    request_start: bool,
+) -> Result<OutboundDispatchProgress, AppError> {
+    let fence = state
+        .services
+        .playbooks
+        .lock_outbound_run(queue, OutboundRunCheck::Progress(receipt))
+        .await?;
+    let group = fence.group.clone();
+    if request_start
+        && group.status == PlaybookRunStatus::Dispatching
+        && group.cancel_requested_at.is_none()
+        && group.finished_at.is_none()
+    {
+        fence
+            .during(async {
+                let principal = state
+                    .services
+                    .playbooks
+                    .resolve_run_principal(&group)
+                    .await?;
+                super::playbook_secret_gate::authorize_prepared_launch(
+                    &state.db_pool,
+                    &state.services.access_control,
+                    &state.repositories.secrets,
+                    &principal,
+                    None,
+                    &group.launch_spec,
+                )
+                .await?;
+                Ok::<_, AppError>(())
+            })
+            .await??;
+    } else {
+        fence.release().await?;
+    }
+    let stop_required = if group.cancel_requested_at.is_some() || group.finished_at.is_some() {
+        true
+    } else {
+        match (group.status, request_start) {
+            (PlaybookRunStatus::Dispatching, true) => {
+                let owner = group.lease_owner.as_deref().ok_or_else(|| {
+                    AppError::Conflict("Outbound dispatch has no lease owner".into())
+                })?;
+                !mark_group_running(state, owner, &group, queue, Some(receipt)).await?
+            }
+            (PlaybookRunStatus::Dispatching | PlaybookRunStatus::Running, false) => false,
+            _ => true,
+        }
+    };
+    Ok(OutboundDispatchProgress { stop_required })
 }
 
 /// Dispatch backoff: attempt 1 waits one base interval, attempt 2 two, and so
@@ -962,6 +1212,29 @@ struct PreparedGroupLaunch {
     native_connection: Option<Value>,
 }
 
+struct GroupPreparationError {
+    refusal: PlaybookPreDispatchRefusal,
+    detail: String,
+}
+
+impl GroupPreparationError {
+    fn new(refusal: PlaybookPreDispatchRefusal, detail: impl ToString) -> Self {
+        Self {
+            refusal,
+            detail: detail.to_string(),
+        }
+    }
+
+    fn access_or(fallback: PlaybookPreDispatchRefusal, error: AppError) -> Self {
+        let refusal = match error {
+            AppError::Forbidden(_) => PlaybookPreDispatchRefusal::AccessDenied,
+            AppError::MissingSecret(_) => PlaybookPreDispatchRefusal::CredentialsUnavailable,
+            _ => fallback,
+        };
+        Self::new(refusal, error)
+    }
+}
+
 /// Load and verify everything that must hold before the group may start.
 ///
 /// The immutable revision is loaded by the IDs captured in the stored launch and
@@ -970,22 +1243,53 @@ struct PreparedGroupLaunch {
 async fn prepare_group_launch(
     state: &AppState,
     group: &PlaybookRunGroup,
-) -> Result<PreparedGroupLaunch, String> {
+    queue: RunLeaseQueue<'_>,
+) -> Result<PreparedGroupLaunch, GroupPreparationError> {
+    use PlaybookPreDispatchRefusal::{
+        CredentialsUnavailable, PreparationFailed, RevisionUnavailable, RunnerUnavailable,
+    };
     let launch = &group.launch_spec;
+    match (queue, launch.outbound_recipient) {
+        (RunLeaseQueue::Bundled, None) => {}
+        (
+            RunLeaseQueue::Outbound {
+                runner_id,
+                generation,
+                ..
+            },
+            Some(recipient),
+        ) if runner_id == recipient.runner_id && generation == recipient.generation => {
+            state
+                .services
+                .playbooks
+                .verify_outbound_recipient(launch)
+                .await
+                .map_err(|error| GroupPreparationError::new(RunnerUnavailable, error))?;
+        }
+        _ => {
+            return Err(GroupPreparationError::new(
+                RunnerUnavailable,
+                "Run group belongs to another runner",
+            ));
+        }
+    }
     let revision = state
         .services
         .playbooks
         .get_project_revision(launch.project_id, launch.revision_id)
         .await
-        .map_err(|error| format!("Failed to load the pinned project revision: {error}"))?
-        .ok_or_else(|| "Pinned project revision was not found".to_string())?;
-    let snapshot = snapshot_for_launch(launch, revision).map_err(|error| error.to_string())?;
+        .map_err(|error| GroupPreparationError::new(RevisionUnavailable, error))?
+        .ok_or_else(|| {
+            GroupPreparationError::new(RevisionUnavailable, "Pinned project revision was not found")
+        })?;
+    let snapshot = snapshot_for_launch(launch, revision)
+        .map_err(|error| GroupPreparationError::new(RevisionUnavailable, error))?;
     let principal = state
         .services
         .playbooks
         .resolve_run_principal(group)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| GroupPreparationError::access_or(PreparationFailed, error))?;
     let fresh_authorization = super::playbook_secret_gate::authorize_prepared_launch(
         &state.db_pool,
         &state.services.access_control,
@@ -995,9 +1299,9 @@ async fn prepare_group_launch(
         launch,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| GroupPreparationError::access_or(PreparationFailed, error))?;
     let native_connection = match &launch.inventory {
-        InventorySelection::Native {
+        LaunchInventory::Native {
             ssh_record_id: Some(record_id),
             ..
         } => {
@@ -1007,11 +1311,18 @@ async fn prepare_group_launch(
                     .get("ssh_record_contexts")
                     .cloned()
                     .ok_or_else(|| {
-                        "Native SSH credential delegation is missing from the launch snapshot"
-                            .to_string()
+                        GroupPreparationError::new(
+                            CredentialsUnavailable,
+                            "Native SSH credential delegation is missing from the launch snapshot",
+                        )
                     })?,
             )
-            .map_err(|_| "Native SSH credential delegation snapshot is invalid".to_string())?;
+            .map_err(|_| {
+                GroupPreparationError::new(
+                    CredentialsUnavailable,
+                    "Native SSH credential delegation snapshot is invalid",
+                )
+            })?;
             let credential_user_id = match &principal {
                 Principal::User { id } => Some(*id),
                 Principal::ServicePrincipal(_) => None,
@@ -1033,7 +1344,7 @@ async fn prepare_group_launch(
                         ),
                     )
                     .await
-                    .map_err(|error| error.to_string())?,
+                    .map_err(|error| GroupPreparationError::access_or(CredentialsUnavailable, error))?,
             )
         }
         _ => None,
@@ -1044,9 +1355,9 @@ async fn prepare_group_launch(
         &authorized,
         &launch.options.secret_refs,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| GroupPreparationError::new(CredentialsUnavailable, error))?;
     let declared = declared_secret_env(&launch.options.secret_refs, &authorized)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| GroupPreparationError::new(CredentialsUnavailable, error))?;
     let secret_env = super::playbook_secret_gate::resolve_runtime_secret_env(
         &state.db_pool,
         &state.services.access_control,
@@ -1056,7 +1367,7 @@ async fn prepare_group_launch(
         &declared,
     )
     .await
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| GroupPreparationError::access_or(CredentialsUnavailable, error))?;
     if !secret_env.is_empty() {
         log_event(
             LogLevel::Info,
@@ -1086,23 +1397,66 @@ async fn execute_leased_run_group(
     runner_client: &AnsibleRunnerClient,
     group: PlaybookRunGroup,
 ) {
+    let Some((group, job)) = prepare_leased_dispatch(
+        state,
+        lease_owner,
+        RunLeaseQueue::Bundled,
+        &state.settings.playbook_runtime.self_callback_base_url,
+        &group,
+        None,
+    )
+    .await
+    else {
+        return;
+    };
+    dispatch_started_group(state, lease_owner, runner_client, &group, job).await;
+}
+
+async fn prepare_leased_dispatch(
+    state: &AppState,
+    lease_owner: &str,
+    queue: RunLeaseQueue<'_>,
+    callback_base_url: &str,
+    group: &PlaybookRunGroup,
+    outbound: Option<(&RunOffer, FencedOutboundRun)>,
+) -> Option<(PlaybookRunGroup, AnsibleJobRequest)> {
     if group.lease_owner.as_deref() != Some(lease_owner)
         || group.status != PlaybookRunStatus::Leased
     {
-        return;
+        return None;
     }
     let run_group_id = group.id;
-    let prepared = match prepare_group_launch(state, &group).await {
+    let work = prepare_group_launch(state, group, queue);
+    let (offer, prepared) = match outbound {
+        Some((offer, fence)) => (
+            Some(offer),
+            fence.during(work).await.unwrap_or_else(|error| {
+                Err(GroupPreparationError::new(
+                    PlaybookPreDispatchRefusal::RunnerUnavailable,
+                    error,
+                ))
+            }),
+        ),
+        None => (None, work.await),
+    };
+    let prepared = match prepared {
         Ok(prepared) => prepared,
-        Err(reason) => {
-            fail_group(state, lease_owner, &group, &reason).await;
-            return;
+        Err(error) => {
+            fail_group(
+                state,
+                lease_owner,
+                group,
+                &error.detail,
+                Some(error.refusal),
+            )
+            .await;
+            return None;
         }
     };
     let started = match state
         .services
         .playbooks
-        .start_leased_run_group(run_group_id, lease_owner)
+        .start_leased_run_group(run_group_id, lease_owner, queue)
         .await
     {
         Ok(started) => started,
@@ -1114,17 +1468,18 @@ async fn execute_leased_run_group(
                 "playbook_run_worker_start",
                 None,
             );
-            return;
+            return None;
         }
         Err(error) => {
             fail_group(
                 state,
                 lease_owner,
-                &group,
+                group,
                 &format!("Failed to start run group: {error}"),
+                Some(PlaybookPreDispatchRefusal::PreparationFailed),
             )
             .await;
-            return;
+            return None;
         }
     };
     if started.run_group.id != run_group_id {
@@ -1133,18 +1488,58 @@ async fn execute_leased_run_group(
             lease_owner,
             &started.run_group,
             "Started run group identity does not match the leased group",
+            None,
         )
         .await;
-        return;
+        return None;
     }
-    let job = match build_group_job(state, lease_owner, &group, &prepared, &started).await {
+    let work = build_group_job(
+        state,
+        lease_owner,
+        callback_base_url,
+        group,
+        &prepared,
+        &started,
+    );
+    let job = if let Some(offer) = offer {
+        fenced_outbound_credentials(state, queue, offer, &started.run_group, work).await
+    } else {
+        work.await
+    };
+    let job = match job {
         Ok(job) => job,
         Err(reason) => {
-            fail_group(state, lease_owner, &started.run_group, &reason).await;
-            return;
+            fail_group(state, lease_owner, &started.run_group, &reason, None).await;
+            return None;
         }
     };
-    dispatch_started_group(state, lease_owner, runner_client, &started.run_group, job).await;
+    Some((started.run_group, job))
+}
+
+async fn fenced_outbound_credentials(
+    state: &AppState,
+    queue: RunLeaseQueue<'_>,
+    offer: &RunOffer,
+    group: &PlaybookRunGroup,
+    work: impl std::future::Future<Output = Result<AnsibleJobRequest, String>>,
+) -> Result<AnsibleJobRequest, String> {
+    let receipt = RunnerDispatchReceipt {
+        dispatch_id: group
+            .dispatch_id
+            .ok_or("Outbound dispatch has no identity")?,
+        run_group_id: group.id,
+        dispatch_attempt: group.dispatch_attempt,
+    };
+    let fence = state
+        .services
+        .playbooks
+        .lock_outbound_run(queue, OutboundRunCheck::Delivery(offer, &receipt))
+        .await
+        .map_err(|error| error.to_string())?;
+    fence
+        .during(work)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 fn allocate_target_alias(base: &str, allocated: &mut BTreeSet<String>) -> String {
@@ -1212,6 +1607,7 @@ fn piping_host_vars(run: &PlaybookRun) -> BTreeMap<String, String> {
 async fn build_group_job(
     state: &AppState,
     lease_owner: &str,
+    callback_base_url: &str,
     group: &PlaybookRunGroup,
     prepared: &PreparedGroupLaunch,
     started: &crate::contexts::playbooks::application::PlaybookRunGroupExecution,
@@ -1228,7 +1624,7 @@ async fn build_group_job(
     let mut run_tokens = BTreeMap::new();
     let mut targets = Vec::new();
     let inventory = match &launch.inventory {
-        InventorySelection::Managed { .. } => {
+        LaunchInventory::Managed { .. } => {
             let principal = state
                 .services
                 .playbooks
@@ -1285,6 +1681,14 @@ async fn build_group_job(
                 .map_err(|error| {
                     format!("Failed to resolve SSH launch for target {target_id}: {error}")
                 })?;
+                if launch.outbound_recipient.is_some()
+                    && connection.proxy_payload.get("jump").is_some()
+                {
+                    return Err(
+                        "Outbound execution requires a direct connection within the runner site"
+                            .into(),
+                    );
+                }
                 let alias = allocate_run_inventory_alias(run, &mut allocated_aliases);
                 let line = build_managed_inventory_line(
                     &alias,
@@ -1306,7 +1710,7 @@ async fn build_group_job(
             }
             ResolvedInventory::Managed { content }
         }
-        InventorySelection::Native { sources, .. } => {
+        LaunchInventory::Native { sources, .. } => {
             for target in &launch.targets {
                 let alias = allocate_target_alias(&target.hostname, &mut allocated_aliases);
                 targets.push(WireResolvedTarget {
@@ -1334,11 +1738,7 @@ async fn build_group_job(
         },
         sandbox_run_tokens: started.sandbox_run_tokens.clone(),
         lease_owner: lease_owner.to_string(),
-        callback_base_url: state
-            .settings
-            .playbook_runtime
-            .self_callback_base_url
-            .clone(),
+        callback_base_url: callback_base_url.to_owned(),
         project: prepared.snapshot.clone(),
         launch: ResolvedLaunch {
             image,
@@ -1394,7 +1794,19 @@ async fn dispatch_started_group(
 
     match runner_client.dispatch_job(&job).await {
         AnsibleDispatchOutcome::Accepted(_) => {
-            mark_group_running(state, lease_owner, group).await;
+            if let Err(error) =
+                mark_group_running(state, lease_owner, group, RunLeaseQueue::Bundled, None).await
+            {
+                log_error_event(
+                    "playbooks.run_worker.mark_running_failed",
+                    "playbook_run_worker_mark_running_error",
+                    error.to_string(),
+                    EventFields::default()
+                        .with_operation("playbook_run_worker_mark_running")
+                        .with_status("failed")
+                        .with_resource("playbook_run_group", group.id.to_string()),
+                );
+            }
         }
         AnsibleDispatchOutcome::NotAccepted(reason) => {
             requeue_or_fail_group(
@@ -1424,28 +1836,23 @@ async fn dispatch_started_group(
     }
 }
 
-async fn mark_group_running(state: &AppState, lease_owner: &str, group: &PlaybookRunGroup) {
-    match state
+async fn mark_group_running(
+    state: &AppState,
+    lease_owner: &str,
+    group: &PlaybookRunGroup,
+    queue: RunLeaseQueue<'_>,
+    receipt: Option<&RunnerDispatchReceipt>,
+) -> Result<bool, AppError> {
+    let running = state
         .services
         .playbooks
-        .mark_run_group_running(group.id, lease_owner)
-        .await
-    {
-        Ok(Some(running)) => {
-            record_worker_group_audit(state, "playbook.run_group.dispatched", &running).await;
-        }
-        Ok(None) | Err(AppError::Conflict(_)) => {}
-        Err(error) => {
-            log_error_event(
-                "playbooks.run_worker.mark_running_failed",
-                "playbook_run_worker_mark_running_error",
-                error.to_string(),
-                EventFields::default()
-                    .with_operation("playbook_run_worker_mark_running")
-                    .with_status("failed")
-                    .with_resource("playbook_run_group", group.id.to_string()),
-            );
-        }
+        .mark_run_group_running(group.id, lease_owner, queue, receipt)
+        .await?;
+    if let Some(running) = running {
+        record_worker_group_audit(state, "playbook.run_group.dispatched", &running).await;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -1606,6 +2013,7 @@ async fn requeue_or_fail_group(
                     "{reason} (dispatch attempt {}/{} exhausted)",
                     group.dispatch_attempt, PLAYBOOK_DISPATCH_MAX_ATTEMPTS
                 ),
+                None,
             )
             .await;
             return;
@@ -1653,7 +2061,7 @@ async fn requeue_or_fail_group(
                     .with_resource("playbook_run_group", group.id.to_string())
                     .with_context("reason", reason.to_string()),
             );
-            fail_group(state, lease_owner, group, reason).await;
+            fail_group(state, lease_owner, group, reason, None).await;
         }
     }
 }
@@ -1661,7 +2069,13 @@ async fn requeue_or_fail_group(
 /// Terminally fail a leased or dispatching group, including a Native launch with
 /// zero host rows. Per-host rows are failed explicitly when they exist; the
 /// group outcome is always carried in `group_status`.
-async fn fail_group(state: &AppState, lease_owner: &str, group: &PlaybookRunGroup, reason: &str) {
+async fn fail_group(
+    state: &AppState,
+    lease_owner: &str,
+    group: &PlaybookRunGroup,
+    reason: &str,
+    refusal: Option<PlaybookPreDispatchRefusal>,
+) {
     log_event(
         LogLevel::Warning,
         "playbooks.run_worker.group_failed",
@@ -1718,7 +2132,7 @@ async fn fail_group(state: &AppState, lease_owner: &str, group: &PlaybookRunGrou
     if let Err(error) = state
         .repositories
         .playbooks
-        .complete_run_group_batch(record)
+        .complete_run_group_batch(record, refusal)
         .await
     {
         log_error_event(
@@ -2101,7 +2515,7 @@ mod tests {
         piping_host_vars, schedule_launch_failed_event, worker_group_audit_event,
     };
     use crate::contexts::playbooks::domain::{
-        InventorySelection, LaunchOptions, LaunchSpec, PlaybookRun, PlaybookRunGroup,
+        LaunchInventory, LaunchOptions, LaunchSpec, PlaybookRun, PlaybookRunGroup,
         PlaybookRunStatus, PlaybookRunTriggerKind, PlaybookScheduleMisfirePolicy,
     };
     use chrono::{TimeZone, Utc};
@@ -2171,10 +2585,12 @@ mod tests {
         let principal_id = Uuid::from_u128(3);
         let mut group = PlaybookRunGroup {
             id: group_id,
-            template_id: Uuid::from_u128(4),
+            template_id: Some(Uuid::from_u128(4)),
+            template_name: None,
+            project_id: None,
             launch_spec: LaunchSpec {
                 catalog_capability: None,
-                template_id: Uuid::from_u128(4),
+                template_id: Some(Uuid::from_u128(4)),
                 project_id: Uuid::from_u128(5),
                 revision_id: Uuid::from_u128(6),
                 tree_sha256: "0".repeat(64),
@@ -2183,7 +2599,7 @@ mod tests {
                 image_digest: format!("sha256:{}", "0".repeat(64)),
                 workdir: ".".into(),
                 playbook_paths: vec!["site.yml".into()],
-                inventory: InventorySelection::Native {
+                inventory: LaunchInventory::Native {
                     sources: vec!["inventory.yml".into()],
                     ssh_record_id: None,
                 },
@@ -2197,6 +2613,7 @@ mod tests {
                     timeout_seconds: 60,
                 },
                 targets: Vec::new(),
+                outbound_recipient: None,
             },
             target_set_id: None,
             schedule_id: Some(schedule_id),

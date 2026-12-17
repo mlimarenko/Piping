@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import {
   Plus,
@@ -7,16 +7,17 @@ import {
   Layers,
   Settings2,
   AlertCircle,
+  ChevronDown,
   Eye,
 } from "lucide-react";
 
 import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
-import { Textarea } from "@/shared/ui-primitives/textarea";
-import { Switch } from "@/shared/ui-primitives/switch";
-import { Checkbox } from "@/shared/ui-primitives/checkbox";
-import { Badge } from "@/shared/ui-primitives/badge";
 import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
+import { Textarea } from "@/shared/ui-primitives/textarea";
+import { SwitchRow } from "@/shared/ui-primitives/switch";
+import { Checkbox } from "@/shared/ui-primitives/checkbox";
+import { RequiredMark } from "@/shared/ui-primitives/label";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import FormSelect from "@/shared/ui-shared/FormSelect";
 import {
@@ -24,7 +25,6 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/shared/ui-primitives/collapsible";
-import { ChevronDown } from "lucide-react";
 import { cn } from "@/shared/lib/utils";
 
 import {
@@ -51,10 +51,13 @@ import {
   type TemplateStep,
   type TemplateVariable,
 } from "./templateTypes";
-import { FieldHelp, TokenMenu } from "./templateEditorShared";
+import { TokenMenu } from "./templateEditorShared";
+import { FieldHelp } from "@/shared/ui-shared/FieldHelp";
+import { Hint } from "@/shared/ui-shared/Hint";
 import FormField, { FormFieldControl } from "@/shared/ui-shared/FormField";
 import EntityEditorPage from "@/shared/ui-shared/EntityEditorPage";
 import FormSection from "@/shared/ui-shared/FormSection";
+import FormGrid from "@/shared/ui-shared/FormGrid";
 import {
   useConflictPolicyHelp,
   useValueTypeHelp,
@@ -259,7 +262,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
   // Steps
   const addStep = () => {
     if (!editable) return;
-    const row = stepRow(createTemplateStep(), true);
+    const row = stepRow(createTemplateStep(t), true);
     edit((current) => {
       const values = templateFromEditorDraft(current);
       const withStep: TemplateEditorDraft = {
@@ -315,7 +318,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
             ? {
                 ...s,
                 resource_type: resourceType,
-                title: definition.defaultTitle,
+                title: t(`inventory.templates.resourceTypes.${resourceType}`),
                 step_key: nextUniqueStepKey(definition.defaultStepKey, values.steps, index),
                 payload_template: {},
               }
@@ -418,21 +421,6 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
   // Because `issues` is derived live on every render, fixing the last issue hides
   // the banner immediately without any reset effect.
 
-  // Small destructive count shown on a collapsed item's summary row so its
-  // hidden validation errors stay visible at a glance.
-  const IssuePip = ({ count }: { count: number }) => {
-    if (count === 0) return null;
-    return (
-      <Badge
-        variant="outline"
-        className="h-5 shrink-0 gap-1 border-status-negative/40 px-1.5 text-xs text-status-negative"
-      >
-        <AlertCircle className="h-3 w-3" />
-        {count}
-      </Badge>
-    );
-  };
-
   const sections: Array<{ value: EditorTab; label: string; icon: typeof VarIcon }> = [
     { value: "meta", label: t("inventory.templates.editor.sectionMeta"), icon: Settings2 },
     { value: "variables", label: `${t("inventory.templates.builder.variables")} (${template.variables.length})`, icon: VarIcon },
@@ -450,7 +438,8 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
     const id = `var-${index}-default-input`;
     const issue = issueFor(`var-${index}-default`);
     const fieldProps = {
-      label: <>{t("inventory.templates.builder.variableDefault")}<FieldHelp text={t("inventory.templates.editor.help_variableDefault")} /></>,
+      label: t("inventory.templates.builder.variableDefault"),
+      labelAccessory: <FieldHelp text={t("inventory.templates.editor.help_variableDefault")} />,
       error: issue ? issueMessage(issue) : undefined,
     };
     if (variable.value_type === "boolean") {
@@ -486,7 +475,6 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
         value={value}
         onChange={(e) => updateVariableDefault(index, e.target.value)}
         aria-invalid={!!issueFor(`var-${index}-default`)}
-        placeholder={t("inventory.templates.builder.variableDefault")}
         className="h-9 font-mono text-sm"
       />
           )}
@@ -512,49 +500,36 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
 
       <Tabs value={activeTab} onValueChange={value => setActiveTab(value as EditorTab)} className="min-w-0">
         <SectionTabs items={tabs} aria-label={t("inventory.templates.editor.sections")} />
-        <div ref={scrollRef} className="min-w-0 py-4">
+        <div ref={scrollRef} className="min-w-0">
             {/* ── META ─────────────────────────────────────────────────── */}
              <TabsContent value="meta" className="mt-0">
-             <fieldset disabled={!editable} className="min-w-0">
-             <FormSection title={t("inventory.templates.editor.sectionMeta")} description={t("inventory.templates.editor.intro")} contentClassName="flex flex-col gap-4">
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div data-issue="meta-name">
+             <fieldset disabled={!editable} className="flex min-w-0 flex-col gap-4">
+              <FormGrid className="grid-cols-1 gap-3 sm:grid-cols-2">
                   <FormField
-                    label={
-                      <>
-                        {t("inventory.templates.builder.nameLabel")}
-                        <FieldHelp text={t("inventory.templates.editor.help_name")} />
-                      </>
-                    }
+                    label={t("inventory.templates.builder.nameLabel")}
+                    labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_name")} />}
                     htmlFor="meta-name"
                     required
                     error={issueFor("meta-name") ? issueMessage(issueFor("meta-name")!) : undefined}
                   >
-                    <FormFieldControl><Input
+                    <div data-issue="meta-name"><FormFieldControl><Input
                       id="meta-name"
                       value={template.name}
                       onChange={(e) => onNameChange(e.target.value)}
                       placeholder={t("inventory.templates.builder.nameHint")}
                       className="h-9 text-sm"
                       aria-invalid={!!issueFor("meta-name")}
-                    /></FormFieldControl>
+                    /></FormFieldControl></div>
                   </FormField>
-                </div>
 
-                <div data-issue="meta-slug">
                   <FormField
-                    label={
-                      <>
-                        {t("inventory.templates.builder.slugLabel")}
-                        <FieldHelp text={t("inventory.templates.editor.help_slug")} />
-                      </>
-                    }
+                    label={t("inventory.templates.builder.slugLabel")}
+                    labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_slug")} />}
                     htmlFor="meta-slug"
                     required
                     error={issueFor("meta-slug") ? issueMessage(issueFor("meta-slug")!) : undefined}
                   >
-                    <FormFieldControl><Input
+                    <div data-issue="meta-slug"><FormFieldControl><Input
                       id="meta-slug"
                       value={template.slug}
                       onChange={(e) => {
@@ -564,17 +539,15 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                       placeholder={t("inventory.templates.builder.slugHint")}
                       className="h-9 font-mono text-sm"
                       aria-invalid={!!issueFor("meta-slug")}
-                    /></FormFieldControl>
+                    /></FormFieldControl></div>
                   </FormField>
-                </div>
-              </div>
+              </FormGrid>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="space-y-1.5">
+              <FormGrid className="grid-cols-1 gap-3 sm:grid-cols-2">
                   <FormSelect<InventoryTemplate["status"]>
                     id="meta-status"
                     label={t("inventory.templates.builder.statusLabel")}
-                    help={t("inventory.templates.editor.help_status")}
+                    labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_status")} />}
                     value={template.status}
                     onValueChange={(status) => patch({ status })}
                     options={[
@@ -582,14 +555,9 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                       { value: "active", label: t("inventory.templates.builder.statusActive") },
                     ]}
                   />
-                </div>
                 <FormField
-                  label={
-                    <>
-                      {t("description")}
-                      <FieldHelp text={t("inventory.templates.editor.help_description")} />
-                    </>
-                  }
+                  label={t("description")}
+                  labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_description")} />}
                   htmlFor="meta-description"
                 >
                   <FormFieldControl><Textarea
@@ -600,22 +568,23 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                     className="min-h-[80px] resize-y text-sm"
                   /></FormFieldControl>
                 </FormField>
-              </div>
+              </FormGrid>
 
-              <div className="rounded-md border border-border bg-accent/10 p-3 text-xs text-muted-foreground">
-                <p className="flex items-center gap-1.5 font-medium text-foreground/80">
+              <div className="text-sm text-muted-foreground">
+                <p className="flex items-center gap-1.5 font-medium">
                   {t("inventory.templates.editor.placeholderTitle")}
                   <FieldHelp text={t("inventory.templates.editor.help_placeholder")} />
                 </p>
-                <p className="mt-1 font-mono text-xs text-foreground/70">
+                <p className="font-mono text-xs [overflow-wrap:anywhere]">
                   {"{{site_name}}"} · {"{{steps.site.id}}"}
                 </p>
               </div>
-             </FormSection></fieldset></TabsContent>
+             </fieldset>
+             </TabsContent>
 
             {/* ── VARIABLES ────────────────────────────────────────────── */}
              <TabsContent value="variables" className="mt-0">
-             <FormSection title={t("inventory.templates.builder.variables")} description={t("inventory.templates.editor.variableOrderHelp")} contentClassName="flex flex-col gap-4" action={<>
+             <FormSection title={t("inventory.templates.builder.variables")} description={t("inventory.templates.editor.variableOrderHelp")} className="border-0 bg-transparent [&>[data-slot=form-section-header]]:p-0 [&>[data-slot=form-section-content]]:p-0" contentClassName="mt-4 flex flex-col gap-4" action={<>
                <FieldHelp text={t("inventory.templates.editor.help_variables")} />
                <Button variant="outline" size="sm" disabled={!editable} onClick={addVariable} className="gap-1.5">
                  <Plus className="size-4" aria-hidden />{t("inventory.templates.builder.addVariable")}
@@ -623,7 +592,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
              </>}>
 
               {template.variables.length === 0 && (
-                <p className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
+                <p className="py-2 text-sm text-muted-foreground">
                   {t("inventory.templates.builder.noVariables")}
                 </p>
               )}
@@ -638,9 +607,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                   const keyIssue = issueFor(`var-${index}-key`);
                   const open = isVariableOpen(index);
                   const issueCount = variableIssueCount(index);
-                  const typeLabel =
-                    TEMPLATE_VARIABLE_VALUE_TYPES.find((o) => o.value === variable.value_type)?.label ??
-                    variable.value_type;
+                  const typeLabel = t(`inventory.templates.builder.variableTypes.${variable.value_type}`);
                   const isReference = variable.value_type === "resource_ref";
                   const referenceResource = templateReferenceFor(template, variable)?.resource ?? null;
                   return (
@@ -650,57 +617,28 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                       open={open}
                       onOpenChange={(next) => setVariableOpen(index, next)}
                       className={cn(
-                        "rounded-md border bg-background p-2 transition-colors",
+                        "min-w-0 border-t py-2",
                         issueCount > 0 ? "border-status-negative/40" : "border-border",
                       )}
                     >
-                      <div className="flex min-w-0 flex-wrap items-center gap-1">
-                      {dragHandle}
-                      <CollapsibleTrigger
-                        className="group flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        <ChevronDown
-                          className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180"
-                          aria-hidden
-                        />
-                        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                        <code className="order-2 truncate font-mono text-xs text-muted-foreground">
-                          {`{{${variable.key || "var"}}}`}
-                        </code>
-                        {variable.label && (
-                          <span className="order-1 truncate text-sm font-medium">
-                            {variable.label}
-                          </span>
-                        )}
+                      <TemplateRowHeader dragHandle={dragHandle} moveControls={moveControls}
+                        issueCount={issueCount} disabled={!editable} onDelete={() => removeVariable(index)}
+                        deleteLabel={t("inventory.templates.builder.deleteVariable")}>
+                        <span className="text-sm font-medium">
+                          {variable.label || variable.key || t("inventory.templates.editor.variablePosition", { position: index + 1 })}
+                          {variable.required && <><RequiredMark /><span className="sr-only"> {t("required")}</span></>}
                         </span>
-                        <Badge variant="outline" className="ml-auto hidden h-5 shrink-0 text-xs sm:inline-flex">
-                          {typeLabel}
-                        </Badge>
-                        {variable.required && (
-                          <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary"
-                            aria-label={t("inventory.templates.builder.variableRequired")}
-                          />
-                        )}
-                        <IssuePip count={issueCount} />
-                      </CollapsibleTrigger>
-                      {moveControls}
-                      <Button variant="ghost" size="icon-sm" disabled={!editable} onClick={() => removeVariable(index)}
-                        className="text-muted-foreground hover:text-destructive" aria-label={t("inventory.templates.builder.deleteVariable")}>
-                        <Trash2 className="size-4" aria-hidden />
-                      </Button>
-                      </div>
+                        <span className="text-xs text-muted-foreground">
+                          {variable.key && variable.label && <code>{`{{${variable.key}}} · `}</code>}{typeLabel}
+                        </span>
+                      </TemplateRowHeader>
 
                       <CollapsibleContent className="pt-4"><fieldset disabled={!editable} className="min-w-0">
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
                         <div className="sm:col-span-4" data-issue={`var-${index}-key`}>
                           <FormField
-                            label={
-                              <>
-                                {t("inventory.templates.builder.variableKey")}
-                                <FieldHelp text={t("inventory.templates.editor.help_variableKey")} />
-                              </>
-                            }
+                            label={t("inventory.templates.builder.variableKey")}
+                            labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_variableKey")} />}
                             htmlFor={`var-${index}-key-input`}
                             error={keyIssue ? issueMessage(keyIssue) : undefined}
                           >
@@ -724,7 +662,6 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                               id={`var-${index}-label-input`}
                               value={variable.label}
                               onChange={(e) => updateVariable(index, { label: e.target.value })}
-                              placeholder={t("inventory.templates.builder.variableLabel")}
                               className="h-9 text-sm"
                             /></FormFieldControl>
                           </FormField>
@@ -736,9 +673,9 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                             help={valueTypeHelp[variable.value_type]}
                             value={variable.value_type}
                             onValueChange={(value_type) => updateVariable(index, { value_type })}
-                            options={TEMPLATE_VARIABLE_VALUE_TYPES.map((opt) => ({
-                              value: opt.value,
-                              label: opt.label,
+                            options={TEMPLATE_VARIABLE_VALUE_TYPES.map(value => ({
+                              value,
+                              label: t(`inventory.templates.builder.variableTypes.${value}`),
                             }))}
                           />
                         </div>
@@ -761,11 +698,11 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                         </div>
                       )}
 
-                      <div className="mt-2.5 grid grid-cols-1 gap-2.5 sm:grid-cols-12">
-                        <div className="sm:col-span-5" data-issue={`var-${index}-default`}>
+                      <div className="mt-2.5 grid min-w-0 gap-2.5 @lg:grid-cols-2">
+                        <div className="min-w-0" data-issue={`var-${index}-default`}>
                           {renderVariableDefault(variable, index)}
                         </div>
-                        <div className="sm:col-span-5">
+                        <div className="min-w-0">
                           <FormField
                             label={t("inventory.templates.builder.variableHelp")}
                             htmlFor={`var-${index}-help-input`}
@@ -774,28 +711,17 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                               id={`var-${index}-help-input`}
                               value={variable.description ?? ""}
                               onChange={(e) => updateVariable(index, { description: e.target.value })}
-                              placeholder={t("inventory.templates.builder.variableHelp")}
                               className="h-9 text-sm"
                             /></FormFieldControl>
                           </FormField>
                         </div>
-                        <div className="flex items-end justify-between gap-2 sm:col-span-2">
-                          <FormField
-                            label={
-                              <>
-                                {t("inventory.templates.builder.variableRequired")}
-                                <FieldHelp text={t("inventory.templates.editor.help_required")} />
-                              </>
-                            }
-                          >
-                            <div className="flex h-9 items-center">
-                              <FormFieldControl><Switch
-                                checked={!!variable.required}
-                                onCheckedChange={(c) => updateVariable(index, { required: c })}
-                                aria-label={t("inventory.templates.builder.variableRequired")}
-                              /></FormFieldControl>
-                            </div>
-                          </FormField>
+                        <div className="@lg:col-span-2">
+                          <SwitchRow
+                            label={t("inventory.templates.builder.variableRequired")}
+                            description={t("inventory.templates.editor.help_required")}
+                            checked={!!variable.required}
+                            onCheckedChange={required => updateVariable(index, { required })}
+                          />
                         </div>
                       </div>
                       </fieldset></CollapsibleContent>
@@ -808,7 +734,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
 
             {/* ── STEPS ────────────────────────────────────────────────── */}
              <TabsContent value="steps" className="mt-0" data-issue="steps-add" tabIndex={-1}>
-             <FormSection title={t("inventory.templates.builder.steps")} description={t("inventory.templates.editor.stepOrderHelp")} contentClassName="flex flex-col gap-4" action={<>
+             <FormSection title={t("inventory.templates.builder.steps")} description={t("inventory.templates.editor.stepOrderHelp")} className="border-0 bg-transparent [&>[data-slot=form-section-header]]:p-0 [&>[data-slot=form-section-content]]:p-0" contentClassName="mt-4 flex flex-col gap-4" action={<>
                <FieldHelp text={t("inventory.templates.editor.help_steps")} />
                <Button variant="outline" size="sm" disabled={!editable} onClick={addStep} className="gap-1.5">
                  <Plus className="size-4" aria-hidden />{t("inventory.templates.builder.addStep")}
@@ -816,7 +742,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
              </>}>
 
               {template.steps.length === 0 && (
-                <p className="rounded-md border border-dashed border-border px-3 py-6 text-center text-xs text-muted-foreground">
+                <p className="py-2 text-sm text-muted-foreground">
                   {t("inventory.templates.builder.noSteps")}
                 </p>
               )}
@@ -838,6 +764,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                   const issueCount = stepIssueCount(index);
                   const fieldCount = definition.payloadFields.length;
                   const depCount = step.depends_on_step_keys.length;
+                  const resourceName = t(`inventory.templates.resourceTypes.${definition.resourceType}`);
                   return (
                     <Collapsible
                       key={row.editorId}
@@ -845,49 +772,21 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                       open={open}
                       onOpenChange={(next) => setStepOpen(index, next)}
                       className={cn(
-                        "rounded-md border bg-background p-2 transition-colors",
+                        "min-w-0 border-t py-2",
                         issueCount > 0 ? "border-status-negative/40" : "border-border",
                       )}
                     >
-                      {/* Collapsed summary row + always-available delete control. */}
-                      <div className="flex min-w-0 flex-wrap items-center gap-1">
-                        {dragHandle}
-                        <CollapsibleTrigger className="group flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1 text-left transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                          <ChevronDown
-                            className="h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-180"
-                            aria-hidden
-                          />
-                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-xs font-semibold text-primary tabular-nums">
-                            {index + 1}
-                          </span>
-                          <span className="truncate text-sm font-medium text-foreground">
-                            {step.title || definition.defaultTitle}
-                          </span>
-                          <Badge variant="outline" className="ml-auto h-5 shrink-0 text-xs">
-                            {t(`inventory.templates.resourceTypes.${definition.resourceType}`, { defaultValue: definition.label })}
-                          </Badge>
-                          <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
-                            {depCount > 0
-                              ? t("inventory.templates.editor.stepSummaryWithDeps", {
-                                  fields: fieldCount,
-                                  deps: depCount,
-                                })
-                              : t("inventory.templates.editor.stepSummaryFields", { fields: fieldCount })}
-                          </span>
-                          <IssuePip count={issueCount} />
-                        </CollapsibleTrigger>
-                        {moveControls}
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                           className="shrink-0 text-muted-foreground hover:text-destructive"
-                           disabled={!editable}
-                          onClick={() => removeStep(index)}
-                          aria-label={t("inventory.templates.builder.deleteStep")}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </Button>
-                      </div>
+                      <TemplateRowHeader dragHandle={dragHandle} moveControls={moveControls}
+                        issueCount={issueCount} disabled={!editable} onDelete={() => removeStep(index)}
+                        deleteLabel={t("inventory.templates.builder.deleteStep")}>
+                        <span className="text-sm font-medium tabular-nums">{index + 1}. {step.title || resourceName}</span>
+                        <span className="text-xs text-muted-foreground">
+                          {step.title && step.title !== resourceName && `${resourceName} · `}
+                          {depCount > 0
+                            ? t("inventory.templates.editor.stepSummaryWithDeps", { fields: fieldCount, deps: depCount })
+                            : t("inventory.templates.editor.stepSummaryFields", { fields: fieldCount })}
+                        </span>
+                      </TemplateRowHeader>
 
                       <CollapsibleContent className="pt-4"><fieldset disabled={!editable} className="min-w-0">
                       <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
@@ -895,7 +794,6 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                           <FormSelect<TemplateStep["resource_type"]>
                             id={`step-${index}-resource`}
                             label={t("inventory.templates.builder.stepResource")}
-                            help={definition.description}
                             value={step.resource_type}
                             onValueChange={(resourceType) => replaceStepResource(index, resourceType)}
                             options={TEMPLATE_RESOURCE_DEFINITIONS.map((res) => ({
@@ -906,12 +804,8 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                         </div>
                         <div className="sm:col-span-4" data-issue={`step-${index}-key`}>
                           <FormField
-                            label={
-                              <>
-                                {t("inventory.templates.builder.stepKey")}
-                                <FieldHelp text={t("inventory.templates.editor.help_stepKey")} />
-                              </>
-                            }
+                            label={t("inventory.templates.builder.stepKey")}
+                            labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_stepKey")} />}
                             htmlFor={`step-${index}-key-input`}
                             error={keyIssue ? issueMessage(keyIssue) : undefined}
                           >
@@ -934,7 +828,7 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                               id={`step-${index}-name-input`}
                               value={step.title}
                               onChange={(e) => updateStep(index, { title: e.target.value })}
-                              placeholder={definition.defaultTitle}
+                              placeholder={resourceName}
                               className="h-9 text-sm"
                             /></FormFieldControl>
                           </FormField>
@@ -952,24 +846,17 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                             onValueChange={(on_conflict_policy) =>
                               updateStep(index, { on_conflict_policy })
                             }
-                            options={TEMPLATE_CONFLICT_POLICIES.map((policy) => ({
-                              value: policy.value,
-                              label: policy.label,
+                            options={TEMPLATE_CONFLICT_POLICIES.map(value => ({
+                              value,
+                              label: t(`inventory.templates.builder.conflictPolicies.${value}`),
                             }))}
                           />
-                          <p className="text-xs text-muted-foreground">
-                            {conflictHelp[step.on_conflict_policy]}
-                          </p>
                         </div>
 
                         <div data-issue={`step-${index}-deps`} tabIndex={-1}>
                           <FormField
-                            label={
-                              <>
-                                {t("inventory.templates.builder.dependsOn")}
-                                <FieldHelp text={t("inventory.templates.editor.help_dependsOn")} />
-                              </>
-                            }
+                            label={t("inventory.templates.builder.dependsOn")}
+                            labelAccessory={<FieldHelp text={t("inventory.templates.editor.help_dependsOn")} />}
                             error={depsIssue ? issueMessage(depsIssue) : undefined}
                           >
                             <FormFieldControl>
@@ -1009,12 +896,9 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                       </fieldset>
                       {/* Payload fields */}
                       <Collapsible defaultOpen className="mt-3">
-                        <CollapsibleTrigger className="flex min-h-8 w-full items-center gap-1.5 rounded-md py-1 text-sm font-medium text-muted-foreground transition-colors hover:text-foreground [&[data-state=open]>svg]:rotate-180">
-                          <ChevronDown className="h-3.5 w-3.5 transition-transform" />
-                          {t("inventory.templates.builder.stepFields")}
-                          <Badge variant="outline" className="ml-1 h-4 text-xs">
-                            {definition.payloadFields.length}
-                          </Badge>
+                        <CollapsibleTrigger className="flex min-h-[44px] w-full items-center gap-1.5 rounded-md py-1 text-left text-sm font-medium hover:bg-accent [&[data-state=open]>svg]:rotate-180">
+                          <ChevronDown className="size-4 shrink-0" aria-hidden />
+                          {t("inventory.templates.builder.stepFields")} ({fieldCount})
                         </CollapsibleTrigger>
                         <CollapsibleContent className="pt-2"><fieldset disabled={!editable} className="min-w-0">
                           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
@@ -1026,12 +910,8 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
                               return (
                                 <div key={field.key} data-issue={fieldId}>
                                   <FormField
-                                    label={
-                                      <>
-                                        {fieldLabel}
-                                        <FieldHelp text={fieldHelpText(field)} />
-                                      </>
-                                    }
+                                    label={fieldLabel}
+                                    labelAccessory={<FieldHelp text={fieldHelpText(field)} />}
                                     htmlFor={`${fieldId}-input`}
                                     required={field.required}
                                     error={fieldIssue ? issueMessage(fieldIssue) : undefined}
@@ -1091,7 +971,39 @@ const TemplateEditor = ({ initial, saving, canSave, onSave, onCancel }: Props) =
   );
 };
 
-// ── Variable usage chip strip ──────────────────────────────────────────────
+function TemplateRowHeader({ dragHandle, moveControls, children, issueCount, deleteLabel, disabled, onDelete }: {
+  dragHandle: ReactNode;
+  moveControls: ReactNode;
+  children: ReactNode;
+  issueCount: number;
+  deleteLabel: string;
+  disabled: boolean;
+  onDelete: () => void;
+}) {
+  const { t } = useTranslation();
+  return <div className="flex min-w-0 flex-wrap items-center gap-1">
+    {dragHandle}
+    <CollapsibleTrigger className="group flex min-h-[44px] min-w-0 flex-[1_1_min(11rem,55%)] items-center gap-1 rounded-md py-1 text-left hover:bg-accent active:bg-secondary">
+      <ChevronDown className="size-4 shrink-0 text-muted-foreground group-data-[state=open]:rotate-180" aria-hidden />
+      <span className="flex min-w-0 flex-col [overflow-wrap:anywhere]">
+        {children}
+        {issueCount > 0 && <span className="flex items-center gap-1 text-xs text-status-negative">
+          <AlertCircle className="size-3 shrink-0" aria-hidden />
+          {t("inventory.templates.editor.tabErrors", { count: issueCount })}
+        </span>}
+      </span>
+    </CollapsibleTrigger>
+    <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+      {moveControls}
+      <Hint content={deleteLabel}>
+        <Button type="button" variant="ghost" size="icon-sm" disabled={disabled} onClick={onDelete}
+          className="text-muted-foreground hover:text-destructive" aria-label={deleteLabel}>
+          <Trash2 aria-hidden />
+        </Button>
+      </Hint>
+    </div>
+  </div>;
+}
 
 const TOKEN_RE = /\{\{\s*([^}]+?)\s*\}\}/g;
 
@@ -1120,13 +1032,13 @@ const StepVariableUsage = ({ step, className }: { step: TemplateStep; className?
   if (tokens.length === 0) return null;
   return (
     <div className={cn("flex flex-wrap items-center gap-1.5", className)}>
-      <span className="text-xs uppercase tracking-wide text-muted-foreground">
+      <span className="text-xs text-muted-foreground">
         {t("inventory.templates.editor.usesTokens")}
       </span>
       {tokens.map((token) => (
         <code
           key={token}
-          className="rounded bg-primary/8 px-1.5 py-0.5 text-xs text-primary"
+          className="min-w-0 text-xs [overflow-wrap:anywhere]"
         >
           {`{{${token}}}`}
         </code>

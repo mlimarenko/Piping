@@ -221,8 +221,8 @@ describe("AssignToTargetsDialog", () => {
     expect(screen.getByRole("button", { name: /Camera B/i })).toBeInTheDocument();
   });
 
-  it("shows a load failure and keeps submission unavailable", async () => {
-    connectionsMocks.listConnectionTargets.mockRejectedValue(new Error("offline"));
+  it("retries a failed target read without assigning or losing the search", async () => {
+    connectionsMocks.listConnectionTargets.mockRejectedValueOnce(new Error("offline"));
     renderDialog();
 
     expect(
@@ -230,6 +230,13 @@ describe("AssignToTargetsDialog", () => {
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Assign to 0 targets" })).toBeDisabled();
     expect(screen.queryByRole("button", { name: /Camera A/i })).not.toBeInTheDocument();
+    const search = screen.getByRole("textbox");
+    fireEvent.change(search, { target: { value: "Camera A" } });
+    fireEvent.click(screen.getByRole("button", { name: /retry/i }));
+    expect(await screen.findByRole("button", { name: /Camera A/i })).toBeVisible();
+    expect(search).toHaveFocus();
+    expect(search).toHaveValue("Camera A");
+    expect(connectionConfigMocks.bulkAssignRecord).not.toHaveBeenCalled();
   });
 
   it("removes a selected target on a repeated click", async () => {

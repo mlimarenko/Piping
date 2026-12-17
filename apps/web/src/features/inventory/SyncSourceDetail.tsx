@@ -47,7 +47,7 @@ function SyncSourceOverview({ provider }: Readonly<{ provider: SyncProvider }>) 
       </span>
     ) },
     { label: t("inventory.sync.sourceDetail.reachability"), value: (
-      <SyncConnectionCheck key={`${provider.id}:${scopeKey}`} providerId={provider.id} canExecute={can("EXECUTE", "INVENTORY")} />
+      <SyncConnectionCheck key={`${provider.id}:${scopeKey}`} provider={provider} canExecute={can("EXECUTE", "INVENTORY")} />
     ) },
     { label: t("inventory.sync.runCensus"), value: (
       <SyncRunCensusValue census={latest.isSuccess ? job?.census : undefined} runHref={runHref} showArea />
@@ -58,7 +58,7 @@ function SyncSourceOverview({ provider }: Readonly<{ provider: SyncProvider }>) 
       </Button>
     ) : latest.isPending ? t("loading") : forbidden ? t("inventory.sync.sourceDetail.readForbidden")
       : latest.isError ? t("inventory.sync.latestJobLoadFailed") : t("inventory.sync.latestJobNone") },
-    { label: t("inventory.sync.sourceDetail.latestCoverage"), value: <SyncRunCoverageValue coverage={job?.coverage} /> },
+    { label: t("inventory.sync.sourceDetail.latestCoverage"), value: job ? <SyncRunCoverageValue coverage={job.coverage} /> : unknown },
   ];
 
   return (

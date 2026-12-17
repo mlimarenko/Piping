@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, type ComponentProps, type ReactNode } from "react";
 import { useQuery, type UseQueryOptions } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/shared/ui-primitives/button";
 import { Input } from "@/shared/ui-primitives/input";
 import { Textarea } from "@/shared/ui-primitives/textarea";
 import FormField from "@/shared/ui-shared/FormField";
@@ -13,7 +14,6 @@ import { customFieldContentTypeTokenFor } from "@/features/inventory/tableConfig
 import { tagAllowsAttachment } from "@/features/inventory/resourceOptions";
 import IdentitySelection from "@/features/access-control/components/access/IdentitySelection";
 import { usePermissions } from "@/shared/auth/permissionsContext";
-import { Button } from "@/shared/ui-primitives/button";
 import ColorField from "@/shared/forms/ColorField";
 import RearPortMappingsField from "@/shared/forms/RearPortMappingsField";
 import ManagedSecretField from "@/shared/forms/ManagedSecretField";
@@ -301,12 +301,24 @@ const EntityFormBody = ({
                 onChange={(ids) => onField(stateKey, ids.join(","))} disabled={isDisabled(stateKey)} />
             )}
 
-            {f.type === "related-multiple" && f.relatedTab && <div className="flex flex-col gap-2">
-              <MultiSelect aria-label={label} description={t(`inventory.resources.hints.entities.${f.relatedTab}`)} items={optionsFor(f, f.relatedTab).map(option => ({ id: option.id, label: option.name, color: option.color, searchText: option.searchText }))}
-                value={draft[stateKey] ? draft[stateKey].split(",") : []} onValueChange={ids => onField(stateKey, ids.join(","))}
-                disabled={isDisabled(stateKey) || (isOptionsLoading?.(f.relatedTab) ?? false)} />
-              {placeholder && <p className="text-xs text-muted-foreground">{placeholder}</p>}
-            </div>}
+            {f.type === "related-multiple" && f.relatedTab && (() => {
+              const options = optionsFor(f, f.relatedTab);
+              const optionsLoading = isOptionsLoading?.(f.relatedTab) ?? false;
+              const selected = draft[stateKey] ? draft[stateKey].split(",") : [];
+              // A host can reference tags absent from the caller's catalogue. Its
+              // writer keeps those memberships; never resubmit their IDs on edit.
+              const hostTags = (entity === "Devices" || entity === "Virtual Machines") && f.key === "tags";
+              const selectable = hostTags ? new Set(options.map(option => option.id)) : null;
+              return <div className="flex flex-col gap-2">
+                {hostTags && optionsLoading
+                  ? <p role="status" className="text-xs text-muted-foreground">{t("loading")}</p>
+                  : <MultiSelect aria-label={label} description={t(`inventory.resources.hints.entities.${f.relatedTab}`)}
+                    items={options.map(option => ({ id: option.id, label: option.name, color: option.color, searchText: option.searchText }))}
+                    value={selectable ? selected.filter(id => selectable.has(id)) : selected}
+                    onValueChange={ids => onField(stateKey, ids.join(","))} disabled={isDisabled(stateKey) || optionsLoading} />}
+                {placeholder && <p className="text-xs text-muted-foreground">{placeholder}</p>}
+              </div>;
+            })()}
 
             {f.type === "content-type-scope" && <TagObjectTypesField label={label}
               value={draft[stateKey] ? draft[stateKey].split(",") : []}

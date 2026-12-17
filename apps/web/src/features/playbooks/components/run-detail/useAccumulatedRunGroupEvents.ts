@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePermissions } from "@/shared/auth/permissionsContext";
 
 import {
   listPlaybookRunGroupEvents,
@@ -35,6 +36,7 @@ function useAccumulatedEvents(
   // nothing (the final flush has landed), then stop.
   const settledPollsRef = useRef(0);
   const queryClient = useQueryClient();
+  const { scopeKey } = usePermissions();
 
   useEffect(() => {
     if (panelActive && terminal) {
@@ -44,12 +46,12 @@ function useAccumulatedEvents(
 
   const query = useQuery({
     // Keep one cache entry per source rather than one per page.
-    queryKey: ["playbooks", kind === "group" ? "run-group-events" : "run-events", id],
+    queryKey: ["playbooks", kind === "group" ? "run-group-events" : "run-events", id, scopeKey],
     enabled: panelActive,
     refetchInterval: () => (!terminal || settledPollsRef.current < 2 ? 2500 : false),
     queryFn: async ({ signal }) => {
       // Refs persist across source changes; the query keys do not.
-      const source = `${kind}:${id}`;
+      const source = JSON.stringify([kind, id, scopeKey]);
       if (activeSourceRef.current !== source) {
         activeSourceRef.current = source;
         accRef.current = [];
@@ -96,7 +98,7 @@ function useAccumulatedEvents(
   });
 
   return {
-    events: query.data ?? [],
+    events: query.isError ? [] : query.data ?? [],
     isPending: query.isPending,
     isError: query.isError,
   };

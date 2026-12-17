@@ -160,7 +160,26 @@ pub struct DevicePayload {
     pub platform_id: Option<String>,
     pub rack_id: Option<String>,
     pub status: Option<String>,
-    pub primary_ip: Option<String>,
+    /// Legacy address selector. On update, omission preserves the stored links,
+    /// `null` clears both families, and an address sets that family only.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip: Option<Option<String>>,
+    /// Explicit IPv4 primary selector. On update, omission preserves the stored
+    /// link, `null` clears it, and an assigned IP id selects it.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip4_id: Option<Option<Uuid>>,
+    /// Explicit IPv6 primary selector, with the same omission/null/id semantics.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip6_id: Option<Option<Uuid>>,
     pub serial: Option<String>,
     pub asset_tag: Option<String>,
     pub position: Option<f64>,
@@ -168,10 +187,19 @@ pub struct DevicePayload {
     pub airflow: Option<String>,
     pub description: Option<String>,
     pub comments: Option<String>,
+    /// On update, omitted preserves stored tag memberships and `[]` clears
+    /// them; on create, omitted is empty.
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
+    pub tags: Option<Vec<String>>,
     // dynamic: per-object custom field name->value map (definition+value, secrets masked)
     pub custom_fields: Option<serde_json::Value>,
-    // dynamic: arbitrary NetBox-style local config-context data merged over inherited contexts
-    pub local_context_data: Option<serde_json::Value>,
+    // dynamic: arbitrary NetBox-style local config-context data merged over
+    // inherited contexts; omitted preserves, explicit null clears.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub local_context_data: Option<Option<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -193,7 +221,26 @@ pub struct VirtualMachinePayload {
     )]
     pub virtual_machine_type_id: Option<Option<Uuid>>,
     pub status: Option<String>,
-    pub primary_ip: Option<String>,
+    /// Legacy address selector. On update, omission preserves the stored links,
+    /// `null` clears both families, and an address sets that family only.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip: Option<Option<String>>,
+    /// Explicit IPv4 primary selector. On update, omission preserves the stored
+    /// link, `null` clears it, and an assigned IP id selects it.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip4_id: Option<Option<Uuid>>,
+    /// Explicit IPv6 primary selector, with the same omission/null/id semantics.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub primary_ip6_id: Option<Option<Uuid>>,
     #[serde(
         default,
         deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
@@ -209,10 +256,40 @@ pub struct VirtualMachinePayload {
     pub disk: Option<i32>,
     pub description: Option<String>,
     pub comments: Option<String>,
+    /// On update, omitted preserves stored tag memberships and `[]` clears
+    /// them; on create, omitted is empty.
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
+    pub tags: Option<Vec<String>>,
     // dynamic: per-object custom field name->value map (definition+value, secrets masked)
     pub custom_fields: Option<serde_json::Value>,
-    // dynamic: arbitrary NetBox-style local config-context data merged over inherited contexts
-    pub local_context_data: Option<serde_json::Value>,
+    // dynamic: arbitrary NetBox-style local config-context data merged over
+    // inherited contexts; omitted preserves, explicit null clears.
+    #[serde(
+        default,
+        deserialize_with = "piping_contracts::nullable_patch::deserialize_nullable_patch"
+    )]
+    pub local_context_data: Option<Option<serde_json::Value>>,
+}
+
+/// One `append_comments` request body for a Device or VirtualMachine detail URL.
+///
+/// The body is closed: `append_comments` is the only accepted field, so a client
+/// that intends to replace `comments` gets a validation error instead of a
+/// silently ignored field. The segment is trimmed, must be non-empty and is
+/// limited to 4000 characters. This never replaces the stored text: the segment
+/// is appended as a new line.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostCommentsAppendPayload {
+    pub append_comments: String,
+}
+
+/// The canonical `comments` text of one Device or VirtualMachine after an append.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct HostCommentsResponse {
+    pub id: Uuid,
+    /// Full stored text after the append.
+    pub comments: String,
 }
 
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
@@ -419,6 +496,8 @@ pub struct DeviceResponse {
     pub airflow: Option<String>,
     pub description: Option<String>,
     pub comments: Option<String>,
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
+    pub tags: Vec<String>,
     // dynamic: per-object custom field name->value map (definition+value, secrets masked)
     pub custom_fields: Option<serde_json::Value>,
     // dynamic: arbitrary NetBox-style local config-context data merged over inherited contexts
@@ -447,6 +526,8 @@ pub struct VirtualMachineResponse {
     pub disk: Option<i32>,
     pub description: Option<String>,
     pub comments: Option<String>,
+    #[schema(schema_with = piping_inventory_domain::inventory::domain::extras::tag::membership_schema)]
+    pub tags: Vec<String>,
     // dynamic: per-object custom field name->value map (definition+value, secrets masked)
     pub custom_fields: Option<serde_json::Value>,
     // dynamic: arbitrary NetBox-style local config-context data merged over inherited contexts

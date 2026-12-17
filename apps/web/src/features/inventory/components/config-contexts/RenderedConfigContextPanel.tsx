@@ -17,6 +17,8 @@ import {
 } from "@/shared/settings/registry";
 import { serializeStructured } from "@/shared/lib/structuredFormat";
 import { writeBrowserClipboardText } from "@/shared/lib/clipboard";
+import { notify } from "@/shared/lib/notifications";
+import { Button } from "@/shared/ui-primitives/button";
 import { cn } from "@/shared/lib/utils";
 
 interface RenderedConfigContextPanelProps {
@@ -118,30 +120,29 @@ const RenderedConfigContextPanel = ({
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1200);
       },
-      () => undefined,
+      () => notify("warning", t("connections.clipboard.receiveUnavailable")),
     );
   };
 
   const CopyIcon = copied ? Check : Copy;
 
-  return (
-    <FormSection title={showHeader ? t("configContexts.rendered.section") : undefined} description={showHeader ? t("configContexts.rendered.hint") : undefined} contentClassName="flex flex-col gap-2">
-
+  const content = (
+    <>
       {query.isPending ? (
-        <div className="flex items-center justify-center py-4">
-          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        <div role="status" className="flex items-center gap-2 py-2 text-sm text-muted-foreground">
+          <Loader2 aria-hidden="true" className="size-4 animate-spin" />{t("loading")}
         </div>
       ) : query.isError ? (
-        <div className="flex items-start gap-2 rounded-lg border border-status-negative/30 bg-status-negative/5 px-3 py-2">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-negative" />
-          <p className="text-xs text-muted-foreground leading-snug">
-            {(query.error as { message?: string })?.message ?? t("unknownError")}
-          </p>
+        <div role="alert" className="flex flex-wrap items-center gap-2 text-sm">
+          <AlertCircle aria-hidden="true" className="size-4 text-status-negative" />
+          {t("configContexts.loadFailed")}
+          <Button type="button" size="sm" variant="outline" onClick={() => void query.refetch()}>{t("retry")}</Button>
         </div>
+      ) : empty ? (
+        <p className="text-sm text-muted-foreground">{t("configContexts.rendered.empty")}</p>
       ) : (
         <>
-          {/* Controls: contributing sources (resolution order) + format switcher. */}
-          <div className="flex items-start justify-between gap-2">
+          <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
               {sources.map((source) => (
                 <Hint passive key={source.context_id} content={t("configContexts.rendered.sourceWeight", { weight: source.weight })}><span
@@ -165,39 +166,38 @@ const RenderedConfigContextPanel = ({
             />
           </div>
 
-          {empty ? (
-            <p className="rounded-lg border border-border bg-accent/10 px-3 py-2 text-xs text-muted-foreground">
-              {t("configContexts.rendered.empty")}
-            </p>
-          ) : (
-            <div className="relative">
-              <Hint content={copied ? t("copied") : t("copy")}><button
-                type="button"
-                onClick={copy}
-                aria-label={t("copy")}
-                className={cn(
-                  "absolute right-1.5 top-1.5 inline-flex size-9 items-center justify-center rounded-sm",
-                  "text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground",
-                  "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                  copied && "text-primary",
-                )}
-              >
-                <CopyIcon className="h-3 w-3" />
-              </button></Hint>
-              <pre className="max-h-[260px] overflow-auto rounded-md border border-border bg-background p-2.5 pr-9 font-mono text-[11px] leading-relaxed text-foreground">
-                {serialized.text}
-              </pre>
-              {serialized.fellBackToJson && (
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {t("configContexts.rendered.tomlFallback")}
-                </p>
+          <div className="relative">
+            <Hint content={copied ? t("copied") : t("copy")}><button
+              type="button"
+              onClick={copy}
+              aria-label={t("copy")}
+              className={cn(
+                "absolute right-1.5 top-1.5 inline-flex size-9 items-center justify-center rounded-sm",
+                "text-muted-foreground transition-colors hover:bg-accent/40 hover:text-foreground",
+                "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+                copied && "text-primary",
               )}
-            </div>
-          )}
+            >
+              <CopyIcon className="h-3 w-3" />
+            </button></Hint>
+            <pre className="max-h-[260px] overflow-auto rounded-md border border-border bg-background p-2.5 pr-9 font-mono text-[11px] leading-relaxed text-foreground">
+              {serialized.text}
+            </pre>
+            {serialized.fellBackToJson && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                {t("configContexts.rendered.tomlFallback")}
+              </p>
+            )}
+          </div>
         </>
       )}
-    </FormSection>
+    </>
   );
+  return showHeader ? (
+    <FormSection title={t("configContexts.rendered.section")} description={t("configContexts.rendered.hint")} contentClassName="flex flex-col gap-2">
+      {content}
+    </FormSection>
+  ) : <div className="flex min-w-0 flex-col gap-2">{content}</div>;
 };
 
 export default RenderedConfigContextPanel;

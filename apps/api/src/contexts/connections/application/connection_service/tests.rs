@@ -852,7 +852,7 @@ async fn ignored_test_pool() -> PgPool {
         .connect(&database_url)
         .await
         .expect("connect to test PostgreSQL");
-    crate::storage::database::migrations::run_migrations(&pool)
+    piping_inventory_domain::inventory::infrastructure::migrations::run_migrations(&pool)
         .await
         .expect("run migrations");
     pool

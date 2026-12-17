@@ -22,9 +22,11 @@ vi.mock("@/shared/api/client", () => ({
 }));
 
 import { tabConfig } from "./components/inventory/inventoryTypes";
+import { CATEGORIZED_ENTITIES } from "./components/inventory/inventoryCategories";
 import {
   buildInventoryTableParams,
   bulkUpdateResources,
+  countInventoryResources,
   createResource,
   customFieldEntityKind,
   deleteResource,
@@ -40,9 +42,30 @@ import {
 } from "./api";
 import { inventoryTableConfigFor } from "./tableConfig";
 import { buildEntityDraft, draftToResourceUpdate } from "@/shared/forms/entityForm";
+import type { Resource } from "@/shared/api/types";
 
 beforeEach(() => {
   Object.values(apiMocks).forEach((mock) => mock.mockReset());
+});
+
+it("reads just the scoped envelope total without loading a row projection or its catalogs", async () => {
+  expect(CATEGORIZED_ENTITIES.filter(entity => !inventoryTableListPathFor(entity))).toEqual([]);
+  apiMocks.GET.mockResolvedValueOnce({ data: { items: [{}], total: 82, limit: 1, offset: 0 } });
+  const { signal } = new AbortController();
+  await expect(countInventoryResources("Inventory Item Templates", signal)).resolves.toBe(82);
+  expect(apiMocks.GET.mock.calls).toEqual([["/api/v1/inventory/inventory-item-templates", {
+    params: { query: { limit: 1, offset: 0 } }, priority: "low", signal,
+  }]]);
+});
+
+it("counts assignments only for the selected object with one low-priority request", async () => {
+  const { signal } = new AbortController();
+  const filters = { object_id: "00000000-0000-4000-8000-000000000001", content_type: "00000000-0000-4000-8000-000000000002" };
+  apiMocks.GET.mockResolvedValueOnce({ data: { items: [{}], total: 73, limit: 1, offset: 0 } });
+  await expect(countInventoryResources("Contact Assignments", signal, filters)).resolves.toBe(73);
+  expect(apiMocks.GET.mock.calls).toEqual([["/api/v1/inventory/contact-assignments", {
+    params: { query: { ...filters, limit: 1, offset: 0 } }, priority: "low", signal,
+  }]]);
 });
 
 describe("site type catalog and site assignment", () => {
@@ -196,6 +219,35 @@ describe("canonical Tag catalog routing", () => {
     expect(apiMocks.PATCH.mock.lastCall?.[1].body).toEqual({ tags: [] });
     await updateResource("Wireless LAN Groups", "group", { tags: [tagId] });
     expect(apiMocks.PATCH.mock.lastCall?.[1].body).toEqual({ tags: [tagId] });
+  });
+
+  it.each(["Devices", "Virtual Machines"] as const)("persists %s tag edits but omits memberships on a rename", async entity => {
+    const raw = { id: "host", name: "Web", tags: [tagId] };
+    apiMocks.POST.mockResolvedValue({ data: raw });
+    const host = await createResource(entity, { name: raw.name, type: entity, tags: [tagId] });
+    expect(host.tags).toEqual([tagId]);
+    expect(apiMocks.POST.mock.lastCall?.[1].body.tags).toEqual([tagId]);
+    apiMocks.PUT.mockResolvedValue({ data: raw });
+    const initial = buildEntityDraft(entity, host);
+    await updateResource(entity, host.id, draftToResourceUpdate(entity, { ...initial, name: "Web 2" }, entity, host, initial));
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).not.toHaveProperty("tags");
+    await updateResource(entity, host.id, draftToResourceUpdate(entity, { ...initial, tags: "" }, entity, host, initial));
+    expect(apiMocks.PUT.mock.lastCall?.[1].body.tags).toEqual([]);
+  });
+
+  it.each(["Devices", "Virtual Machines"] as const)("omits %s primary_ip on a rename and maps changed primary ids as nullable wire ids", async entity => {
+    const host: Resource = { id: "host", name: "Web", type: entity, primaryIp: "192.0.2.10/32" };
+    const initial = buildEntityDraft(entity, host);
+    apiMocks.PUT.mockResolvedValue({ data: { id: host.id, name: host.name } });
+
+    await updateResource(entity, host.id, draftToResourceUpdate(entity, { ...initial, name: "Web 2" }, entity, host, initial));
+    expect(apiMocks.PUT.mock.lastCall?.[1].body).not.toHaveProperty("primary_ip");
+
+    await updateResource(entity, host.id, { primaryIp4Id: "ip-new" });
+    expect(apiMocks.PUT.mock.lastCall?.[1].body.primary_ip4_id).toBe("ip-new");
+
+    await updateResource(entity, host.id, { primaryIp4Id: null });
+    expect(apiMocks.PUT.mock.lastCall?.[1].body.primary_ip4_id).toBeNull();
   });
 });
 

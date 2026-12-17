@@ -17,7 +17,6 @@ use crate::api::rest::envelope_extractors::{
 use crate::api::rest::request_context::build_request_context;
 use crate::api::rest::routes::validation::parse_uuid;
 use crate::app::AppState;
-use crate::contexts::sync::domain::SYNC_PROVIDER_CONSUMER_TYPE;
 use piping_inventory_domain::access_control::domain::principal::ServicePrincipalRepository;
 use piping_inventory_domain::access_control::domain::{
     Action, OIDC_CLIENT_SECRET_CONSUMER_TYPE, ResourceType,
@@ -39,6 +38,7 @@ use piping_inventory_domain::secrets::domain::user_connection_credentials::{
 };
 use piping_inventory_domain::secrets::infrastructure::SecretRepository;
 use piping_inventory_domain::shared::request_context::RequestContext;
+use piping_sync::domain::SYNC_PROVIDER_CONSUMER_TYPE;
 
 /// Consumer type of an account password. The dedicated self-service and admin
 /// password endpoints own it and write through the intent service directly;

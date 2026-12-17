@@ -69,21 +69,28 @@ export default function TargetSetEditorPage() {
   const template = targetSetTemplate(chosenTemplateKey);
   const duplicateId = searchParams.get(TARGET_SET_DUPLICATE_PARAM);
 
-  const back = (targetSetId?: string) => {
+  const back = (reason: "cancel" | "save", targetSetId?: string) => {
     // Mutation callbacks outlive their observer: never let a departed editor navigate or update a flow.
     if (activeLocationKey.current !== location.key) return;
     try {
       const returned = updateTargetSetReturnFlowTarget(location.state, targetSetId);
       if (returned) {
-        void navigate(returned.returnHref, { state: returned.state });
+        if (returned.steps) void navigate(-returned.steps);
+        else void navigate(returned.returnHref, { replace: true, state: returned.state });
         return;
       }
     } catch {
       // A failed write cannot produce a second, divergent history-state draft.
       notify("error", t("unknownError"));
     }
-    void navigate(PLAYBOOK_TAB_ROUTES["target-sets"]);
+    const menuId = (location.state as { targetSetMenuId?: string } | null)?.targetSetMenuId;
+    if (reason === "cancel" && editing && menuId === id) {
+      void navigate(PLAYBOOK_TAB_ROUTES["target-sets"], { state: { focusTargetSetId: id } });
+    } else {
+      void navigate(PLAYBOOK_TAB_ROUTES["target-sets"]);
+    }
   };
+  const cancel = () => back("cancel");
 
   const targetSetQuery = useQuery({
     queryKey: ["playbooks", "target-set", id],
@@ -120,17 +127,7 @@ export default function TargetSetEditorPage() {
       return target ? { ...host, name: target.name, subtitle: toSelectedHost(target).subtitle } : host;
     });
   }, [staticHosts, memberLabels.data]);
-  const [baseline, setBaseline] = useState<{
-    name: string;
-    mode: TargetSetMode;
-    selector: SelectorModel;
-    hosts: SelectedHost[];
-  }>(() => ({
-    name: "",
-    mode: template?.mode ?? "dynamic",
-    selector: template?.selector ?? emptySelectorModel(),
-    hosts: [],
-  }));
+  const [baseline, setBaseline] = useState(() => ({ name, mode, selector: selectorModel, hosts: staticHosts }));
 
   const [seededId, setSeededId] = useState<string | null>(null);
   if (editing && targetSetQuery.data && seededId !== id) {
@@ -183,7 +180,7 @@ export default function TargetSetEditorPage() {
     onSuccess: (created) => {
       void queryClient.invalidateQueries({ queryKey: ["playbooks", "target-sets"] });
       void queryClient.invalidateQueries({ queryKey: ["playbooks", "target-sets", "all"] });
-      back(created.target_set.id);
+      back("save", created.target_set.id);
     },
     onError: (err: ApiError) => notify("error", err.message || t("unknownError")),
   });
@@ -194,7 +191,7 @@ export default function TargetSetEditorPage() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["playbooks", "target-sets"] });
       void queryClient.invalidateQueries({ queryKey: ["playbooks", "target-sets", "all"] });
-      back();
+      back("save");
     },
     onError: (err: ApiError) => notify("error", err.message || t("unknownError")),
   });
@@ -272,7 +269,7 @@ export default function TargetSetEditorPage() {
       <EntityEditorPage scope="routed"
         title={t("playbooks.page.dialogs.targetSet.editTitle")}
         description={t("playbooks.page.dialogs.targetSet.description")}
-        onBack={() => back()} backLabel={t("back")} cancelLabel={t("cancel")}
+        onBack={cancel} backLabel={t("back")} cancelLabel={t("cancel")}
       >
         {targetSetQuery.isPending ? <output className="flex justify-center p-8">
           <Loader2 className="size-6 animate-spin" aria-label={t("loading")} />
@@ -288,6 +285,7 @@ export default function TargetSetEditorPage() {
     <>
     <TargetSetEditor
       editing={editing}
+      autoFocusName={editing || Boolean(duplicateId)}
       name={name}
       onNameChange={setName}
       mode={mode}
@@ -306,7 +304,7 @@ export default function TargetSetEditorPage() {
       staticHosts={displayedHosts}
       onStaticHostsChange={setStaticHosts}
       memberLabelWarning={(memberLabels.data?.unavailable ?? 0) > 0}
-      onBack={back}
+      onBack={cancel}
       onSubmit={() => submit()}
       previewPending={!canPreview || previewPending || livePreview.isError}
       preview={<SelectorPreview data={livePreview.data} pending={previewPending && canPreview} failed={!canPreview || livePreview.isError} retry={() => { void livePreview.refetch(); }} model={selectorModel} />}

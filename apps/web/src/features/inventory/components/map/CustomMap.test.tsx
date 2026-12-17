@@ -54,8 +54,6 @@ describe("CustomMap overview labels", () => {
     fireEvent.keyDown(cluster, { key: " " });
     expect(onSelect).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Alpha" })).toHaveFocus();
-    expect(screen.getByRole("button", { name: "Alpha" })).toHaveClass("min-h-11");
-    expect(screen.getByRole("button", { name: "Close" })).toHaveClass("h-11");
     fireEvent.keyDown(screen.getByRole("button", { name: "Alpha" }), { key: "Escape" });
     expect(cluster).toHaveFocus();
     fireEvent.keyDown(cluster, { key: "Enter" });

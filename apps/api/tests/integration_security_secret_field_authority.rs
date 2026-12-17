@@ -14,10 +14,10 @@ use common::{
     build_test_redis, login_and_get_cookie, request, request_with_auth, seed_device,
     seed_native_proxy_node, unique_suffix,
 };
-use piping_backend::contexts::sync::domain::{Provider, ProviderType};
-use piping_backend::contexts::sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use piping_inventory_domain::access_control::application::CreateUserApiTokenInput;
 use piping_inventory_domain::access_control::domain::{Action, ResourceType, UserApiTokenScope};
+use piping_sync::domain::{Provider, ProviderType};
+use piping_sync::infrastructure::{ProviderRepository, SqlxProviderRepository};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;

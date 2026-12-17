@@ -1,11 +1,10 @@
-import { useState, type ElementType, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import {
   Clock,
   Cpu,
-  HardDrive,
   MonitorPlay,
   Users,
 } from "lucide-react";
@@ -13,7 +12,6 @@ import { connectionFailureFromApiError } from "@/features/connections/connection
 import ConnectionFailureOverlay from "@/features/connections/components/connections/ConnectionFailureOverlay";
 import { ApiError } from "@/shared/api/client";
 import { cn } from "@/shared/lib/utils";
-import SurfaceCard, { SurfaceCardHeader, SurfaceCardContent } from "@/shared/ui-shared/SurfaceCard";
 import StatusChip from "@/shared/ui-shared/StatusChip";
 import { TooltipText } from "@/shared/ui-shared/Hint";
 import { Skeleton } from "@/shared/ui-primitives/skeleton";
@@ -219,6 +217,8 @@ function firstConfigurationError(errors: unknown[]): ApiError | undefined {
   );
 }
 
+const panelClass = "min-h-0 flex-1 overflow-y-auto data-[state=inactive]:hidden";
+
 export interface CctvConsoleProps {
   /** Connection-target id of the recorder/camera to manage. */
   targetId: string;
@@ -312,7 +312,7 @@ export const CctvConsole = ({ targetId, className, active = true }: CctvConsoleP
     return (
       <div className={cn("flex h-full min-h-0 flex-col", className)}>
         <div className="flex min-h-64 flex-1 flex-col gap-3 p-4" aria-busy="true">
-          <Skeleton className="h-10 w-72" />
+          <Skeleton className="h-10 w-72 max-w-full" />
           <Skeleton className="min-h-0 flex-1" />
         </div>
       </div>
@@ -322,72 +322,57 @@ export const CctvConsole = ({ targetId, className, active = true }: CctvConsoleP
   return (
     <div className={cn("@container/cctv flex h-full min-h-0 min-w-0 flex-col", className)}>
       <Tabs
-          value={selectedTab}
-          onValueChange={(value) => setActiveTab(value as CctvTab)}
-          className="flex min-h-0 flex-1 flex-col"
-        >
-          <div className="sticky top-0 z-20 shrink-0 bg-background px-4 py-3">
-            <SectionTabs
-              aria-label={t("deviceDashboard.title", "Device dashboard")}
-              items={tabs}
+        value={selectedTab}
+        onValueChange={(value) => setActiveTab(value as CctvTab)}
+        className="flex min-h-0 flex-1 flex-col"
+      >
+        <SectionTabs aria-label={t("deviceDashboard.title", "Device dashboard")} items={tabs} />
+        {showLive && (
+          <TabsContent value="cameras" forceMount className={panelClass}>
+            <CameraControl
+              key={targetId}
+              targetId={targetId}
+              capabilities={capabilities}
+              infoChannelCount={infoQuery.data?.channels}
+              active={active && selectedTab === "cameras"}
             />
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-4">
-            {showLive && (
-              // `h-full min-h-0`: the live picture is the one tab whose content
-              // should fit the pane instead of setting its height. Without a
-              // definite height here the card's `max-h-full` resolves against an
-              // auto-height Radix wrapper and does nothing, so at 1440x900 the
-              // frame ended 27px below the fold and the pane scrolled.
-              <TabsContent
-                value="cameras"
-                forceMount
-                className="mt-0 flex h-full min-h-0 flex-col data-[state=inactive]:hidden"
-              >
-                <CameraControl
-                  key={targetId}
-                  targetId={targetId}
-                  capabilities={capabilities}
-                  infoChannelCount={infoQuery.data?.channels}
-                  active={active && selectedTab === "cameras"}
-                />
-              </TabsContent>
-            )}
-            {showArchive && (
-              <TabsContent value="archive" forceMount className="mt-0 data-[state=inactive]:hidden">
-                <RecordingCard
-                  active={active && selectedTab === "archive"}
-                  query={recordingQuery}
-                  targetId={targetId}
-                  canExport={Boolean(capabilities?.export && capabilities.permissions.export)}
-                  // Watching history is the `cctv:recordings` grant the tab
-                  // itself is gated on; it needs the same driver archive path
-                  // export uses, so a family without one hides the player.
-                  canWatch={Boolean(capabilities?.export)}
-                  channels={archiveChannels}
-                  channelCount={infoQuery.data?.channels ?? null}
-                />
-              </TabsContent>
-            )}
-            {showUsers && (
-              <TabsContent value="users" forceMount className="mt-0 data-[state=inactive]:hidden">
-                <UsersCard
-                  query={usersQuery}
-                  targetId={targetId}
-                  canCreate={canCreateUsers}
-                  canUpdate={canUpdateUsers}
-                  canDelete={canDeleteUsers}
-                  hasAuthorityCatalog={Boolean(capabilities?.authority_catalog)}
-                />
-              </TabsContent>
-            )}
-            {showDevice && (
-              <TabsContent value="device" forceMount className="mt-0 grid grid-cols-1 items-start gap-4 data-[state=inactive]:hidden @3xl/cctv:grid-cols-2">
-                {showIdentity && <IdentityCard query={infoQuery} />}
-                {showDisk && <DiskCard query={diskQuery} />}
-              </TabsContent>
-            )}
-          </div>
+          </TabsContent>
+        )}
+        {showArchive && (
+          <TabsContent value="archive" forceMount className={panelClass}>
+            <RecordingCard
+              active={active && selectedTab === "archive"}
+              query={recordingQuery}
+              targetId={targetId}
+              canExport={Boolean(capabilities?.export && capabilities.permissions.export)}
+              canWatch={Boolean(capabilities?.export)}
+              channels={archiveChannels}
+              channelCount={infoQuery.data?.channels ?? null}
+            />
+          </TabsContent>
+        )}
+        {showUsers && (
+          <TabsContent value="users" forceMount className={panelClass}>
+            <UsersCard
+              query={usersQuery}
+              targetId={targetId}
+              canCreate={canCreateUsers}
+              canUpdate={canUpdateUsers}
+              canDelete={canDeleteUsers}
+              hasAuthorityCatalog={Boolean(capabilities?.authority_catalog)}
+            />
+          </TabsContent>
+        )}
+        {showDevice && (
+          <TabsContent
+            value="device"
+            forceMount
+            className={cn(panelClass, "grid grid-cols-1 content-start gap-4 @3xl/cctv:grid-cols-2")}
+          >
+            {showIdentity && <IdentityCard query={infoQuery} />}
+            {showDisk && <DiskCard query={diskQuery} />}
+          </TabsContent>
+        )}
       </Tabs>
     </div>
   );
@@ -395,18 +380,11 @@ export const CctvConsole = ({ targetId, className, active = true }: CctvConsoleP
 
 // ── Shared card scaffolding ──────────────────────────────
 
-interface CardShellProps {
-  icon: ElementType;
-  title: string;
-  children: ReactNode;
-  className?: string;
-}
-
-const CardShell = ({ icon: Icon, title, children, className }: CardShellProps) => (
-  <SurfaceCard className={cn("flex flex-col", className)}>
-    <SurfaceCardHeader title={<span className="flex items-center gap-2"><Icon className="size-4 text-primary" aria-hidden="true" />{title}</span>} />
-    <SurfaceCardContent className="min-h-0 flex-1">{children}</SurfaceCardContent>
-  </SurfaceCard>
+const DeviceSection = ({ title, children }: { title: string; children: ReactNode }) => (
+  <section className="@container/device min-w-0 space-y-3">
+    <h2 className="text-sm font-semibold">{title}</h2>
+    {children}
+  </section>
 );
 
 /**
@@ -451,10 +429,10 @@ const IdentityCard = ({ query }: { query: UseQueryResult<DeviceInfo, unknown> })
   const { t } = useTranslation();
   const dash = "—";
   return (
-    <CardShell icon={Cpu} title={t("deviceDashboard.identity", "Device identity")}>
+    <DeviceSection title={t("deviceDashboard.identity", "Device identity")}>
       <SectionState query={query} skeletonRows={4}>
         {(info) => (
-          <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
+          <dl className="grid grid-cols-1 gap-x-4 gap-y-3 @xs/device:grid-cols-2">
             <Field label={t("deviceDashboard.model", "Model")} value={info.model?.trim() || dash} />
             <Field
               label={t("deviceDashboard.firmware", "Firmware")}
@@ -473,12 +451,12 @@ const IdentityCard = ({ query }: { query: UseQueryResult<DeviceInfo, unknown> })
             <Field
               label={t("deviceDashboard.deviceTime", "Device time")}
               value={formatTimestamp(info.device_time) || dash}
-              className="col-span-2"
+              className="col-span-full"
             />
           </dl>
         )}
       </SectionState>
-    </CardShell>
+    </DeviceSection>
   );
 };
 
@@ -524,11 +502,11 @@ const RecordingCard = ({
   const { t } = useTranslation();
   const [exportSeed, setExportSeed] = useState<ExportSeed | null>(null);
   return (
-    <CardShell icon={Clock} title={t("deviceDashboard.recording", "Recording")}>
+    <DeviceSection title={t("deviceDashboard.recording", "Recording")}>
       <SectionState query={query} skeletonRows={2}>
         {(recording) => (
           <div className="space-y-4">
-            <div className="flex flex-col gap-3 rounded-lg border border-border bg-muted p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-medium text-muted-foreground">
                   {t("deviceDashboard.footageWindow", "Footage window")}
@@ -565,7 +543,7 @@ const RecordingCard = ({
                 }
               />
             )}
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
                 {t("deviceDashboard.recordingStatus", "Status")}
               </span>
@@ -578,16 +556,16 @@ const RecordingCard = ({
                 }
               />
             </div>
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs text-muted-foreground">
                 {t("deviceDashboard.spans", "Recorded spans")}
               </span>
               <Badge variant="status-neutral">{recording.spans.length}</Badge>
             </div>
             {recording.spans.length > 0 && (
-              <ol className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+              <ol className="divide-y divide-border">
                 {recording.spans.map((span) => (
-                  <li key={`${span.start}-${span.end}`} className="flex items-center justify-between gap-4 px-3 py-2 text-xs">
+                  <li key={`${span.start}-${span.end}`} className="flex flex-wrap items-center gap-2 py-2 text-xs tabular-nums">
                     <span className="text-muted-foreground">{formatTimestamp(span.start)}</span>
                     <span aria-hidden className="text-muted-foreground">→</span>
                     <span className="text-right font-medium text-foreground">{formatTimestamp(span.end)}</span>
@@ -598,7 +576,7 @@ const RecordingCard = ({
           </div>
         )}
       </SectionState>
-    </CardShell>
+    </DeviceSection>
   );
 };
 
@@ -607,7 +585,7 @@ const RecordingCard = ({
 const DiskCard = ({ query }: { query: UseQueryResult<DeviceDisk, unknown> }) => {
   const { t } = useTranslation();
   return (
-    <CardShell icon={HardDrive} title={t("deviceDashboard.diskHealth", "Disk health")}>
+    <DeviceSection title={t("deviceDashboard.diskHealth", "Disk health")}>
       <SectionState query={query} skeletonRows={2}>
         {(disk) =>
           disk.disks.length === 0 ? (
@@ -623,7 +601,7 @@ const DiskCard = ({ query }: { query: UseQueryResult<DeviceDisk, unknown> }) => 
           )
         }
       </SectionState>
-    </CardShell>
+    </DeviceSection>
   );
 };
 
@@ -700,7 +678,7 @@ const UsersCard = ({
 }) => {
   const { t } = useTranslation();
   return (
-    <CardShell icon={Users} title={t("deviceDashboard.users", "User accounts")}>
+    <DeviceSection title={t("deviceDashboard.users", "User accounts")}>
       <SectionState query={query} skeletonRows={3}>
         {(data) => (
           <DeviceUserSection
@@ -713,7 +691,7 @@ const UsersCard = ({
           />
         )}
       </SectionState>
-    </CardShell>
+    </DeviceSection>
   );
 };
 

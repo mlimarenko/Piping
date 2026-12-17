@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub(super) async fn apply_scheduled_run_concurrency_policy(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     schedule_id: Option<Uuid>,
-    template_id: Uuid,
+    template_id: Option<Uuid>,
     owner: (Option<Uuid>, Option<Uuid>),
 ) -> Result<(), AppError> {
     let Some(schedule_id) = schedule_id else {
@@ -50,7 +50,7 @@ pub(super) async fn apply_scheduled_run_concurrency_policy(
     let schedule_template_id: Uuid = schedule_row
         .try_get("template_id")
         .map_err(classify_sqlx_error_owned)?;
-    if schedule_template_id != template_id {
+    if Some(schedule_template_id) != template_id {
         return Err(AppError::Validation(
             "Playbook schedule does not belong to this job template".to_string(),
         ));

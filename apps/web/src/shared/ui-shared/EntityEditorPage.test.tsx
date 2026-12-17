@@ -147,7 +147,7 @@ describe("EntityEditorPage", () => {
     expect(onBack).not.toHaveBeenCalled();
 
     fireEvent.click(back);
-    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(onBack).toHaveBeenCalledTimes(1);
   });
 
@@ -160,7 +160,7 @@ describe("EntityEditorPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Continue editing" }));
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Router");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent.click(screen.getByRole("button", { name: "Leave without saving" }));
     expect(onCancel).toHaveBeenCalledTimes(1);
     rerender(<EntityEditorPage scope="routed" {...props} saving><input aria-label="Name" defaultValue="Router" /></EntityEditorPage>);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();

@@ -92,6 +92,7 @@ for (const viewport of [
   { name: "desktop1440", width: 1440, height: 900 },
   { name: "desktop1920", width: 1920, height: 1080 },
   { name: "mobile390", width: 390, height: 844 },
+  { name: "mobile320", width: 320, height: 844 },
 ]) {
   test(`collection, routed detail/editor, collector and settings at ${viewport.name}`, async ({ page }) => {
     await page.setViewportSize(viewport);
@@ -113,7 +114,36 @@ for (const viewport of [
     await main.getByRole("button", { name: /^cancel|^отмена/i }).click();
     const dirty = page.getByRole("alertdialog");
     await expect(dirty).toBeVisible();
+    const actions = dirty.getByRole("button");
+    await expect(actions).toHaveCount(2);
+    if (viewport.width === 320) {
+      const fontSize = await page.evaluate(() => {
+        const root = document.documentElement;
+        const original = Number.parseFloat(getComputedStyle(root).fontSize);
+        root.style.setProperty("font-size", "200%", "important");
+        return Number.parseFloat(getComputedStyle(root).fontSize) / original;
+      });
+      expect(fontSize).toBe(2);
+    }
+    const isInReadingOrder = await actions.evaluateAll(([first, second]) => {
+      if (!first || !second) return false;
+      const a = first.getBoundingClientRect();
+      const b = second.getBoundingClientRect();
+      return Math.abs(a.top - b.top) < 1 ? a.left < b.left : a.top < b.top;
+    });
+    expect(isInReadingOrder).toBe(true);
+    expect(await actions.evaluateAll((buttons) => buttons.every((button) => {
+      const box = button.getBoundingClientRect();
+      return box.left >= 0 && box.right <= window.innerWidth
+        && button.scrollWidth <= button.clientWidth && button.scrollHeight <= button.clientHeight;
+    }))).toBe(true);
+    await expect(actions.first()).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(actions.last()).toBeFocused();
     await captureLayoutThemes(page, proof, `dirty-cancel-${viewport.name}`);
+    if (viewport.width === 320) {
+      await page.evaluate(() => document.documentElement.style.removeProperty("font-size"));
+    }
     await dirty.getByRole("button", { name: /continue editing|продолжить редактирование/i }).click();
     await expect(targetInput).toHaveValue("synthetic-draft-target:9100");
     await main.getByRole("checkbox", { name: /reviewed the targets|проверил цели/i }).click();
@@ -149,7 +179,7 @@ for (const state of ["empty", "loading", "error", "lookup-denied", "READ-only"])
       await expect(main.getByRole("link", { name: "Name unavailable" })).toBeVisible();
     } else {
       await expect(main.getByRole("link", { name: "Synthetic edge gateway" })).toBeVisible();
-      if (state === "READ-only") await expect(main.getByRole("link", { name: "New profile assignment" })).toHaveCount(0);
+      if (state === "READ-only") await expect(main.getByRole("link", { name: "Assign profile" })).toHaveCount(0);
     }
     await captureLayoutThemes(page, proof, `collection-${state}-mobile390`);
   });

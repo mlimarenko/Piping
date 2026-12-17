@@ -52,6 +52,16 @@ describe("UI entry contract", () => {
     expect(firstLandingPath(reader)).toBe("/user/settings");
   });
 
+  it("does not advertise a service-principal Playbooks entry", () => {
+    const reader = permissions(
+      [{ action: "READ", resourceType: "SERVICE_PRINCIPAL" }],
+      [{ action: "READ", resourceType: "SERVICE_PRINCIPAL" }],
+    );
+    const destinations = visibleNavigation(reader).flatMap(section => section.items);
+    expect(destinations.some(item => item.path.includes("service-principals"))).toBe(false);
+    expect("playbookServicePrincipals" in surfaceAccess).toBe(false);
+  });
+
   it("does not infer instance administration from policy-management rights or a role name", () => {
     const policyManager = permissions([{ action: "MANAGE_POLICIES", resourceType: "POLICY" }], [], ["admin"]);
     expect(surfaceAccess.instanceSettings(policyManager)).toBe(false);

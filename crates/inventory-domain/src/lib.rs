@@ -7,8 +7,8 @@
 //! process-wide configuration, observability, cache and OIDC client those
 //! contexts compile with, and the application error vocabulary.
 //!
-//! The backend keeps the HTTP layer, playbooks, sync, monitoring, connections
-//! and the remaining bounded contexts and depends on this library in one
+//! The backend keeps the HTTP layer, playbooks, connections and the remaining
+//! bounded contexts; sync and monitoring have separate libraries. They depend on this library in one
 //! direction; this library never imports the backend.
 #![doc(hidden)]
 

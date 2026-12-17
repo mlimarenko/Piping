@@ -72,6 +72,39 @@ again. Jump configurations reject `RemoteCommand`, `RequestTTY` and `SetEnv`.
 (`${...}`) and client-side `%` tokens are rejected. `SendEnv` is unavailable
 because it could disclose the Piping process's environment.
 
+### Pre-record a verified host key pin
+
+A target that is reachable only from its site runner still needs a stored host
+key pin before managed dispatch. An instance administrator can record a key that
+was verified out of band, without opening a proxy connection from the control
+plane:
+
+```http
+PUT /api/v1/admin/ssh-host-key-pins
+```
+
+```json
+{
+  "host": "192.0.2.10",
+  "port": 22,
+  "key_type": "ssh-ed25519",
+  "known_hosts_line": "192.0.2.10 ssh-ed25519 AAAA..."
+}
+```
+
+The line, host, port and key type must agree; the API derives the `SHA256:`
+fingerprint from the line. A new row omits `expected_fingerprint`. Replacing an
+existing row requires the fingerprint currently returned by
+`GET /api/v1/admin/ssh-host-key-pins?host=192.0.2.10&port=22`. A missing or stale
+expected fingerprint returns `409` and changes nothing. Removal uses
+`DELETE /api/v1/admin/ssh-host-key-pins` with the same host, port, key type and
+the exact `expected_fingerprint`.
+
+The mutation and its audit record commit in one transaction. The audit names the
+host, port, key type and fingerprint, never the raw key line. This path does not
+change the proxy's trust-on-first-use behavior or the runner's strict host-key
+verification: the stored pin remains the single authority both consume.
+
 ### Managed boundaries
 
 The form is not an arbitrary `ssh_config` upload. Piping owns identity files,

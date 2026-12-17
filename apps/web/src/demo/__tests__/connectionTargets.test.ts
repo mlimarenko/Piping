@@ -1,6 +1,7 @@
 import { setupServer } from "msw/node";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { handlers } from "../handlers";
+import { DEMO_ROLE_CAMERA, DEMO_ROLE_LAB } from "../inventory-identities";
 
 const server = setupServer(...handlers);
 const base = `${window.location.origin}/api/v1/connections/targets`;
@@ -31,6 +32,25 @@ async function list(query = ""): Promise<TargetPage> {
 const orderingQuery = (keys: unknown) => encodeURIComponent(JSON.stringify(keys));
 
 describe("demo connection targets", () => {
+  it("labels builtin ordering fields with the native translation keys", async () => {
+    const response = await fetch(`${window.location.origin}/api/v1/inventory/list-fields?context=connections`);
+    expect(response.ok).toBe(true);
+    const result = await response.json() as { fields: Array<{ field: string; label_key: string }> };
+    expect(Object.fromEntries(result.fields.map((field) => [field.field, field.label_key]))).toEqual({
+      name: "name",
+      primaryIp: "inventory.resources.fields.primaryIp",
+      status: "status",
+      targetKind: "inventoryOrdering.fields.targetKind",
+      site: "inventory.resources.fields.site",
+      region: "inventory.resources.fields.region",
+      role: "inventory.resources.fields.role",
+      deviceType: "inventory.resources.fields.deviceType",
+      tenant: "inventory.resources.fields.tenant",
+      platform: "inventory.resources.fields.platform",
+      cluster: "inventory.resources.fields.cluster",
+    });
+  });
+
   it("filters the actual role subset and combines search, ordering and pagination", async () => {
     const all = await list();
     expect(all.total).toBe(11);
@@ -113,6 +133,31 @@ describe("demo connection targets", () => {
       ]);
     } finally {
       await fetch(settingUrl, { method: "DELETE" });
+    }
+  });
+
+  it("projects shared roles into the catalogue and the role filter", async () => {
+    const rolesResponse = await fetch(`${window.location.origin}/api/v1/inventory/device_roles`);
+    expect(rolesResponse.ok).toBe(true);
+    const roles = await rolesResponse.json() as { items: Array<{ id: string; name: string }> };
+    for (const role of [DEMO_ROLE_LAB, DEMO_ROLE_CAMERA]) {
+      expect(roles.items).toContainEqual(expect.objectContaining({ id: role.id, name: role.name }));
+    }
+
+    const lab = await list(`?role_id=${encodeURIComponent(DEMO_ROLE_LAB.id)}`);
+    expect(lab.total).toBe(1);
+    expect(lab.items).toEqual([expect.objectContaining({ name: "vnc-lab-01", role_id: DEMO_ROLE_LAB.id, role_name: DEMO_ROLE_LAB.name })]);
+
+    const cameras = await list(`?role_id=${encodeURIComponent(DEMO_ROLE_CAMERA.id)}`);
+    expect(cameras.total).toBe(2);
+    expect(cameras.items.map((item) => item.name).sort()).toEqual(["cam-fra-entrance", "nvr-ams-01"]);
+    expect(cameras.items.every((item) => item.role_name === DEMO_ROLE_CAMERA.name)).toBe(true);
+
+    const labVm = await (await fetch(`${window.location.origin}/api/v1/inventory/virtual_machines/00000000-0000-4000-8001-000000000013`)).json();
+    expect(labVm).toMatchObject({ role_id: DEMO_ROLE_LAB.id, role_name: DEMO_ROLE_LAB.name });
+    for (const id of ["00000000-0000-4000-8001-000000000021", "00000000-0000-4000-8001-000000000022"]) {
+      const device = await (await fetch(`${window.location.origin}/api/v1/inventory/devices/${id}`)).json();
+      expect(device).toMatchObject({ role_id: DEMO_ROLE_CAMERA.id, role_name: DEMO_ROLE_CAMERA.name });
     }
   });
 });

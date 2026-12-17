@@ -14,6 +14,7 @@ interface Props {
   children: ReactNode;
   dirty?: boolean;
   saving?: boolean;
+  restoredTrigger?: React.RefObject<HTMLElement | null>;
   className?: string;
 }
 
@@ -21,12 +22,12 @@ interface Props {
  * Routed editors render EntityEditorPage directly; embedded editors use this
  * viewport as their scroll boundary while retaining the source workspace.
  */
-export default function EntityEditorHost({ open, onOpenChange, title, description, footer, children, dirty, saving, className }: Props) {
+export default function EntityEditorHost({ open, onOpenChange, title, description, footer, children, dirty, saving, restoredTrigger, className }: Props) {
   const { t } = useTranslation();
   const id = useId();
   const pageRef = useRef<HTMLDivElement>(null);
   const [invoker, setInvoker] = useState<Element | null>(() => document.activeElement);
-  usePageActionsBlocker(id, open, invoker);
+  usePageActionsBlocker(id, open, restoredTrigger ?? invoker);
   const [changed, setChanged] = useState(false);
   const [previousOpen, setPreviousOpen] = useState(open);
   if (open !== previousOpen) {
@@ -41,14 +42,14 @@ export default function EntityEditorHost({ open, onOpenChange, title, descriptio
     const siblings = [...target.children].filter(node => node !== pageRef.current && node instanceof HTMLElement) as HTMLElement[];
     const previous = siblings.map(node => ({ node, inert: node.hasAttribute("inert"), hidden: node.getAttribute("aria-hidden") }));
     for (const node of siblings) { node.setAttribute("inert", ""); node.setAttribute("aria-hidden", "true"); }
-    pageRef.current?.querySelector<HTMLElement>("h2")?.focus();
+    if (!restoredTrigger || !pageRef.current?.contains(document.activeElement)) pageRef.current?.querySelector<HTMLElement>("h2")?.focus();
     return () => {
       for (const { node, inert, hidden } of previous) {
         node.toggleAttribute("inert", inert);
         if (hidden === null) node.removeAttribute("aria-hidden"); else node.setAttribute("aria-hidden", hidden);
       }
     };
-  }, [open, target, invoker]);
+  }, [open, target, invoker, restoredTrigger]);
   if (!open) return null;
   return createPortal(
     <div ref={pageRef} data-entity-editor-host={id} className="absolute inset-0 z-30 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden overscroll-y-contain bg-background"

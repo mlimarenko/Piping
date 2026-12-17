@@ -3,29 +3,30 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
-  Archive,
   Database,
   Download,
-  Eye,
   FileJson,
-  FileUp,
   KeyRound,
   Loader2,
   Upload,
+  X,
 } from "lucide-react";
 
+import { IS_DEMO } from "@/demo/env";
 import PageChrome from "@/shared/ui-shared/PageChrome";
 import FormSection from "@/shared/ui-shared/FormSection";
 import SectionTabs from "@/shared/ui-shared/SectionTabs";
 import DataTable, { type Column } from "@/shared/ui-shared/DataTable";
 import { Button } from "@/shared/ui-primitives/button";
+import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
 import { Checkbox } from "@/shared/ui-primitives/checkbox";
 import FormSelect from "@/shared/ui-shared/FormSelect";
-import { Tabs, TabsContent } from "@/shared/ui-primitives/tabs";
+import SubmissionAlert from "@/shared/ui-shared/SubmissionAlert";
 import { useApiMutation } from "@/shared/api/hooks";
 import { usePermissions } from "@/shared/auth/permissionsContext";
 import { notify } from "@/shared/lib/notifications";
 import {
+  backupSections,
   downloadBackupFile,
   exportFullBackup,
   importFullBackup,
@@ -33,26 +34,9 @@ import {
   type FullBackupArchive,
   type FullBackupImportAction,
   type FullBackupImportRules,
-  type FullBackupImportSummary,
   type FullBackupSection,
   type FullBackupTablePlan,
 } from "@/features/backup/backup-api";
-
-const backupSections = [
-  "inventory",
-  "connections",
-  "settings",
-  "access",
-  "secrets",
-  "automation",
-  "synchronization",
-  "observability",
-  "assistant",
-  "licensing",
-  "appearance",
-] as const;
-
-const defaultExportSections = [...backupSections];
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -93,24 +77,6 @@ function buildImportRules(
   };
 }
 
-function importRequestKey(input: {
-  revision: number;
-  file: File | null;
-  selectedImportSections: FullBackupSection[];
-  importActions: Partial<Record<FullBackupSection, FullBackupImportAction>>;
-}): string {
-  return JSON.stringify({
-    revision: input.revision,
-    fileName: input.file?.name ?? null,
-    fileSize: input.file?.size ?? null,
-    sections: input.selectedImportSections,
-    actions: input.importActions,
-  });
-}
-
-type FullBackupImportInput = Parameters<typeof importFullBackup>[0];
-type PreviewBackupImportInput = FullBackupImportInput & { requestKey: string };
-
 const BackupPage = () => {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
@@ -121,32 +87,31 @@ const BackupPage = () => {
   const canRestoreBackup = can("UPDATE", "BACKUP", "entry");
   const canExportSecrets = can("SECRET", "SECRET_VARIABLE", "entry");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const chooseFileRef = useRef<HTMLButtonElement>(null);
+  const previewButton = useRef<HTMLButtonElement>(null);
   const fileRevision = useRef(0);
-  const [selectionRevision, setSelectionRevision] = useState(0);
-  const currentPreviewKey = useRef<string | null>(null);
-  useEffect(() => () => { fileRevision.current += 1; currentPreviewKey.current = null; }, []);
+  useEffect(() => () => { fileRevision.current += 1; }, []);
   const [tab, setTab] = useState<string | null>(null);
   const [includeSecrets, setIncludeSecrets] = useState(false);
-  const [exportSections, setExportSections] = useState<FullBackupSection[]>([...defaultExportSections]);
+  const [exportSections, setExportSections] = useState<FullBackupSection[]>([...backupSections]);
   const [file, setFile] = useState<File | null>(null);
+  const [invalidFile, setInvalidFile] = useState(false);
   const [archive, setArchive] = useState<FullBackupArchive | null>(null);
   const [importActions, setImportActions] = useState<Partial<Record<FullBackupSection, FullBackupImportAction>>>({});
   const [confirmRestore, setConfirmRestore] = useState(false);
-  const [previewSummary, setPreviewSummary] = useState<FullBackupImportSummary | null>(null);
-  const [previewKey, setPreviewKey] = useState<string | null>(null);
 
   const exportMutation = useApiMutation({
     mutationFn: exportFullBackup,
     onSuccess: (payload) => {
       downloadBackupFile(payload);
       notify("success", t("backup.exportReady"), {
-        description: t("backup.exportReadyDescription", {
+        description: t("backup.sectionStats", {
           tables: payload.tableCount,
           rows: payload.rowCount,
         }),
       });
     },
-    onError: (error) => notify("error", error.message || t("backup.exportFailed")),
+    onError: () => notify("error", t("backup.exportFailed")),
   });
 
   const importMutation = useApiMutation({
@@ -154,51 +119,40 @@ const BackupPage = () => {
     onSuccess: (summary) => {
       void queryClient.invalidateQueries();
       notify("success", t("backup.importApplied"), {
-        description: t("backup.importAppliedDescription", {
+        description: t("backup.sectionStats", {
           tables: summary.tableCount,
           rows: summary.rowCount,
         }),
       });
-      setConfirmRestore(false);
     },
-    onError: (error) => notify("error", error.message || t("backup.importFailed")),
+    onError: () => notify("error", t("backup.importFailed")),
   });
 
-  const previewMutation = useApiMutation<FullBackupImportSummary, PreviewBackupImportInput>({
-    mutationFn: ({ requestKey: _requestKey, ...input }) => importFullBackup(input),
-    onSuccess: (summary, variables) => {
-      if (variables.requestKey !== currentPreviewKey.current) return;
-      setPreviewSummary(summary);
-      setPreviewKey(variables.requestKey);
-      notify("success", t("backup.previewReady"), {
-        description: t("backup.previewReadyDescription", {
-          tables: summary.plan?.tableCount ?? summary.tableCount,
-          rows: summary.plan?.rowCount ?? summary.rowCount,
-        }),
-      });
-    },
-    onError: (error) => notify("error", error.message || t("backup.previewFailed")),
-  });
+  const previewMutation = useApiMutation({ mutationFn: importFullBackup });
+  const { reset: resetPreview } = previewMutation;
+  const plan = previewMutation.data?.applied === false && previewMutation.data.plan?.dryRun === true
+    ? previewMutation.data.plan : null;
+  useEffect(() => {
+    if (!canRestoreBackup) resetPreview();
+  }, [canRestoreBackup, resetPreview]);
 
   const loadSelectedFile = async (selectedFile: File | null) => {
     const revision = ++fileRevision.current;
-    setSelectionRevision(revision);
-    currentPreviewKey.current = null;
+    // Detach the observer so a late response cannot restore an obsolete plan.
+    resetPreview();
     setFile(selectedFile);
+    setInvalidFile(false);
     setArchive(null);
     setImportActions({});
-    setConfirmRestore(false);
-    setPreviewSummary(null);
-    setPreviewKey(null);
     if (!selectedFile) return;
     try {
       const parsedArchive = await readBackupFile(selectedFile);
       if (revision !== fileRevision.current) return;
       setArchive(parsedArchive);
       setImportActions(defaultImportActions(parsedArchive));
-    } catch (error) {
+    } catch {
       if (revision !== fileRevision.current) return;
-      notify("error", error instanceof Error ? error.message : t("backup.invalidFile"));
+      setInvalidFile(true);
     }
   };
 
@@ -206,18 +160,8 @@ const BackupPage = () => {
   const selectedImportSections = Array.from(archiveSectionStats.keys()).filter(
     (section) => (importActions[section] ?? "skip") !== "skip",
   );
-  const currentImportRequestKey = importRequestKey({ revision: selectionRevision, file, selectedImportSections, importActions });
-  useEffect(() => { currentPreviewKey.current = currentImportRequestKey; }, [currentImportRequestKey]);
-  const importRules = buildImportRules(importActions);
-  const previewIsCurrent = !!previewSummary && previewKey === currentImportRequestKey;
-  const canPreview = !!archive && selectedImportSections.length > 0 && !previewMutation.isPending;
-  const canRestore =
-    !!archive &&
-    selectedImportSections.length > 0 &&
-    confirmRestore &&
-    previewIsCurrent &&
-    !previewMutation.isPending &&
-    !importMutation.isPending;
+  const canPreview = !IS_DEMO && canRestoreBackup && !!archive && selectedImportSections.length > 0 && !importMutation.isPending;
+  const canRestore = canPreview && !!plan && confirmRestore && !previewMutation.isPending;
 
   // Restore-only entry must land on the workflow it can actually run.
   const availableTabs = [
@@ -262,28 +206,16 @@ const BackupPage = () => {
         if (!availableTabs.some((item) => item.value === next)) return;
         setTab(next);
       }}>
-        <SectionTabs items={availableTabs} />
+        <SectionTabs aria-label={t("backup.title")} items={availableTabs} />
 
         {canExportBackup && (
-        <TabsContent value="export" className="space-y-4 mt-4">
-          <FormSection>
-            <div className="flex items-start gap-3">
-              <div className="rounded-md bg-accent p-2 text-primary">
-                <Archive className="h-5 w-5" />
-              </div>
-              <div className="min-w-0 flex-1">
-                 <h2 className="text-base font-semibold text-foreground">{t("backup.fullArchive")}</h2>
-                <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-                  {t("backup.fullArchiveDescription")}
-                </p>
-              </div>
-            </div>
-
-            <div className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        <TabsContent value="export" className="space-y-4">
+          <FormSection title={t("backup.fullArchive")} description={t("backup.fullArchiveDescription")} contentClassName="@container">
+            <div className="grid gap-2 @[34rem]:grid-cols-2 @[52rem]:grid-cols-3">
               {backupSections.map((item) => (
                 <label
                   key={item}
-                  className="flex items-start gap-2 rounded-md border border-border/50 bg-card px-3 py-2"
+                  className="flex min-w-0 cursor-pointer items-start gap-2 rounded-md py-2 hover:bg-accent @[34rem]:px-3"
                 >
                   <Checkbox
                     checked={exportSections.includes(item)}
@@ -302,7 +234,7 @@ const BackupPage = () => {
               ))}
             </div>
 
-            <label className="mt-4 flex items-start gap-3 rounded-md border border-border/60 bg-card p-3">
+            <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-md bg-muted p-[min(0.75rem,12px)] has-[:disabled]:cursor-not-allowed">
               <Checkbox
                 checked={canExportSecrets && includeSecrets}
                 disabled={!canExportSecrets}
@@ -325,9 +257,9 @@ const BackupPage = () => {
               </span>
             </label>
 
-            <div className="mt-4 flex items-center gap-3">
+            <div className="mt-4 flex flex-wrap items-center gap-3">
               <Button
-                disabled={exportMutation.isPending || exportSections.length === 0}
+                disabled={IS_DEMO || exportMutation.isPending || exportSections.length === 0}
                 onClick={() =>
                   exportMutation.mutate({
                     // Re-check at submit: the right can be revoked while the form is open.
@@ -343,14 +275,14 @@ const BackupPage = () => {
                 )}
                 {t("backup.generate")}
               </Button>
-              <span className="text-sm text-muted-foreground">{t("backup.formatHint")}</span>
+              <span className="text-sm text-muted-foreground">{t(IS_DEMO ? "backup.demoExport" : "backup.formatHint")}</span>
             </div>
           </FormSection>
         </TabsContent>
         )}
 
         {canRestoreBackup && (
-        <TabsContent value="import" className="space-y-4 mt-4">
+        <TabsContent value="import" className="space-y-4">
           <FormSection>
             <input
               ref={fileInputRef}
@@ -358,36 +290,38 @@ const BackupPage = () => {
               accept=".json,application/json"
               disabled={importMutation.isPending}
               className="hidden"
-              onChange={(event) => void loadSelectedFile(event.target.files?.[0] ?? null)}
+              onChange={(event) => {
+                const selected = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                if (selected) void loadSelectedFile(selected);
+              }}
             />
-            <div className="rounded-lg border-2 border-dashed border-border/60 p-6 text-center">
-              <FileUp className="mx-auto mb-2 h-8 w-8 text-muted-foreground" />
-              {file ? (
-                <div className="mb-1 flex items-center justify-center gap-2">
-                  <FileJson className="h-4 w-4 text-primary" />
-                  <span className="text-sm font-medium text-foreground">{file.name}</span>
+            <div className="flex min-w-0 flex-col items-start gap-3">
+              <p className="max-w-prose text-sm text-muted-foreground">{t(IS_DEMO ? "backup.demoRestore" : "backup.acceptsJson")}</p>
+              {file && (
+                <div className="flex min-w-0 max-w-full flex-wrap items-center gap-2">
+                  <FileJson className="size-4" aria-hidden />
+                  <span className="min-w-0 text-sm font-medium text-foreground [overflow-wrap:anywhere]">{file.name}</span>
                   <span className="text-sm text-muted-foreground">({formatFileSize(file.size)})</span>
                   <Button
                     variant="ghost"
-                    size="sm"
-                    className="h-9 px-3 text-sm"
-                    aria-label={t("cancel")}
+                    size="icon-sm"
+                    aria-label={t("backup.clearFile")}
                     disabled={importMutation.isPending}
-                    onClick={() => void loadSelectedFile(null)}
+                    onClick={() => {
+                      void loadSelectedFile(null);
+                      chooseFileRef.current?.focus();
+                    }}
                   >
-                    x
+                    <X className="size-4" aria-hidden />
                   </Button>
                 </div>
-              ) : (
-                <>
-                  <p className="mb-1 text-sm text-foreground">{t("backup.dropFile")}</p>
-                  <p className="text-sm text-muted-foreground">{t("backup.acceptsJson")}</p>
-                </>
               )}
+              {invalidFile && <p role="alert" className="text-sm text-status-negative">{t("backup.invalidFile")}</p>}
+              {file && !archive && !invalidFile && <p role="status" className="text-sm">{t("loading")}</p>}
               <Button
-                variant="outline"
-                size="sm"
-                className="mt-2 h-9 text-sm"
+                ref={chooseFileRef}
+                variant={archive ? "outline" : "default"}
                 disabled={importMutation.isPending}
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -397,40 +331,35 @@ const BackupPage = () => {
           </FormSection>
 
           {archive ? (
-            <FormSection>
-              <div className="mb-3 flex items-center justify-between gap-3">
-                <div>
-                  <h2 className="text-base font-semibold text-foreground">{t("backup.archivePreview")}</h2>
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    {new Date(archive.createdAt).toLocaleString()}
-                  </p>
-                </div>
-                <div className="rounded-md bg-accent px-3 py-1.5 text-sm text-foreground">
-                  {archive.version}
-                  {archive.schemaVersion ? ` · ${t("backup.schema")} ${archive.schemaVersion}` : ""}
-                </div>
+            <FormSection contentClassName="@container">
+              <div className="mb-3 space-y-1">
+                <h2 className="text-base font-semibold text-foreground">{t("backup.archivePreview")}</h2>
+                <p className="flex flex-wrap gap-x-3 gap-y-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+                  <time dateTime={archive.createdAt}>{new Date(archive.createdAt).toLocaleString()}</time>
+                  <span>{archive.version}{archive.schemaVersion ? ` · ${t("backup.schema")} ${archive.schemaVersion}` : ""}</span>
+                </p>
               </div>
 
-              <div className="grid gap-2 sm:grid-cols-3">
-                <div className="rounded-md border border-border/50 bg-card p-3">
-                  <div className="text-xs uppercase text-muted-foreground">{t("backup.tables")}</div>
-                  <div className="mt-1 text-lg font-semibold text-foreground">{archive.tableCount}</div>
+              <dl className="grid gap-x-4 gap-y-3 @[27rem]:grid-cols-3">
+                <div>
+                  <dt className="text-sm text-muted-foreground">{t("backup.tables")}</dt>
+                  <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{archive.tableCount}</dd>
                 </div>
-                <div className="rounded-md border border-border/50 bg-card p-3">
-                  <div className="text-xs uppercase text-muted-foreground">{t("backup.rows")}</div>
-                  <div className="mt-1 text-lg font-semibold text-foreground">{archive.rowCount}</div>
+                <div>
+                  <dt className="text-sm text-muted-foreground">{t("backup.rows")}</dt>
+                  <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{archive.rowCount}</dd>
                 </div>
-                <div className="rounded-md border border-border/50 bg-card p-3">
-                  <div className="text-xs uppercase text-muted-foreground">{t("backup.secrets")}</div>
-                  <div className="mt-1 flex items-center gap-2 text-sm text-foreground">
+                <div>
+                  <dt className="text-sm text-muted-foreground">{t("backup.secrets")}</dt>
+                  <dd className="mt-1 flex items-center gap-2 text-sm text-foreground">
                     {archive.includeSecrets ? <KeyRound className="h-4 w-4 text-status-warning" /> : <Database className="h-4 w-4" />}
                     {archive.includeSecrets ? t("backup.secretsIncluded") : t("backup.secretsExcluded")}
-                  </div>
+                  </dd>
                 </div>
-              </div>
+              </dl>
 
               {!archive.includeSecrets ? (
-                <div className="mt-4 rounded-md border border-border bg-muted p-3 text-sm text-foreground">
+                <div className="mt-4 rounded-md bg-muted p-3 text-sm text-foreground">
                   <div className="mb-1 flex items-center gap-2 font-medium text-status-warning">
                     <AlertTriangle className="h-4 w-4" />
                     {t("backup.restoreBlockedTitle")}
@@ -439,13 +368,13 @@ const BackupPage = () => {
                 </div>
               ) : null}
 
-              <div className="mt-4 rounded-md border border-border/50 bg-card">
+              <div className="mt-4">
                 <div className="border-b border-border/50 px-3 py-2 text-sm font-medium text-foreground">
                   {t("backup.importRules")}
                 </div>
                 <div className="divide-y divide-border/40">
                   {Array.from(archiveSectionStats.entries()).map(([section, stats]) => (
-                    <div key={section} className="grid gap-3 px-3 py-2 sm:grid-cols-[1fr_220px] sm:items-center">
+                    <div key={section} className="grid gap-3 py-2 @[34rem]:grid-cols-[1fr_15rem] @[34rem]:items-center @[34rem]:px-3">
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-foreground">{t(`backup.coverage.${section}`)}</div>
                         <div className="mt-0.5 text-xs text-muted-foreground">
@@ -456,10 +385,8 @@ const BackupPage = () => {
                         disabled={importMutation.isPending || !canRestoreBackup}
                         aria-label={t(`backup.coverage.${section}`)}
                         value={importActions[section] ?? "skip"}
-                         onValueChange={(value) => {
-                           currentPreviewKey.current = null;
-                          setPreviewSummary(null);
-                          setPreviewKey(null);
+                        onValueChange={(value) => {
+                          resetPreview();
                           setImportActions((current) => ({
                             ...current,
                             [section]: value,
@@ -475,77 +402,65 @@ const BackupPage = () => {
                 </div>
               </div>
 
-              <label className="mt-4 flex items-start gap-3 rounded-md border border-border bg-muted p-3">
-                <Checkbox
-                  disabled={importMutation.isPending || !canRestoreBackup}
-                  checked={confirmRestore}
-                  onCheckedChange={(value) => setConfirmRestore(!!value)}
-                  className="mt-0.5"
-                />
-                <span className="text-sm text-foreground">
-                  <span className="block font-medium">{t("backup.confirmRestore")}</span>
-                  <span className="mt-1 block text-muted-foreground">{t("backup.confirmRestoreHint")}</span>
-                </span>
-              </label>
               {archive.includeSecrets ? null : (
                 <div className="mt-2 text-xs text-muted-foreground">{t("backup.partialWithoutSecretsHint")}</div>
               )}
             </FormSection>
           ) : null}
 
-          {previewSummary?.plan ? (
+          {plan ? (
             <FormSection>
-              <div className="flex items-start justify-between gap-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
                 <div>
                   <h2 className="text-base font-semibold text-foreground">
                     {t("backup.previewTitle")}
                   </h2>
-                  <p className="mt-1 text-sm text-muted-foreground">
-                    {previewIsCurrent ? t("backup.previewCurrent") : t("backup.previewStale")}
+                  <p role="status" className="mt-1 text-sm text-muted-foreground">
+                    {t("backup.previewCurrent")}
                   </p>
                 </div>
-                {previewSummary.plan.hasDestructiveChanges ? (
-                  <div className="rounded-md border border-border bg-muted px-2 py-1 text-xs text-status-negative">
+                {plan.hasDestructiveChanges ? (
+                  <div className="rounded-md bg-muted px-2 py-1 text-xs text-status-negative">
                     {t("backup.destructiveChanges")}
                   </div>
                 ) : null}
               </div>
-              <div className="mt-3 grid gap-2 sm:grid-cols-5">
+              <dl className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(min(100%,7rem),1fr))] gap-x-4 gap-y-3">
                 {[
-                  ["tables", previewSummary.plan.tableCount],
+                  ["tables", plan.tableCount],
                   [
                     "inserts",
-                    previewSummary.plan.tables.reduce((sum, table) => sum + table.inserts, 0),
+                    plan.tables.reduce((sum, table) => sum + table.inserts, 0),
                   ],
                   [
                     "updates",
-                    previewSummary.plan.tables.reduce((sum, table) => sum + table.updates, 0),
+                    plan.tables.reduce((sum, table) => sum + table.updates, 0),
                   ],
                   [
                     "deletes",
-                    previewSummary.plan.tables.reduce((sum, table) => sum + table.deletes, 0),
+                    plan.tables.reduce((sum, table) => sum + table.deletes, 0),
                   ],
                   [
                     "unchanged",
-                    previewSummary.plan.tables.reduce((sum, table) => sum + table.unchanged, 0),
+                    plan.tables.reduce((sum, table) => sum + table.unchanged, 0),
                   ],
                 ].map(([key, value]) => (
-                  <div key={key} className="rounded-md border border-border/50 bg-card p-3">
-                    <div className="text-xs uppercase text-muted-foreground">
+                  <div key={key} className="min-w-0">
+                    <dt className="break-words text-sm text-muted-foreground">
                       {t(`backup.previewStats.${key}`)}
-                    </div>
-                    <div className="mt-1 text-lg font-semibold text-foreground">{value}</div>
+                    </dt>
+                    <dd className="mt-1 text-lg font-semibold tabular-nums text-foreground">{value}</dd>
                   </div>
                 ))}
-              </div>
-              {previewSummary.plan.warnings.length > 0 ? (
-                <div className="mt-3 rounded-md border border-border bg-muted p-3 text-sm text-foreground">
+              </dl>
+              {plan.warnings.length > 0 ? (
+                <div className="mt-3 rounded-md bg-muted p-3 text-sm text-foreground">
                   <div className="mb-1 flex items-center gap-2 font-medium text-status-warning">
                     <AlertTriangle className="h-4 w-4" />
                     {t("backup.previewWarnings")}
                   </div>
                   <ul className="space-y-1">
-                    {previewSummary.plan.warnings.slice(0, 5).map((warning) => (
+                    {plan.warnings.map((warning) => (
                       <li key={`${warning.scope}:${warning.name}:${warning.code}`}>{warning.message}</li>
                     ))}
                   </ul>
@@ -555,60 +470,72 @@ const BackupPage = () => {
                 tableId="backup.preview"
                 className="mt-4"
                 columns={previewTableColumns}
-                data={previewSummary.plan.tables}
+                data={plan.tables}
                 getRowKey={(row) => row.name}
                 virtualizeRows={false}
                 density="compact"
               />
+              <label className="mt-4 flex cursor-pointer items-start gap-3 rounded-md bg-muted p-[min(0.75rem,12px)]">
+                <Checkbox
+                  checked={confirmRestore}
+                  onCheckedChange={(value) => setConfirmRestore(!!value)}
+                  className="mt-0.5"
+                />
+                <span className="min-w-0 text-sm text-foreground">
+                  <span className="block font-medium">{t("backup.confirmRestore")}</span>
+                  <span className="mt-1 block text-muted-foreground">{t("backup.confirmRestoreHint")}</span>
+                </span>
+              </label>
             </FormSection>
           ) : null}
 
-          {canRestoreBackup && (
-            <div className="flex flex-wrap items-center gap-3">
+          {!IS_DEMO && file && !invalidFile && (
+            <div className="@container flex flex-wrap items-center gap-3">
               <Button
-                variant="outline"
+                className="@max-[15rem]:w-full @max-[15rem]:px-2"
+                ref={previewButton}
+                variant={plan ? "outline" : "default"}
                 disabled={!canPreview}
-                onClick={() =>
-                  archive &&
+                aria-disabled={!canPreview || previewMutation.isPending}
+                aria-busy={previewMutation.isPending}
+                onClick={() => {
+                  if (!canPreview || !archive || previewMutation.isPending) return;
+                  setConfirmRestore(false);
                   previewMutation.mutate({
                     payload: archive,
                     dryRun: true,
                     confirmFullRestore: false,
-                    requestKey: currentImportRequestKey,
                     selection: { sections: selectedImportSections },
-                    rules: importRules,
-                  })
-                }
+                    rules: buildImportRules(importActions),
+                  });
+                }}
               >
-                {previewMutation.isPending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
+                {previewMutation.isPending && <Loader2 className="size-3.5 animate-spin" />}
                 {t("backup.preview")}
               </Button>
               <Button
+                className="@max-[15rem]:w-full @max-[15rem]:px-2"
+                variant={canRestore ? "destructive" : "outline"}
+                aria-busy={importMutation.isPending}
                 disabled={!canRestore}
-                onClick={() =>
-                  archive &&
+                onClick={() => {
+                  if (!canRestore || !previewMutation.variables) return;
+                  resetPreview();
                   importMutation.mutate({
-                    payload: archive,
+                    ...previewMutation.variables,
                     dryRun: false,
-                    selection: { sections: selectedImportSections },
-                    rules: importRules,
-                  })
-                }
+                    confirmFullRestore: true,
+                  });
+                }}
               >
-                {importMutation.isPending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Upload className="h-3.5 w-3.5" />
-                )}
+                {importMutation.isPending && <Loader2 className="size-3.5 animate-spin" />}
                 {t("backup.restore")}
               </Button>
-              <span className="text-sm text-muted-foreground">
-                {previewIsCurrent ? t("backup.restoreHint") : t("backup.previewRequiredHint")}
-              </span>
+              {previewMutation.isError || (previewMutation.isSuccess && !plan) ? (
+                <SubmissionAlert trigger={previewButton}>{t("backup.previewFailed")}</SubmissionAlert>
+              ) : !plan && !importMutation.isPending && (
+                <span className="text-sm text-muted-foreground">{t("backup.previewRequiredHint")}</span>
+              )}
             </div>
           )}
         </TabsContent>
