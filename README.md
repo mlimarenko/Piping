@@ -45,7 +45,7 @@
 On Linux amd64 with Bash, Docker Engine 28 or newer, Docker Compose v2, OpenSSL and Python 3.12+:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/mlimarenko/Piping/1.0.3/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/mlimarenko/Piping/1.0.4/install.sh | bash
 ```
 
 Open **https://localhost**. The installer creates the stack in `~/piping` and prints the location of the administrator password. The initial certificate is self-signed.
@@ -70,9 +70,10 @@ The installer only creates fresh installations. Keep `.env`, the TLS pair and th
 
 ## 🔄 Update
 
-**Upgrading from 1.0.1 or 1.0.2 to 1.0.3?** Read the
+**Upgrading from 1.0.1 or 1.0.2?** Read the
 [migration notes](apps/api/migrations/README.md) and follow the
 [database upgrade procedure](#release-with-database-migrations), not the image-only steps.
+Version 1.0.4 has no new schema changes since 1.0.3.
 
 Run these commands in the installation directory. Keep the project name, profiles, ports, `.env` secrets, TLS pair and volumes, and keep the stack's `-f`, `-p`, `--env-file` and `--profile` flags. Fresh installs set `COMPOSE_PROFILES=edge`; if an older installer enabled nginx without saving that setting, pass `--profile edge` to every Compose command.
 

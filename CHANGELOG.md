@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.4
+
+### Fixed
+
+- Build the Desktop packages on Linux, Windows and macOS with locked Rust
+  dependencies. The Desktop lock now includes `url` required by
+  `piping-contracts`.
+
+### Installation and upgrades
+
+No new database migrations since 1.0.3. Upgrading from 1.0.1 or 1.0.2 still
+requires the [1.0.3 migration steps](https://github.com/mlimarenko/Piping/blob/1.0.4/apps/api/migrations/README.md).
+From 1.0.3, update the application images and Desktop installers; the schema
+is unchanged.
+
 ## 1.0.3
 
 ### Added
